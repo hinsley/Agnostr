@@ -109,7 +109,7 @@ import {
   requestUntrustedLinkOpen,
   tryOpenInternalAgoraLink,
 } from './UntrustedLinkModal.tsx'
-import { AGORA_WOT_DISCOVERY_ENABLED } from '../features/agoraDiscovery/featureFlag.ts'
+import { AGORA_FOLLOW_GRAPH_ENABLED } from '../features/agoraDiscovery/featureFlag.ts'
 import '../styles/agora.css'
 
 const AgoraDiscoveryView = React.lazy(
@@ -143,8 +143,8 @@ const FEED_NAV_ITEMS: ReadonlyArray<{
   { id: 'following', label: 'Following', mobileLabel: 'Following', icon: Users },
   { id: 'global', label: 'Global', mobileLabel: 'Global', icon: Globe },
   { id: 'trending', label: 'Trending', mobileLabel: 'Trending', icon: Flame },
-  ...(AGORA_WOT_DISCOVERY_ENABLED
-    ? [{ id: 'discover' as const, label: 'Discover', mobileLabel: 'Discover', icon: Compass, beta: true }]
+  ...(AGORA_FOLLOW_GRAPH_ENABLED
+    ? [{ id: 'discover' as const, label: 'Explore', mobileLabel: 'Explore', icon: Compass, beta: true }]
     : []),
   { id: 'articles', label: 'Articles', mobileLabel: 'Articles', icon: BookOpen },
   { id: 'bookmarks', label: 'Bookmarks', mobileLabel: 'Saved', icon: Bookmark },
@@ -3219,7 +3219,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
   const [manualComposerModal, setManualComposerModal] = useState<ComposerModalState | null>(null)
   const [editProfileOpen, setEditProfileOpen] = useState(false)
   const [curationModalOpen, setCurationModalOpen] = useState(false)
-  const [discoverSimilarPubkey, setDiscoverSimilarPubkey] = useState<string | null>(null)
+  const [discoverRootPubkey, setDiscoverRootPubkey] = useState<string | null>(null)
   const [socialListModal, setSocialListModal] = useState<{
     title: string
     pubkeys: string[]
@@ -3406,7 +3406,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
   const inNotifications = !inThread && !inProfile && !inSearch && agora.activeTab === 'notifications'
   const inArticles = !inThread && !inProfile && !inSearch && agora.activeTab === 'articles'
   const inDiscover =
-    AGORA_WOT_DISCOVERY_ENABLED &&
+    AGORA_FOLLOW_GRAPH_ENABLED &&
     !inThread &&
     !inProfile &&
     !inSearch &&
@@ -3861,7 +3861,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       case 'trending':
         return 'Trending'
       case 'discover':
-        return 'Discover'
+        return 'Follow Graph'
       case 'articles':
         return 'Articles'
       case 'bookmarks':
@@ -5405,18 +5405,18 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                             <MessageCircle size={13} />
                             <span>Message</span>
                           </button>
-                          {AGORA_WOT_DISCOVERY_ENABLED && (
+                          {AGORA_FOLLOW_GRAPH_ENABLED && (
                             <button
                               type="button"
                               className="ag-agora-pill-btn"
                               onClick={() => {
-                                setDiscoverSimilarPubkey(agora.profileView!.pubkey)
+                                setDiscoverRootPubkey(agora.profileView!.pubkey)
                                 handleSelectTab('discover')
                               }}
-                              title="Find similar voices in Web-of-Trust Discovery"
+                              title="Explore follow graph from this person"
                             >
                               <Compass size={13} />
-                              <span>Similar</span>
+                              <span>Graph</span>
                             </button>
                           )}
                           {onOpenAmailCompose && (
@@ -5734,7 +5734,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
               </>
             )}
 
-            {/* ===== VIEW D3: WEB-OF-TRUST GRAPH DISCOVERY (Experimental) ===== */}
+            {/* ===== VIEW D3: INTERACTIVE FOLLOW GRAPH EXPLORER (Experimental) ===== */}
             {inDiscover && (
               <React.Suspense
                 fallback={
@@ -5747,14 +5747,10 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
               >
                 <AgoraDiscoveryView
                   engine={engine}
-                  initialSimilarPubkey={discoverSimilarPubkey}
-                  onConsumedInitialSimilar={() => setDiscoverSimilarPubkey(null)}
+                  initialRootPubkey={discoverRootPubkey}
+                  onConsumedInitialRoot={() => setDiscoverRootPubkey(null)}
                   onOpenProfile={handleOpenProfile}
                   onOpenThread={handleOpenThread}
-                  onOpenArticle={(articleId) => {
-                    onPlaySound?.('click')
-                    agora.openArticle(articleId)
-                  }}
                   onOpenDm={onOpenDm}
                   onPlaySound={onPlaySound}
                 />
