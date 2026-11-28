@@ -1,3 +1,4 @@
+import type { AggregateEngine } from './aggregate.ts'
 import type { AgoraEngine } from './agora.ts'
 import type { AmailEngine } from './amail.ts'
 import type { CallEngine } from './calls.ts'
@@ -661,6 +662,9 @@ export interface AgnostrEngine {
 
   // Agora — Clean-room Nostr public social feed, threads, profiles, search & bookmarks
   agora: AgoraEngine
+
+  // Aggregate — E2EE P2P WebRTC remote desktop over Nostr NIP-44 signaling
+  aggregate: AggregateEngine
 
   // Push notifications, live incoming DM call ringing & Web Push bridge
   notifications: NotificationEngine

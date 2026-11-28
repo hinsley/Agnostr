@@ -1,0 +1,392 @@
+use anyhow::Result;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+
+use crate::crypto::{
+    generate_random_hex, nip44_decrypt, nip44_encrypt, sign_nostr_event, verify_nostr_event,
+    NostrEvent,
+};
+
+pub const KIND_AGGREGATE_SIGNAL: u16 = 25058;
+pub const AGGREGATE_SIGNAL_TAG: &str = "agnostr-aggregate-v1";
+const MAX_SIGNAL_AGE_SEC: i64 = 120;
+const SEEN_IDS_CAP: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInfo {
+    pub id: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IceCandidateWire {
+    pub candidate: String,
+    #[serde(rename = "sdpMid", skip_serializing_if = "Option::is_none")]
+    pub sdp_mid: Option<String>,
+    #[serde(rename = "sdpMLineIndex", skip_serializing_if = "Option::is_none")]
+    pub sdp_mline_index: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SignalPayload {
+    #[serde(rename = "presence")]
+    Presence {
+        v: u8,
+        #[serde(rename = "deviceId")]
+        device_id: String,
+        name: String,
+        os: String,
+        arch: String,
+        version: String,
+        displays: Vec<DisplayInfo>,
+        capabilities: Vec<String>,
+        busy: bool,
+        #[serde(rename = "pairProof", skip_serializing_if = "Option::is_none")]
+        pair_proof: Option<String>,
+        ts: u64,
+    },
+    #[serde(rename = "ping-hosts")]
+    PingHosts { v: u8, ts: u64 },
+    #[serde(rename = "connect-offer")]
+    ConnectOffer {
+        v: u8,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        sdp: String,
+        #[serde(rename = "clientNonce")]
+        client_nonce: String,
+        #[serde(rename = "displayIndex", default)]
+        display_index: usize,
+        #[serde(rename = "maxFps", default = "default_fps")]
+        max_fps: u32,
+        #[serde(rename = "maxBitrateKbps", default = "default_bitrate_kbps")]
+        max_bitrate_kbps: u32,
+        ts: u64,
+    },
+    #[serde(rename = "connect-answer")]
+    ConnectAnswer {
+        v: u8,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        sdp: String,
+        #[serde(rename = "hostNonce")]
+        host_nonce: String,
+        #[serde(rename = "activeDisplay")]
+        active_display: DisplayInfo,
+        codec: String,
+        ts: u64,
+    },
+    #[serde(rename = "ice")]
+    Ice {
+        v: u8,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        candidates: Vec<IceCandidateWire>,
+        ts: u64,
+    },
+    #[serde(rename = "disconnect")]
+    Disconnect {
+        v: u8,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        ts: u64,
+    },
+}
+
+fn default_fps() -> u32 {
+    30
+}
+
+fn default_bitrate_kbps() -> u32 {
+    2500
+}
+
+pub fn now_unix_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct SeenDeduper {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenDeduper {
+    fn new() -> Self {
+        Self {
+            set: HashSet::with_capacity(SEEN_IDS_CAP),
+            order: VecDeque::with_capacity(SEEN_IDS_CAP),
+        }
+    }
+
+    fn insert_if_new(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > SEEN_IDS_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone)]
+pub struct NostrSignalPool {
+    owner_pubkey: String,
+    host_secret_key: String,
+    conversation_key: [u8; 32],
+    outbound_tx: broadcast::Sender<String>,
+}
+
+impl NostrSignalPool {
+    pub fn start(
+        relays: Vec<String>,
+        host_secret_key: String,
+        host_pubkey: String,
+        owner_pubkey: String,
+        conversation_key: [u8; 32],
+    ) -> (Self, mpsc::Receiver<SignalPayload>) {
+        let (outbound_tx, _) = broadcast::channel::<String>(256);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<SignalPayload>(128);
+        let seen = Arc::new(Mutex::new(SeenDeduper::new()));
+
+        for url in relays {
+            let sub_outbound = outbound_tx.subscribe();
+            let inbound = inbound_tx.clone();
+            let host_pk = host_pubkey.clone();
+            let owner_pk = owner_pubkey.clone();
+            let seen_ref = Arc::clone(&seen);
+            tokio::spawn(async move {
+                relay_worker_loop(
+                    url,
+                    host_pk,
+                    owner_pk,
+                    conversation_key,
+                    sub_outbound,
+                    inbound,
+                    seen_ref,
+                )
+                .await;
+            });
+        }
+
+        (
+            Self {
+                owner_pubkey,
+                host_secret_key,
+                conversation_key,
+                outbound_tx,
+            },
+            inbound_rx,
+        )
+    }
+
+    pub fn publish_payload(
+        &self,
+        payload: &SignalPayload,
+        extra_tags: Vec<Vec<String>>,
+    ) -> Result<()> {
+        let plaintext = serde_json::to_string(payload)?;
+        let ciphertext = nip44_encrypt(&plaintext, &self.conversation_key)?;
+        let mut tags = vec![
+            vec!["p".to_string(), self.owner_pubkey.clone()],
+            vec!["t".to_string(), AGGREGATE_SIGNAL_TAG.to_string()],
+        ];
+        tags.extend(extra_tags);
+        let event = sign_nostr_event(
+            &self.host_secret_key,
+            KIND_AGGREGATE_SIGNAL,
+            tags,
+            ciphertext,
+            now_unix_sec(),
+        )?;
+        let frame = serde_json::to_string(&json!(["EVENT", event]))?;
+        let _ = self.outbound_tx.send(frame);
+        Ok(())
+    }
+}
+
+async fn relay_worker_loop(
+    url: String,
+    host_pubkey: String,
+    owner_pubkey: String,
+    conversation_key: [u8; 32],
+    mut outbound_rx: broadcast::Receiver<String>,
+    inbound_tx: mpsc::Sender<SignalPayload>,
+    seen: Arc<Mutex<SeenDeduper>>,
+) {
+    let mut backoff_sec = 1u64;
+    loop {
+        match connect_async(&url).await {
+            Ok((ws_stream, _)) => {
+                info!(relay = %url, "Connected to signaling relay");
+                backoff_sec = 1;
+                let (mut sink, mut stream) = ws_stream.split();
+
+                let sub_id = format!("agg-{}", generate_random_hex(6));
+                let since = (now_unix_sec() - 60).max(0);
+                let req = json!([
+                    "REQ",
+                    sub_id,
+                    {
+                        "kinds": [KIND_AGGREGATE_SIGNAL],
+                        "#p": [host_pubkey],
+                        "#t": [AGGREGATE_SIGNAL_TAG],
+                        "authors": [owner_pubkey],
+                        "since": since
+                    }
+                ]);
+                if let Err(err) = sink.send(Message::Text(req.to_string())).await {
+                    warn!(relay = %url, error = %err, "Failed to send REQ");
+                    tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
+                    continue;
+                }
+
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+                ping_interval.tick().await;
+
+                loop {
+                    tokio::select! {
+                        outbound = outbound_rx.recv() => {
+                            match outbound {
+                                Ok(frame) => {
+                                    if let Err(err) = sink.send(Message::Text(frame)).await {
+                                        warn!(relay = %url, error = %err, "Relay send error");
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(n)) => {
+                                    debug!(relay = %url, skipped = n, "Outbound broadcast lagged");
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                        _ = ping_interval.tick() => {
+                            if let Err(err) = sink.send(Message::Ping(Vec::new())).await {
+                                debug!(relay = %url, error = %err, "Relay ping failed");
+                                break;
+                            }
+                        }
+                        incoming = stream.next() => {
+                            match incoming {
+                                Some(Ok(Message::Text(text))) => {
+                                    handle_relay_text(
+                                        &url,
+                                        &text,
+                                        &owner_pubkey,
+                                        &conversation_key,
+                                        &inbound_tx,
+                                        &seen,
+                                    ).await;
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    let _ = sink.send(Message::Pong(payload)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None => {
+                                    debug!(relay = %url, "Relay connection closed");
+                                    break;
+                                }
+                                Some(Err(err)) => {
+                                    warn!(relay = %url, error = %err, "Relay read error");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                debug!(relay = %url, error = %err, "Unable to connect to relay");
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
+        backoff_sec = (backoff_sec * 2).min(15);
+    }
+}
+
+async fn handle_relay_text(
+    relay_url: &str,
+    text: &str,
+    owner_pubkey: &str,
+    conversation_key: &[u8; 32],
+    inbound_tx: &mpsc::Sender<SignalPayload>,
+    seen: &Arc<Mutex<SeenDeduper>>,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    if arr.first().and_then(Value::as_str) != Some("EVENT") || arr.len() < 3 {
+        return;
+    }
+    let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) else {
+        return;
+    };
+    if ev.kind != KIND_AGGREGATE_SIGNAL {
+        return;
+    }
+    // Strict owner pubkey check BEFORE signature / decryption
+    if ev.pubkey != owner_pubkey {
+        warn!(relay = %relay_url, sender = %ev.pubkey, "Rejected signaling event from non-owner pubkey");
+        return;
+    }
+    if (now_unix_sec() - ev.created_at).abs() > MAX_SIGNAL_AGE_SEC {
+        debug!(relay = %relay_url, event_id = %ev.id, "Dropped stale signaling event");
+        return;
+    }
+    if !verify_nostr_event(&ev) {
+        warn!(relay = %relay_url, event_id = %ev.id, "Rejected signaling event with invalid Schnorr signature");
+        return;
+    }
+
+    {
+        let mut dedup = seen.lock().await;
+        if !dedup.insert_if_new(ev.id.clone()) {
+            return;
+        }
+    }
+
+    let Ok(plaintext) = nip44_decrypt(&ev.content, conversation_key) else {
+        warn!(relay = %relay_url, event_id = %ev.id, "Failed to decrypt NIP-44 signaling payload");
+        return;
+    };
+    match serde_json::from_str::<SignalPayload>(&plaintext) {
+        Ok(payload) => {
+            let _ = inbound_tx.send(payload).await;
+        }
+        Err(err) => {
+            debug!(relay = %relay_url, error = %err, "Ignoring unrecognized signaling payload");
+        }
+    }
+}

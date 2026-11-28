@@ -234,9 +234,15 @@
 .ag-rail-agora.active,
 .ag-rail-bitchat.active,
 .ag-rail-mail.active,
-.ag-rail-wallet.active {
+.ag-rail-wallet.active,
+.ag-rail-aggregate.active {
   color: var(--accent);
   background-color: var(--accent-soft);
+}
+
+.ag-rail-badge.online {
+  background-color: var(--status-ok);
+  color: #06130d;
 }
 
 .ag-rail-people:hover {

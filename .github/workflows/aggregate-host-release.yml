@@ -1,0 +1,123 @@
+name: Release Aggregate Host Binaries
+
+on:
+  push:
+    tags:
+      - 'aggregate-host-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: aggregate-host
+          - os: macos-13
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: aggregate-host
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: aggregate-host
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: aggregate-host.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop capture and input dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libxdo-dev \
+            libxtst-dev \
+            libx11-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            pkg-config \
+            nasm
+
+      - name: Install macOS build tools
+        if: startsWith(matrix.os, 'macos-')
+        run: brew install nasm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aggregate-host -> target
+
+      - name: Run unit tests
+        working-directory: aggregate-host
+        run: cargo test --locked
+
+      - name: Build release binary
+        working-directory: aggregate-host
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        working-directory: aggregate-host
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          tar -czf "dist/aggregate-host-${{ matrix.target }}.tar.gz" -C dist "${{ matrix.bin }}"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        working-directory: aggregate-host
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "dist/aggregate-host-${{ matrix.target }}.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aggregate-host-${{ matrix.target }}
+          path: aggregate-host/dist/aggregate-host-${{ matrix.target }}.${{ matrix.archive }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/aggregate-host-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum aggregate-host-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

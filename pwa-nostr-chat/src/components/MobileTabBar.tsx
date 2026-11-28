@@ -5,6 +5,7 @@ import {
   Landmark,
   Mail,
   MessageCircle,
+  Monitor,
   Settings,
   Users,
   Wallet,
@@ -22,11 +23,13 @@ export interface MobileTabBarProps {
   serverUnread: number
   serverMentions?: number
   mailUnread?: number
+  aggregateOnline?: number
   settingsActive?: boolean
   onSelectAgora: () => void
   onSelectTab: (tab: ListTab) => void
   onSelectMail: () => void
   onSelectWallet: () => void
+  onSelectAggregate?: () => void
   onOpenSettings: () => void
   onOpenNotificationOptions?: () => void
 }
@@ -45,11 +48,13 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   serverUnread,
   serverMentions = 0,
   mailUnread = 0,
+  aggregateOnline = 0,
   settingsActive = false,
   onSelectAgora,
   onSelectTab,
   onSelectMail,
   onSelectWallet,
+  onSelectAggregate,
   onOpenSettings,
   onOpenNotificationOptions,
 }) => {
@@ -62,6 +67,7 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   const isGroupsActive = !settingsActive && workspace === 'chat' && activeTab === 'servers'
   const isMailActive = !settingsActive && workspace === 'mail'
   const isWalletActive = !settingsActive && workspace === 'wallet'
+  const isAggregateActive = !settingsActive && workspace === 'aggregate'
   const isSettingsActive = Boolean(settingsActive)
 
   const activeKey = isSettingsActive
@@ -72,11 +78,13 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         ? 'mail'
         : isWalletActive
           ? 'wallet'
-          : isDmsActive
-            ? 'dms'
-            : isGroupsActive
-              ? 'servers'
-              : 'bitchat'
+          : isAggregateActive
+            ? 'aggregate'
+            : isDmsActive
+              ? 'dms'
+              : isGroupsActive
+                ? 'servers'
+                : 'bitchat'
 
   useEffect(() => {
     const nav = navRef.current
@@ -256,7 +264,34 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">Agwallet</span>
       </button>
 
-      {/* 7. Settings */}
+      {/* 7. Aggregate */}
+      {onSelectAggregate && (
+        <button
+          type="button"
+          data-mtab-id="aggregate"
+          className={`ag-mtab-btn ${isAggregateActive ? 'active' : ''}`}
+          onClick={onSelectAggregate}
+          aria-current={isAggregateActive ? 'page' : undefined}
+          aria-label={
+            aggregateOnline > 0 ? `Aggregate (${aggregateOnline} online)` : 'Aggregate'
+          }
+        >
+          <span className="ag-mtab-icon-wrap">
+            <Monitor size={19} strokeWidth={isAggregateActive ? 2.15 : 1.75} />
+            {aggregateOnline > 0 && (
+              <span
+                className="ag-mtab-badge unread tabular"
+                aria-label={`${aggregateOnline} computers online`}
+              >
+                {formatBadgeCount(aggregateOnline)}
+              </span>
+            )}
+          </span>
+          <span className="ag-mtab-label">Aggregate</span>
+        </button>
+      )}
+
+      {/* 8. Settings */}
       <button
         type="button"
         data-mtab-id="settings"

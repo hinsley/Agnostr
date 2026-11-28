@@ -12,6 +12,7 @@ import {
   LogOut,
   Mail,
   MessageCircle,
+  Monitor,
   Plus,
   Search,
   Settings,
@@ -30,7 +31,7 @@ import { AgnostrLogo } from './AgnostrLogo'
 import { useContextMenu, type ContextMenuItem } from './ContextMenu'
 import { UserProfileDock } from './UserProfileDock'
 
-export type ActiveWorkspace = 'chat' | 'agora' | 'mail' | 'wallet'
+export type ActiveWorkspace = 'chat' | 'agora' | 'mail' | 'wallet' | 'aggregate'
 
 export interface AppRailProps {
   engine: AgnostrEngine
@@ -189,12 +190,14 @@ export const AppRail: React.FC<AppRailProps> = ({
   const isPeopleActive = workspace === 'chat' && listTab === 'dms'
   const isMailActive = workspace === 'mail'
   const isWalletActive = workspace === 'wallet'
+  const isAggregateActive = workspace === 'aggregate'
 
   const bitchatMentions = engine.totalGeoMentions
   const bitchatUnread = engine.totalGeoUnread
   const dmUnread = engine.totalDmUnread
   const mailUnread = engine.amail.unreadInboxCount
   const walletSats = engine.wallet.totalBalanceSats
+  const aggregateOnline = engine.aggregate.onlineAuthorizedCount
   const activeCall = engine.calls.activeCall
   const otherProfilesUnread = engine.profiles.otherProfilesUnreadCount
   const profileTooltipLabel = `${engine.identity.nickname} · Profiles & Identity`
@@ -519,6 +522,47 @@ export const AppRail: React.FC<AppRailProps> = ({
             <span className="ag-rail-indicator" aria-hidden="true" />
             <Wallet size={18} strokeWidth={isWalletActive ? 2.15 : 1.8} />
             <span className="ag-rail-app-label">Agwallet</span>
+          </button>
+        </div>
+
+        {/* 6. Aggregate */}
+        <div className="ag-rail-slot" role="listitem">
+          <button
+            type="button"
+            className={`ag-rail-app-tile ag-rail-aggregate ${isAggregateActive ? 'active' : ''}`}
+            onClick={() => {
+              onPlaySound?.('click')
+              onSelectWorkspace('aggregate')
+            }}
+            onMouseEnter={(e) =>
+              showTooltip(
+                e.currentTarget,
+                'Aggregate',
+                aggregateOnline > 0 ? `${aggregateOnline} online` : 'Remote desktop'
+              )
+            }
+            onMouseLeave={hideTooltip}
+            onFocus={(e) =>
+              showTooltip(
+                e.currentTarget,
+                'Aggregate',
+                aggregateOnline > 0 ? `${aggregateOnline} online` : 'Remote desktop'
+              )
+            }
+            onBlur={hideTooltip}
+            aria-label={
+              aggregateOnline > 0 ? `Aggregate (${aggregateOnline} online)` : 'Aggregate'
+            }
+            aria-current={isAggregateActive ? 'page' : undefined}
+          >
+            <span className="ag-rail-indicator" aria-hidden="true" />
+            <Monitor size={18} strokeWidth={isAggregateActive ? 2.15 : 1.8} />
+            <span className="ag-rail-app-label">Aggregate</span>
+            {aggregateOnline > 0 && (
+              <span className="ag-rail-badge online tabular">
+                {formatBadgeCount(aggregateOnline)}
+              </span>
+            )}
           </button>
         </div>
       </div>

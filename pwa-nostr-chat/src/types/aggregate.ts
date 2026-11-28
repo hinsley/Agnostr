@@ -1,0 +1,135 @@
+export type AggregateOs = 'macos' | 'linux' | 'windows' | 'unknown'
+export type AggregateQualityPreset = 'auto' | 'crisp' | 'balanced' | 'low'
+export type AggregateConnectionPhase =
+  | 'idle'
+  | 'signaling'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error'
+export type AggregateComboName =
+  | 'ctrl-alt-del'
+  | 'cmd-space'
+  | 'alt-tab'
+  | 'ctrl-c'
+  | 'ctrl-v'
+  | 'esc'
+
+export interface AggregateDisplayInfo {
+  id: number
+  name: string
+  width: number
+  height: number
+  isPrimary: boolean
+}
+
+export interface AggregateHostDevice {
+  hostPubkey: string
+  hostNpub: string
+  deviceId: string
+  name: string
+  customLabel?: string
+  os: AggregateOs
+  arch: string
+  version: string
+  displays: AggregateDisplayInfo[]
+  capabilities: string[]
+  online: boolean
+  busy: boolean
+  authorized: boolean
+  lastSeenAt: number
+  addedAt: number
+}
+
+export interface AggregatePairingSession {
+  token: string
+  suggestedName: string
+  createdAt: number
+  expiresAt: number
+  matchedHostPubkey: string | null
+}
+
+export interface AggregateSessionStats {
+  rttMs: number | null
+  fps: number | null
+  bitrateKbps: number | null
+  transport: 'direct-p2p' | 'stun-p2p' | 'turn-relay' | 'connecting'
+  codec: 'h264' | 'vp8' | 'jpeg-dc' | null
+  dtlsFingerprintVerified: boolean
+  e2eeCipher: string
+}
+
+export interface AggregateActiveSession {
+  sessionId: string
+  hostPubkey: string
+  hostName: string
+  phase: AggregateConnectionPhase
+  error?: string
+  activeDisplayIndex: number
+  displays: AggregateDisplayInfo[]
+  quality: AggregateQualityPreset
+  remoteStream: MediaStream | null
+  fallbackFrameDataUrl: string | null
+  fallbackFrameSize: { width: number; height: number } | null
+  stats: AggregateSessionStats
+  startedAt: number
+}
+
+export interface AggregateInstallCommands {
+  oneLiner: string
+  scriptFilename: string
+  scriptContent: string
+  sourceBuildCmd: string
+}
+
+export interface AggregateEngine {
+  active: boolean
+  activate: () => void
+  myPubkey: string
+  myNpub: string
+  relays: string[]
+  hosts: AggregateHostDevice[]
+  pendingHosts: AggregateHostDevice[]
+  onlineAuthorizedCount: number
+  activeSession: AggregateActiveSession | null
+  pairingSession: AggregatePairingSession | null
+  refreshing: boolean
+  refreshHosts: () => void
+  startPairing: (suggestedName?: string) => AggregatePairingSession
+  clearPairing: () => void
+  authorizeHost: (hostPubkey: string, customLabel?: string) => Promise<boolean>
+  addHostByNpub: (npubOrHex: string, customLabel?: string) => Promise<{ ok: boolean; error?: string }>
+  renameHost: (hostPubkey: string, label: string) => Promise<void>
+  removeHost: (hostPubkey: string) => Promise<void>
+  connectToHost: (hostPubkey: string, displayIndex?: number) => Promise<void>
+  disconnectSession: (reason?: string) => void
+  selectDisplay: (index: number) => void
+  setQualityPreset: (preset: AggregateQualityPreset) => void
+  sendPointerMove: (xNorm: number, yNorm: number) => void
+  sendPointerButton: (
+    type: 'down' | 'up',
+    button: 0 | 1 | 2,
+    xNorm: number,
+    yNorm: number
+  ) => void
+  sendWheel: (dx: number, dy: number) => void
+  sendKey: (
+    type: 'down' | 'up',
+    payload: {
+      code: string
+      key: string
+      shift?: boolean
+      ctrl?: boolean
+      alt?: boolean
+      meta?: boolean
+    }
+  ) => void
+  sendText: (text: string) => void
+  sendCombo: (name: AggregateComboName) => void
+  sendClipboard: (text: string) => void
+  getInstallCommands: (
+    os: 'macos' | 'linux' | 'windows',
+    pairing: AggregatePairingSession
+  ) => AggregateInstallCommands
+  resetAll: () => void
+}

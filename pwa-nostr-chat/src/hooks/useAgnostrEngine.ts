@@ -194,6 +194,7 @@ import { archiveChannelMessages, clearProfileChannelHistory } from '../lib/bitch
 import { buildNip42AuthTemplate } from '../lib/nip29.ts'
 import { CALL_SIGNALING_RELAYS } from '../lib/callSignaling.ts'
 import { revokeVoicePreviewUrl } from '../lib/voiceRecorder.ts'
+import { useAggregate } from './useAggregate.ts'
 import { useAgora } from './useAgora.ts'
 import { useAmail } from './useAmail.ts'
 import { useCallEngine } from './useCallEngine.ts'
@@ -3167,6 +3168,16 @@ export function useAgnostrEngine(): AgnostrEngine {
     onProfileNameSaved: handleAgoraProfileNameSaved,
     onNotifyAgora: handleIncomingAgora,
     onNotifyPushPoke: handlePushPoke,
+  })
+
+  // Aggregate — E2EE P2P WebRTC remote desktop over Nostr NIP-44 signaling
+  const aggregateEngine = useAggregate({
+    relayPool: pool,
+    identityManager,
+    masterPubkey: identity.masterPubkey,
+    customRelays,
+    turnConfig: callsEngine.turnConfig,
+    pushToast,
   })
 
   // Verified kind: 0 profile pictures strictly keyed by exact pubkey
@@ -6597,6 +6608,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     deviceSyncEngine.resetAll()
     void amailEngine.resetAll()
     agoraEngine.resetAll()
+    aggregateEngine.resetAll()
     resetAllCalls()
     resetAllGames()
     pool.closeAll()
@@ -6695,6 +6707,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     deviceSyncEngine,
     amailEngine,
     agoraEngine,
+    aggregateEngine,
     resetLocation,
     identityManager,
     clearToasts,
@@ -7046,6 +7059,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     amail: amailEngine,
     torrents: torrentsEngine,
     agora: agoraEngine,
+    aggregate: aggregateEngine,
     notifications: notificationsEngine,
 
     commands: SLASH_COMMANDS,

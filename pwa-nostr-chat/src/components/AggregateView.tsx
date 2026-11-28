@@ -1,0 +1,2507 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  ClipboardPaste,
+  Copy,
+  Download,
+  Hand,
+  KeyRound,
+  Keyboard,
+  Laptop,
+  Lock,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  MoreHorizontal,
+  MousePointer2,
+  MousePointerClick,
+  Pencil,
+  Play,
+  Plus,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  Share2,
+  ShieldCheck,
+  Sliders,
+  Terminal,
+  Trash2,
+  Wifi,
+  X,
+} from 'lucide-react'
+import type { AgnostrEngine } from '../types/protocol.ts'
+import type {
+  AggregateComboName,
+  AggregateHostDevice,
+  AggregateOs,
+  AggregateQualityPreset,
+} from '../types/aggregate.ts'
+import { useBackHandler } from '../hooks/useBackNavigation.ts'
+import { shortPubkey } from '../utils/identicon.ts'
+import type { SoundCue } from '../utils/sound.ts'
+import '../styles/aggregate.css'
+
+export interface AggregateViewProps {
+  engine: AgnostrEngine
+  isMobileViewport?: boolean
+  onPlaySound?: (cue: SoundCue) => void
+}
+
+type InstallOs = 'macos' | 'linux' | 'windows'
+type TouchControlMode = 'trackpad' | 'direct'
+
+interface ModifierLatchState {
+  ctrl: boolean
+  alt: boolean
+  meta: boolean
+  shift: boolean
+}
+
+const QUALITY_OPTIONS: ReadonlyArray<{ id: AggregateQualityPreset; label: string }> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'crisp', label: 'Crisp' },
+  { id: 'balanced', label: 'Balanced' },
+  { id: 'low', label: 'Low' },
+]
+
+const SPECIAL_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hint: string }> = [
+  { id: 'ctrl-alt-del', label: 'Ctrl + Alt + Del', hint: 'Security screen' },
+  { id: 'cmd-space', label: 'Cmd / Super + Space', hint: 'Launcher' },
+  { id: 'alt-tab', label: 'Alt + Tab', hint: 'Switch window' },
+  { id: 'ctrl-c', label: 'Ctrl + C', hint: 'Copy' },
+  { id: 'ctrl-v', label: 'Ctrl + V', hint: 'Paste' },
+  { id: 'esc', label: 'Escape', hint: 'Esc' },
+]
+
+const MIN_LOCAL_ZOOM = 1.0
+const MAX_LOCAL_ZOOM = 3.5
+const SOFT_KEY_SENTINEL = ' '
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v))
+}
+
+function detectClientOs(): InstallOs {
+  if (typeof navigator === 'undefined') return 'macos'
+  const ua = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase()
+  if (ua.includes('win')) return 'windows'
+  if (ua.includes('linux') && !ua.includes('android')) return 'linux'
+  return 'macos'
+}
+
+function detectCoarsePointer(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(pointer: coarse)').matches
+}
+
+function defaultDeviceNameForOs(os: InstallOs): string {
+  if (os === 'windows') return 'My Windows PC'
+  if (os === 'linux') return 'My Linux PC'
+  return 'My Mac'
+}
+
+function formatOsLabel(os: AggregateOs): string {
+  switch (os) {
+    case 'macos':
+      return 'macOS'
+    case 'linux':
+      return 'Linux'
+    case 'windows':
+      return 'Windows'
+    default:
+      return 'Desktop'
+  }
+}
+
+function formatTransportLabel(
+  transport: 'direct-p2p' | 'stun-p2p' | 'turn-relay' | 'connecting'
+): string {
+  switch (transport) {
+    case 'direct-p2p':
+      return 'Direct P2P'
+    case 'stun-p2p':
+      return 'STUN P2P'
+    case 'turn-relay':
+      return 'TURN Relay'
+    default:
+      return 'Connecting…'
+  }
+}
+
+function formatRelativeSeen(tsMs: number): string {
+  if (!tsMs) return 'never'
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000))
+  if (diffSec < 45) return 'just now'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`
+  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)}h ago`
+  return `${Math.floor(diffSec / 86_400)}d ago`
+}
+
+function formatCountdown(expiresAtMs: number, nowMs: number): string {
+  const remSec = Math.max(0, Math.floor((expiresAtMs - nowMs) / 1000))
+  const m = Math.floor(remSec / 60)
+  const s = remSec % 60
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function keyCodeForSingleChar(ch: string): string {
+  const upper = ch.toUpperCase()
+  if (upper >= 'A' && upper <= 'Z') return `Key${upper}`
+  if (ch >= '0' && ch <= '9') return `Digit${ch}`
+  if (ch === ' ') return 'Space'
+  return ''
+}
+
+/* ==========================================================================
+   Sub-component 1: In-Tab "Set Up This Computer" Daemon Installer Modal
+   ========================================================================== */
+interface SetupInstallerModalProps {
+  open: boolean
+  engine: AgnostrEngine
+  isTouchClient: boolean
+  onClose: () => void
+  onConnectHost: (hostPubkey: string) => void
+  onPlaySound?: (cue: SoundCue) => void
+}
+
+const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
+  open,
+  engine,
+  isTouchClient,
+  onClose,
+  onConnectHost,
+  onPlaySound,
+}) => {
+  const { aggregate } = engine
+  const [selectedOs, setSelectedOs] = useState<InstallOs>(() => detectClientOs())
+  const [deviceName, setDeviceName] = useState<string>(() =>
+    defaultDeviceNameForOs(detectClientOs())
+  )
+  const [copiedId, setCopiedId] = useState<'oneliner' | 'source' | null>(null)
+  const [showSourceBuild, setShowSourceBuild] = useState(false)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
+  const startedPairingForOpenRef = useRef(false)
+
+  useBackHandler(open, onClose)
+
+  useEffect(() => {
+    if (!open) {
+      startedPairingForOpenRef.current = false
+      return
+    }
+    if (!startedPairingForOpenRef.current) {
+      startedPairingForOpenRef.current = true
+      if (!aggregate.pairingSession || aggregate.pairingSession.expiresAt <= Date.now()) {
+        aggregate.startPairing(deviceName.trim() || defaultDeviceNameForOs(selectedOs))
+      }
+    }
+  }, [open, aggregate, deviceName, selectedOs])
+
+  useEffect(() => {
+    if (!open) return
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.clearInterval(tick)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open, onClose])
+
+  const effectivePairing = useMemo(() => {
+    const base = aggregate.pairingSession
+    if (!base) return null
+    return {
+      ...base,
+      suggestedName: deviceName.trim() || defaultDeviceNameForOs(selectedOs),
+    }
+  }, [aggregate.pairingSession, deviceName, selectedOs])
+
+  const commands = useMemo(() => {
+    if (!effectivePairing) return null
+    return aggregate.getInstallCommands(selectedOs, effectivePairing)
+  }, [aggregate, effectivePairing, selectedOs])
+
+  if (!open || typeof document === 'undefined') return null
+
+  const matchedPk = effectivePairing?.matchedHostPubkey ?? null
+  const matchedHost = matchedPk
+    ? aggregate.hosts.find((h) => h.hostPubkey.toLowerCase() === matchedPk.toLowerCase()) ?? null
+    : null
+  const isExpired = Boolean(effectivePairing && effectivePairing.expiresAt <= nowMs && !matchedPk)
+
+  const handleSelectOs = (os: InstallOs) => {
+    onPlaySound?.('click')
+    setSelectedOs(os)
+    setDeviceName((prev) => {
+      const trimmed = prev.trim()
+      if (
+        !trimmed ||
+        trimmed === 'My Mac' ||
+        trimmed === 'My Linux PC' ||
+        trimmed === 'My Windows PC'
+      ) {
+        return defaultDeviceNameForOs(os)
+      }
+      return prev
+    })
+  }
+
+  const handleCopy = async (kind: 'oneliner' | 'source', text: string) => {
+    const ok = await copyTextSafe(text)
+    if (ok) {
+      onPlaySound?.('click')
+      setCopiedId(kind)
+      engine.pushToast('success', 'Install command copied')
+      window.setTimeout(() => setCopiedId((cur) => (cur === kind ? null : cur)), 2000)
+    } else {
+      engine.pushToast('error', 'Clipboard copy failed')
+    }
+  }
+
+  const handleShareCommand = async () => {
+    if (!commands || typeof navigator === 'undefined' || !navigator.share) return
+    try {
+      await navigator.share({
+        title: 'Aggregate Host Install Command',
+        text: commands.oneLiner,
+      })
+    } catch {
+      // User dismissed share sheet
+    }
+  }
+
+  const handleDownloadScript = () => {
+    if (!commands) return
+    onPlaySound?.('click')
+    downloadTextFile(commands.scriptFilename, commands.scriptContent)
+    engine.pushToast('success', `Downloaded ${commands.scriptFilename}`)
+  }
+
+  const permissionsSteps =
+    selectedOs === 'macos'
+      ? [
+          'Open System Settings → Privacy & Security → Screen Recording and enable aggregate-host (or your terminal).',
+          'Open Privacy & Security → Accessibility and enable aggregate-host so mouse & keyboard input works.',
+        ]
+      : selectedOs === 'linux'
+        ? [
+            'On Wayland, approve the desktop screen-sharing portal dialog when connecting; X11 sessions work automatically.',
+            'Confirm the background user service is active via: systemctl --user status aggregate-host',
+          ]
+        : [
+            'Accept the Windows Firewall prompt (Private Networks) if asked so direct P2P WebRTC can connect.',
+            'Run from a standard user session so screen capture and input control attach to your active desktop.',
+          ]
+
+  const modalEl = (
+    <div
+      className="ag-agg-modal-backdrop"
+      role="presentation"
+      data-no-swipe="true"
+      onClick={onClose}
+    >
+      <div
+        className="ag-agg-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Set Up This Computer"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="ag-agg-modal-head">
+          <div className="ag-agg-modal-title-wrap">
+            <span className="ag-agg-modal-icon" aria-hidden="true">
+              <Monitor size={17} />
+            </span>
+            <div>
+              <h2 className="ag-agg-modal-title">Set Up a Computer</h2>
+              <p className="ag-agg-modal-sub">
+                Install the lightweight open-source Rust host daemon to control your desktop over
+                encrypted P2P WebRTC.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="ag-agg-icon-btn"
+            onClick={onClose}
+            aria-label="Close setup modal"
+          >
+            <X size={16} />
+          </button>
+        </header>
+
+        <div className="ag-agg-modal-body">
+          {isTouchClient && (
+            <div className="ag-agg-mobile-note" role="note">
+              <Laptop size={15} aria-hidden="true" />
+              <span>
+                Installing on a computer? Choose macOS, Linux, or Windows below and copy or share the
+                command to your desktop.
+              </span>
+            </div>
+          )}
+
+          {/* Live Pairing Status Banner */}
+          <div
+            className={`ag-agg-pair-status${matchedPk ? ' is-paired' : ''}${
+              isExpired ? ' is-expired' : ''
+            }`}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="ag-agg-pair-status-left">
+              <span
+                className={`ag-agg-status-dot${
+                  matchedPk ? ' online' : isExpired ? ' offline' : ' listening'
+                }`}
+                aria-hidden="true"
+              />
+              <div className="ag-agg-pair-status-copy">
+                {matchedPk ? (
+                  <>
+                    <strong>Connected &amp; paired!</strong>
+                    <span>
+                      {matchedHost
+                        ? `${matchedHost.customLabel || matchedHost.name} is online and authorized.`
+                        : 'Your computer has paired with your Nostr key.'}
+                    </span>
+                  </>
+                ) : isExpired ? (
+                  <>
+                    <strong>Pairing token expired</strong>
+                    <span>Generate a fresh 15-minute pairing token to continue.</span>
+                  </>
+                ) : (
+                  <>
+                    <strong>Listening for your computer…</strong>
+                    <span className="tabular">
+                      Auto-authorizes automatically ·{' '}
+                      {effectivePairing ? formatCountdown(effectivePairing.expiresAt, nowMs) : '15:00'}{' '}
+                      remaining
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {matchedPk ? (
+              <button
+                type="button"
+                className="ag-agg-btn primary"
+                onClick={() => {
+                  onPlaySound?.('click')
+                  onClose()
+                  onConnectHost(matchedPk)
+                }}
+              >
+                <Play size={13} aria-hidden="true" />
+                <span>Connect Now</span>
+              </button>
+            ) : isExpired ? (
+              <button
+                type="button"
+                className="ag-agg-btn primary"
+                onClick={() => {
+                  onPlaySound?.('click')
+                  aggregate.startPairing(deviceName.trim() || defaultDeviceNameForOs(selectedOs))
+                }}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                <span>New Token</span>
+              </button>
+            ) : null}
+          </div>
+
+          {/* OS Selector + Device Name */}
+          <div className="ag-agg-setup-row">
+            <div className="ag-agg-os-tabs" role="tablist" aria-label="Target operating system">
+              {(
+                [
+                  { id: 'macos', label: 'macOS' },
+                  { id: 'linux', label: 'Linux' },
+                  { id: 'windows', label: 'Windows' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedOs === item.id}
+                  className={`ag-agg-os-tab${selectedOs === item.id ? ' active' : ''}`}
+                  onClick={() => handleSelectOs(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            <label className="ag-agg-field">
+              <span className="ag-agg-field-label">Device Name</span>
+              <input
+                type="text"
+                className="ag-agg-input"
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+                maxLength={48}
+                placeholder={defaultDeviceNameForOs(selectedOs)}
+              />
+            </label>
+          </div>
+
+          {commands && (
+            <>
+              {/* Option 1: Fastest 1-Command Terminal Install */}
+              <section className="ag-agg-install-card">
+                <div className="ag-agg-install-head">
+                  <div className="ag-agg-install-title-row">
+                    <Terminal size={14} aria-hidden="true" />
+                    <h3>Option 1: 1-Command Terminal Install</h3>
+                    <span className="ag-agg-tag-pill">Fastest</span>
+                  </div>
+                  <div className="ag-agg-install-btns">
+                    <button
+                      type="button"
+                      className="ag-agg-btn primary sm"
+                      onClick={() => void handleCopy('oneliner', commands.oneLiner)}
+                    >
+                      {copiedId === 'oneliner' ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy Command'}</span>
+                    </button>
+                    {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                      <button
+                        type="button"
+                        className="ag-agg-btn sm"
+                        onClick={() => void handleShareCommand()}
+                        aria-label="Share install command"
+                      >
+                        <Share2 size={13} />
+                        <span>Share</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <pre className="ag-agg-code mono">
+                  <code>{commands.oneLiner}</code>
+                </pre>
+              </section>
+
+              {/* Option 2: Download One-Click Installer */}
+              <section className="ag-agg-install-card">
+                <div className="ag-agg-install-head">
+                  <div className="ag-agg-install-title-row">
+                    <Download size={14} aria-hidden="true" />
+                    <h3>Option 2: Download One-Click Installer</h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="ag-agg-btn sm"
+                    onClick={handleDownloadScript}
+                  >
+                    <Download size={13} aria-hidden="true" />
+                    <span>Download {commands.scriptFilename}</span>
+                  </button>
+                </div>
+                <p className="ag-agg-install-hint">
+                  Pre-configured with your Nostr public key, pairing token, and relays. Double-click
+                  or run it on the target computer.
+                </p>
+              </section>
+
+              {/* Option 3: Build from Source (Rust Power Users) */}
+              <section className="ag-agg-install-card is-collapsible">
+                <button
+                  type="button"
+                  className="ag-agg-collapse-trigger"
+                  aria-expanded={showSourceBuild}
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    setShowSourceBuild((v) => !v)
+                  }}
+                >
+                  <span className="ag-agg-install-title-row">
+                    <Terminal size={14} aria-hidden="true" />
+                    <span>Option 3: Build from Source (Rust / Cargo)</span>
+                  </span>
+                  {showSourceBuild ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                </button>
+                {showSourceBuild && (
+                  <div className="ag-agg-collapse-body">
+                    <pre className="ag-agg-code mono">
+                      <code>{commands.sourceBuildCmd}</code>
+                    </pre>
+                    <button
+                      type="button"
+                      className="ag-agg-btn sm"
+                      onClick={() => void handleCopy('source', commands.sourceBuildCmd)}
+                    >
+                      {copiedId === 'source' ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedId === 'source' ? 'Copied' : 'Copy Cargo Command'}</span>
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {/* OS Permissions Guide */}
+              <section className="ag-agg-perms-box" aria-label="Operating system permissions">
+                <div className="ag-agg-perms-head">
+                  <ShieldCheck size={14} aria-hidden="true" />
+                  <span>{formatOsLabel(selectedOs)} Permissions</span>
+                </div>
+                <ol className="ag-agg-perms-list">
+                  {permissionsSteps.map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+                </ol>
+              </section>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+
+  return createPortal(modalEl, document.body)
+}
+
+/* ==========================================================================
+   Sub-component 2: Full-Stage P2P Remote Desktop Viewer (Desktop + Touchscreen)
+   ========================================================================== */
+interface RemoteDesktopViewerProps {
+  engine: AgnostrEngine
+  isMobileViewport: boolean
+  isTouchClient: boolean
+  onPlaySound?: (cue: SoundCue) => void
+}
+
+const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
+  engine,
+  isMobileViewport,
+  isTouchClient,
+  onPlaySound,
+}) => {
+  const { aggregate } = engine
+  const session = aggregate.activeSession!
+  const viewerRootRef = useRef<HTMLDivElement | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const mediaSurfaceRef = useRef<HTMLDivElement | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const softKeyInputRef = useRef<HTMLInputElement | null>(null)
+
+  const [touchMode, setTouchMode] = useState<TouchControlMode>(() =>
+    isTouchClient || isMobileViewport ? 'trackpad' : 'direct'
+  )
+  const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit')
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [touchBarCollapsed, setTouchBarCollapsed] = useState(false)
+  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false)
+  const [dragLock, setDragLock] = useState(false)
+  const [modifiers, setModifiers] = useState<ModifierLatchState>({
+    ctrl: false,
+    alt: false,
+    meta: false,
+    shift: false,
+  })
+  const [openMenu, setOpenMenu] = useState<
+    null | 'stats' | 'combos' | 'clipboard' | 'overflow'
+  >(null)
+  const [clipboardDraft, setClipboardDraft] = useState('')
+  const [zoomState, setZoomState] = useState<{ scale: number; panX: number; panY: number }>({
+    scale: 1,
+    panX: 0,
+    panY: 0,
+  })
+  const [cursorNorm, setCursorNorm] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 })
+  const [cursorPulse, setCursorPulse] = useState(false)
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number } | null>(null)
+
+  const cursorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 })
+  const zoomRef = useRef(zoomState)
+  const dragLockRef = useRef(dragLock)
+  const touchModeRef = useRef(touchMode)
+  const modifiersRef = useRef(modifiers)
+  const lastMoveSentAtRef = useRef(0)
+  const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
+  const moveRafRef = useRef<number | null>(null)
+  const pulseTimerRef = useRef<number | null>(null)
+
+  // Active touch gesture tracking
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const gestureRef = useRef<{
+    kind: 'none' | 'one' | 'two'
+    startX: number
+    startY: number
+    lastX: number
+    lastY: number
+    totalMove: number
+    startedAt: number
+    longPressTriggered: boolean
+    longPressDragActive: boolean
+    longPressTimer: number | null
+    pinchStartDist: number
+    pinchStartScale: number
+    pinchLastMidX: number
+    pinchLastMidY: number
+    twoFingerMoved: number
+  }>({
+    kind: 'none',
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    totalMove: 0,
+    startedAt: 0,
+    longPressTriggered: false,
+    longPressDragActive: false,
+    longPressTimer: null,
+    pinchStartDist: 0,
+    pinchStartScale: 1,
+    pinchLastMidX: 0,
+    pinchLastMidY: 0,
+    twoFingerMoved: 0,
+  })
+
+  useEffect(() => {
+    zoomRef.current = zoomState
+  }, [zoomState])
+
+  useEffect(() => {
+    dragLockRef.current = dragLock
+  }, [dragLock])
+
+  useEffect(() => {
+    touchModeRef.current = touchMode
+  }, [touchMode])
+
+  useEffect(() => {
+    modifiersRef.current = modifiers
+  }, [modifiers])
+
+  // Intercept hardware/browser back to disconnect viewer before leaving Aggregate
+  useBackHandler(true, () => {
+    aggregate.disconnectSession('user-back')
+  })
+
+  // Attach remote MediaStream to <video>
+  useEffect(() => {
+    const vid = videoRef.current
+    if (!vid) return
+    if (session.remoteStream) {
+      if (vid.srcObject !== session.remoteStream) {
+        vid.srcObject = session.remoteStream
+      }
+      vid.play().catch(() => {})
+    } else if (vid.srcObject) {
+      vid.srcObject = null
+    }
+  }, [session.remoteStream])
+
+  // Track Fullscreen API state cleanly
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement))
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => document.removeEventListener('fullscreenchange', onFsChange)
+  }, [])
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    const gRef = gestureRef
+    return () => {
+      if (moveRafRef.current !== null) window.cancelAnimationFrame(moveRafRef.current)
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+      if (gRef.current.longPressTimer !== null) {
+        window.clearTimeout(gRef.current.longPressTimer)
+      }
+    }
+  }, [])
+
+  // Dismiss popovers on outside click
+  useEffect(() => {
+    if (!openMenu) return
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('.ag-agg-popover-anchor')) return
+      setOpenMenu(null)
+    }
+    window.addEventListener('pointerdown', onDown)
+    return () => window.removeEventListener('pointerdown', onDown)
+  }, [openMenu])
+
+  const triggerCursorPulse = useCallback(() => {
+    setCursorPulse(true)
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+    pulseTimerRef.current = window.setTimeout(() => {
+      setCursorPulse(false)
+      pulseTimerRef.current = null
+    }, 240)
+  }, [])
+
+  const schedulePointerMove = useCallback(
+    (xNorm: number, yNorm: number) => {
+      const nx = clamp(xNorm, 0, 1)
+      const ny = clamp(yNorm, 0, 1)
+      cursorRef.current = { x: nx, y: ny }
+      setCursorNorm({ x: nx, y: ny })
+      pendingMoveRef.current = { x: nx, y: ny }
+      const now = performance.now()
+      if (now - lastMoveSentAtRef.current >= 14) {
+        lastMoveSentAtRef.current = now
+        aggregate.sendPointerMove(nx, ny)
+        pendingMoveRef.current = null
+        return
+      }
+      if (moveRafRef.current === null) {
+        moveRafRef.current = window.requestAnimationFrame(() => {
+          moveRafRef.current = null
+          const pt = pendingMoveRef.current
+          if (pt) {
+            lastMoveSentAtRef.current = performance.now()
+            aggregate.sendPointerMove(pt.x, pt.y)
+            pendingMoveRef.current = null
+          }
+        })
+      }
+    },
+    [aggregate]
+  )
+
+  const clearLatchedModifiers = useCallback(() => {
+    setModifiers((prev) =>
+      prev.ctrl || prev.alt || prev.meta || prev.shift
+        ? { ctrl: false, alt: false, meta: false, shift: false }
+        : prev
+    )
+  }, [])
+
+  const toggleDragLock = useCallback(() => {
+    onPlaySound?.('click')
+    setDragLock((prev) => {
+      const next = !prev
+      const { x, y } = cursorRef.current
+      aggregate.sendPointerButton(next ? 'down' : 'up', 0, x, y)
+      return next
+    })
+  }, [aggregate, onPlaySound])
+
+  // Compute exact rendered content rectangle inside the stage (accounts for aspect-ratio letterboxing & local zoom/pan)
+  const getMediaRect = useCallback((): {
+    left: number
+    top: number
+    width: number
+    height: number
+  } | null => {
+    const surface = mediaSurfaceRef.current
+    if (!surface) return null
+    const rect = surface.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
+
+    const activeDisplay =
+      session.displays[session.activeDisplayIndex] ?? session.displays[0] ?? null
+    const intrinsicW =
+      videoDims?.width ??
+      session.fallbackFrameSize?.width ??
+      activeDisplay?.width ??
+      1920
+    const intrinsicH =
+      videoDims?.height ??
+      session.fallbackFrameSize?.height ??
+      activeDisplay?.height ??
+      1080
+
+    if (intrinsicW <= 0 || intrinsicH <= 0) {
+      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    }
+
+    const boxAspect = rect.width / rect.height
+    const mediaAspect = intrinsicW / intrinsicH
+    if (boxAspect > mediaAspect) {
+      const renderedW = rect.height * mediaAspect
+      const padX = (rect.width - renderedW) / 2
+      return { left: rect.left + padX, top: rect.top, width: renderedW, height: rect.height }
+    }
+    const renderedH = rect.width / mediaAspect
+    const padY = (rect.height - renderedH) / 2
+    return { left: rect.left, top: rect.top + padY, width: rect.width, height: renderedH }
+  }, [session.activeDisplayIndex, session.displays, session.fallbackFrameSize, videoDims])
+
+  const clientPointToNormalized = useCallback(
+    (clientX: number, clientY: number): { x: number; y: number } | null => {
+      const rect = getMediaRect()
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null
+      return {
+        x: clamp((clientX - rect.left) / rect.width, 0, 1),
+        y: clamp((clientY - rect.top) / rect.height, 0, 1),
+      }
+    },
+    [getMediaRect]
+  )
+
+  const clampPan = useCallback((scale: number, panX: number, panY: number) => {
+    if (scale <= 1.001) return { scale: 1, panX: 0, panY: 0 }
+    const stage = stageRef.current
+    const maxX = stage ? (stage.clientWidth * (scale - 1)) / 2 : 300
+    const maxY = stage ? (stage.clientHeight * (scale - 1)) / 2 : 200
+    return {
+      scale,
+      panX: clamp(panX, -maxX, maxX),
+      panY: clamp(panY, -maxY, maxY),
+    }
+  }, [])
+
+  const resetZoom = useCallback(() => {
+    onPlaySound?.('click')
+    setZoomState({ scale: 1, panX: 0, panY: 0 })
+  }, [onPlaySound])
+
+  const clearLongPressTimer = () => {
+    if (gestureRef.current.longPressTimer !== null) {
+      window.clearTimeout(gestureRef.current.longPressTimer)
+      gestureRef.current.longPressTimer = null
+    }
+  }
+
+  // Pointer handlers (Desktop Mouse + Full Multi-Touch Trackpad / Direct / Pinch-Zoom)
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (session.phase !== 'connected') return
+    if (e.pointerType === 'mouse') {
+      stageRef.current?.focus({ preventScroll: true })
+      const pt = clientPointToNormalized(e.clientX, e.clientY)
+      if (!pt) return
+      const btn: 0 | 1 | 2 = e.button === 2 ? 2 : e.button === 1 ? 1 : 0
+      schedulePointerMove(pt.x, pt.y)
+      aggregate.sendPointerButton('down', btn, pt.x, pt.y)
+      return
+    }
+
+    // Touch / Pen gesture handling
+    e.preventDefault()
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      // ignore
+    }
+    activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    const touches = Array.from(activeTouchesRef.current.values())
+    const g = gestureRef.current
+
+    if (touches.length === 1) {
+      clearLongPressTimer()
+      g.kind = 'one'
+      g.startX = e.clientX
+      g.startY = e.clientY
+      g.lastX = e.clientX
+      g.lastY = e.clientY
+      g.totalMove = 0
+      g.startedAt = Date.now()
+      g.longPressTriggered = false
+      g.longPressDragActive = false
+
+      const startClientX = e.clientX
+      const startClientY = e.clientY
+      g.longPressTimer = window.setTimeout(() => {
+        if (g.kind !== 'one' || g.totalMove > 10) return
+        g.longPressTriggered = true
+        if (touchModeRef.current === 'direct') {
+          // Direct mode long-press => Right Click at exact touch location
+          const pt = clientPointToNormalized(startClientX, startClientY)
+          if (pt) {
+            schedulePointerMove(pt.x, pt.y)
+            aggregate.sendPointerButton('down', 2, pt.x, pt.y)
+            aggregate.sendPointerButton('up', 2, pt.x, pt.y)
+            triggerCursorPulse()
+          }
+        } else {
+          // Trackpad mode long-press => Click & Hold Drag until lift
+          g.longPressDragActive = true
+          const { x, y } = cursorRef.current
+          aggregate.sendPointerButton('down', 0, x, y)
+          triggerCursorPulse()
+        }
+      }, 390)
+    } else if (touches.length >= 2) {
+      clearLongPressTimer()
+      if (g.longPressDragActive) {
+        const { x, y } = cursorRef.current
+        aggregate.sendPointerButton('up', 0, x, y)
+        g.longPressDragActive = false
+      }
+      const [t0, t1] = touches
+      const dist = Math.hypot(t1.x - t0.x, t1.y - t0.y)
+      const midX = (t0.x + t1.x) / 2
+      const midY = (t0.y + t1.y) / 2
+      g.kind = 'two'
+      g.startedAt = Date.now()
+      g.pinchStartDist = Math.max(10, dist)
+      g.pinchStartScale = zoomRef.current.scale
+      g.pinchLastMidX = midX
+      g.pinchLastMidY = midY
+      g.twoFingerMoved = 0
+    }
+  }
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (session.phase !== 'connected') return
+    if (e.pointerType === 'mouse') {
+      const pt = clientPointToNormalized(e.clientX, e.clientY)
+      if (pt) schedulePointerMove(pt.x, pt.y)
+      return
+    }
+
+    if (!activeTouchesRef.current.has(e.pointerId)) return
+    e.preventDefault()
+    activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    const touches = Array.from(activeTouchesRef.current.values())
+    const g = gestureRef.current
+
+    if (touches.length === 1 && g.kind === 'one') {
+      const dx = e.clientX - g.lastX
+      const dy = e.clientY - g.lastY
+      g.lastX = e.clientX
+      g.lastY = e.clientY
+      g.totalMove += Math.hypot(dx, dy)
+      if (g.totalMove > 10) clearLongPressTimer()
+
+      if (touchModeRef.current === 'trackpad') {
+        const mediaRect = getMediaRect()
+        const denomW = Math.max(240, mediaRect?.width ?? 360)
+        const denomH = Math.max(180, mediaRect?.height ?? 240)
+        const sensitivity = 1.35 / Math.max(1, zoomRef.current.scale * 0.7)
+        const nextX = clamp(cursorRef.current.x + (dx / denomW) * sensitivity, 0, 1)
+        const nextY = clamp(cursorRef.current.y + (dy / denomH) * sensitivity, 0, 1)
+        schedulePointerMove(nextX, nextY)
+      } else if (dragLockRef.current) {
+        const pt = clientPointToNormalized(e.clientX, e.clientY)
+        if (pt) schedulePointerMove(pt.x, pt.y)
+      } else if (zoomRef.current.scale > 1.02) {
+        setZoomState((prev) => clampPan(prev.scale, prev.panX + dx, prev.panY + dy))
+      }
+    } else if (touches.length >= 2 && g.kind === 'two') {
+      const [t0, t1] = touches
+      const dist = Math.hypot(t1.x - t0.x, t1.y - t0.y)
+      const midX = (t0.x + t1.x) / 2
+      const midY = (t0.y + t1.y) / 2
+      const dMidX = midX - g.pinchLastMidX
+      const dMidY = midY - g.pinchLastMidY
+      g.pinchLastMidX = midX
+      g.pinchLastMidY = midY
+      g.twoFingerMoved += Math.hypot(dMidX, dMidY)
+
+      const pinchRatio = dist / g.pinchStartDist
+      const isPinching = Math.abs(pinchRatio - 1) > 0.08
+      if (isPinching) {
+        const targetScale = clamp(g.pinchStartScale * pinchRatio, MIN_LOCAL_ZOOM, MAX_LOCAL_ZOOM)
+        setZoomState((prev) => clampPan(targetScale, prev.panX + dMidX, prev.panY + dMidY))
+      } else if (Math.abs(dMidX) + Math.abs(dMidY) > 1.5) {
+        // Two-finger smooth scroll wheel (or pan when zoomed if primarily horizontal/zoomed)
+        aggregate.sendWheel(-dMidX * 1.4, -dMidY * 1.8)
+      }
+    }
+  }
+
+  const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (session.phase !== 'connected') return
+    if (e.pointerType === 'mouse') {
+      const pt = clientPointToNormalized(e.clientX, e.clientY)
+      if (!pt) return
+      const btn: 0 | 1 | 2 = e.button === 2 ? 2 : e.button === 1 ? 1 : 0
+      aggregate.sendPointerButton('up', btn, pt.x, pt.y)
+      return
+    }
+
+    activeTouchesRef.current.delete(e.pointerId)
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+    } catch {
+      // ignore
+    }
+
+    const g = gestureRef.current
+    clearLongPressTimer()
+
+    if (g.kind === 'one' && activeTouchesRef.current.size === 0) {
+      const elapsed = Date.now() - g.startedAt
+      if (g.longPressDragActive) {
+        const { x, y } = cursorRef.current
+        aggregate.sendPointerButton('up', 0, x, y)
+        g.longPressDragActive = false
+      } else if (!g.longPressTriggered && g.totalMove < 10 && elapsed < 300) {
+        if (touchModeRef.current === 'direct') {
+          const pt = clientPointToNormalized(e.clientX, e.clientY)
+          if (pt) {
+            schedulePointerMove(pt.x, pt.y)
+            aggregate.sendPointerButton('down', 0, pt.x, pt.y)
+            aggregate.sendPointerButton('up', 0, pt.x, pt.y)
+            triggerCursorPulse()
+          }
+        } else if (!dragLockRef.current) {
+          const { x, y } = cursorRef.current
+          aggregate.sendPointerButton('down', 0, x, y)
+          aggregate.sendPointerButton('up', 0, x, y)
+          triggerCursorPulse()
+        }
+      }
+      g.kind = 'none'
+    } else if (g.kind === 'two' && activeTouchesRef.current.size === 0) {
+      const elapsed = Date.now() - g.startedAt
+      if (g.twoFingerMoved < 16 && elapsed < 280) {
+        // 2-finger tap => Right Click!
+        const { x, y } = cursorRef.current
+        aggregate.sendPointerButton('down', 2, x, y)
+        aggregate.sendPointerButton('up', 2, x, y)
+        triggerCursorPulse()
+      }
+      g.kind = 'none'
+    }
+  }
+
+  const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (session.phase !== 'connected') return
+    e.preventDefault()
+    aggregate.sendWheel(e.deltaX, e.deltaY)
+  }
+
+  // Desktop hardware keyboard capture when stage is focused
+  const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (session.phase !== 'connected') return
+    if (document.activeElement === softKeyInputRef.current) return
+    e.preventDefault()
+    e.stopPropagation()
+    const m = modifiersRef.current
+    aggregate.sendKey('down', {
+      code: e.code,
+      key: e.key,
+      shift: e.shiftKey || m.shift,
+      ctrl: e.ctrlKey || m.ctrl,
+      alt: e.altKey || m.alt,
+      meta: e.metaKey || m.meta,
+    })
+  }
+
+  const handleStageKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (session.phase !== 'connected') return
+    if (document.activeElement === softKeyInputRef.current) return
+    e.preventDefault()
+    e.stopPropagation()
+    const m = modifiersRef.current
+    aggregate.sendKey('up', {
+      code: e.code,
+      key: e.key,
+      shift: e.shiftKey || m.shift,
+      ctrl: e.ctrlKey || m.ctrl,
+      alt: e.altKey || m.alt,
+      meta: e.metaKey || m.meta,
+    })
+  }
+
+  // Native Mobile Soft Keyboard Bridge
+  const handleToggleSoftKeyboard = useCallback(() => {
+    onPlaySound?.('click')
+    const input = softKeyInputRef.current
+    if (!input) return
+    if (softKeyboardOpen && document.activeElement === input) {
+      input.blur()
+      setSoftKeyboardOpen(false)
+    } else {
+      input.value = SOFT_KEY_SENTINEL
+      input.focus({ preventScroll: true })
+      try {
+        input.setSelectionRange(1, 1)
+      } catch {
+        // ignore
+      }
+      setSoftKeyboardOpen(true)
+    }
+  }, [onPlaySound, softKeyboardOpen])
+
+  const handleSoftInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = e.target.value
+    if (val.length === 0) {
+      // Backspace deleted the sentinel character
+      const m = modifiersRef.current
+      aggregate.sendKey('down', {
+        code: 'Backspace',
+        key: 'Backspace',
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+        shift: m.shift,
+      })
+      aggregate.sendKey('up', {
+        code: 'Backspace',
+        key: 'Backspace',
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+        shift: m.shift,
+      })
+      clearLatchedModifiers()
+    } else {
+      const inserted = val.startsWith(SOFT_KEY_SENTINEL) ? val.slice(1) : val
+      if (inserted.length > 0) {
+        const m = modifiersRef.current
+        const hasMod = m.ctrl || m.alt || m.meta
+        if (hasMod && inserted.length === 1) {
+          const ch = inserted[0]
+          const code = keyCodeForSingleChar(ch)
+          aggregate.sendKey('down', {
+            code,
+            key: ch,
+            ctrl: m.ctrl,
+            alt: m.alt,
+            meta: m.meta,
+            shift: m.shift,
+          })
+          aggregate.sendKey('up', {
+            code,
+            key: ch,
+            ctrl: m.ctrl,
+            alt: m.alt,
+            meta: m.meta,
+            shift: m.shift,
+          })
+          clearLatchedModifiers()
+        } else {
+          aggregate.sendText(inserted)
+          if (m.shift) clearLatchedModifiers()
+        }
+      }
+    }
+    e.target.value = SOFT_KEY_SENTINEL
+    try {
+      e.target.setSelectionRange(1, 1)
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleSoftInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const specialKeys = new Set([
+      'Enter',
+      'Tab',
+      'Escape',
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+    ])
+    if (!specialKeys.has(e.key)) return
+    e.preventDefault()
+    const m = modifiersRef.current
+    aggregate.sendKey('down', {
+      code: e.code || e.key,
+      key: e.key,
+      ctrl: e.ctrlKey || m.ctrl,
+      alt: e.altKey || m.alt,
+      meta: e.metaKey || m.meta,
+      shift: e.shiftKey || m.shift,
+    })
+    aggregate.sendKey('up', {
+      code: e.code || e.key,
+      key: e.key,
+      ctrl: e.ctrlKey || m.ctrl,
+      alt: e.altKey || m.alt,
+      meta: e.metaKey || m.meta,
+      shift: e.shiftKey || m.shift,
+    })
+    clearLatchedModifiers()
+  }
+
+  const handleToggleFullscreen = async () => {
+    onPlaySound?.('click')
+    const el = viewerRootRef.current
+    if (!el) return
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else if (el.requestFullscreen) {
+        await el.requestFullscreen()
+      }
+    } catch {
+      // Ignore fullscreen denial
+    }
+  }
+
+  const handleSendClipboard = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!clipboardDraft) return
+    onPlaySound?.('click')
+    aggregate.sendClipboard(clipboardDraft)
+    setClipboardDraft('')
+    setOpenMenu(null)
+    engine.pushToast('success', 'Sent clipboard to remote desktop')
+  }
+
+  const handleSendQuickKey = (key: string, code: string) => {
+    onPlaySound?.('click')
+    const m = modifiersRef.current
+    aggregate.sendKey('down', {
+      code,
+      key,
+      ctrl: m.ctrl,
+      alt: m.alt,
+      meta: m.meta,
+      shift: m.shift,
+    })
+    aggregate.sendKey('up', {
+      code,
+      key,
+      ctrl: m.ctrl,
+      alt: m.alt,
+      meta: m.meta,
+      shift: m.shift,
+    })
+    clearLatchedModifiers()
+  }
+
+  const phaseHeadline =
+    session.phase === 'signaling'
+      ? 'Exchanging NIP-44 encrypted handshake…'
+      : session.phase === 'connecting'
+        ? 'Establishing direct P2P WebRTC tunnel…'
+        : session.phase === 'reconnecting'
+          ? 'Reconnecting encrypted P2P session…'
+          : session.phase === 'error'
+            ? 'Connection failed'
+            : ''
+
+  const showVirtualCursor = session.phase === 'connected' && touchMode === 'trackpad'
+  const showTouchBar = isTouchClient || isMobileViewport || touchMode === 'trackpad'
+  const hasStreamOrFrame = Boolean(session.remoteStream || session.fallbackFrameDataUrl)
+
+  return (
+    <div
+      ref={viewerRootRef}
+      className={`ag-agg-viewer${isFullscreen ? ' is-fullscreen' : ''}`}
+      data-no-swipe="true"
+    >
+      {/* Hidden Soft-Keyboard Bridge Input (Mobile iOS Safari & Android Chrome) */}
+      <input
+        ref={softKeyInputRef}
+        type="text"
+        className="ag-agg-softkey-input"
+        defaultValue={SOFT_KEY_SENTINEL}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        enterKeyHint="send"
+        aria-label="Remote desktop keyboard input"
+        onChange={handleSoftInputChange}
+        onKeyDown={handleSoftInputKeyDown}
+        onFocus={() => setSoftKeyboardOpen(true)}
+        onBlur={() => setSoftKeyboardOpen(false)}
+      />
+
+      {/* Top Viewer Control Bar */}
+      <header className="ag-agg-viewer-bar">
+        <div className="ag-agg-viewer-left">
+          <span
+            className={`ag-agg-status-dot${
+              session.phase === 'connected'
+                ? ' online'
+                : session.phase === 'error'
+                  ? ' error'
+                  : ' listening'
+            }`}
+            aria-hidden="true"
+          />
+          <span className="ag-agg-viewer-host truncate">{session.hostName}</span>
+
+          {/* E2EE P2P Security & Stats Pill */}
+          <div className="ag-agg-popover-anchor">
+            <button
+              type="button"
+              className={`ag-agg-e2ee-pill${openMenu === 'stats' ? ' active' : ''}`}
+              onClick={() => setOpenMenu((m) => (m === 'stats' ? null : 'stats'))}
+              aria-expanded={openMenu === 'stats'}
+              title={`${session.stats.e2eeCipher || 'DTLS-SRTP + AES-256-GCM'} · ${formatTransportLabel(session.stats.transport)}`}
+            >
+              <Lock size={11} aria-hidden="true" />
+              <span>E2EE P2P</span>
+              {session.stats.rttMs !== null && !isMobileViewport && (
+                <span className="ag-agg-stat-mini tabular">{Math.round(session.stats.rttMs)}ms</span>
+              )}
+            </button>
+            {openMenu === 'stats' && (
+              <div className="ag-agg-popover" role="dialog" aria-label="Connection security and telemetry">
+                <div className="ag-agg-popover-title">
+                  <ShieldCheck size={14} aria-hidden="true" />
+                  <span>Double-Layer End-to-End Encryption</span>
+                </div>
+                <dl className="ag-agg-stats-dl tabular">
+                  <div>
+                    <dt>Encryption</dt>
+                    <dd>{session.stats.e2eeCipher || 'DTLS-SRTP + AES-256-GCM'}</dd>
+                  </div>
+                  <div>
+                    <dt>Transport</dt>
+                    <dd>{formatTransportLabel(session.stats.transport)}</dd>
+                  </div>
+                  <div>
+                    <dt>DTLS Check</dt>
+                    <dd>{session.stats.dtlsFingerprintVerified ? 'Verified' : 'Pending'}</dd>
+                  </div>
+                  <div>
+                    <dt>Latency (RTT)</dt>
+                    <dd>{session.stats.rttMs !== null ? `${Math.round(session.stats.rttMs)} ms` : '—'}</dd>
+                  </div>
+                  <div>
+                    <dt>Video</dt>
+                    <dd>
+                      {session.stats.codec ? session.stats.codec.toUpperCase() : '—'}
+                      {session.stats.fps !== null ? ` · ${Math.round(session.stats.fps)} fps` : ''}
+                      {session.stats.bitrateKbps !== null
+                        ? ` · ${Math.round(session.stats.bitrateKbps)} kbps`
+                        : ''}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="ag-agg-viewer-controls">
+          {/* Touch / Trackpad Mode Toggle */}
+          <button
+            type="button"
+            className={`ag-agg-ctrl-btn${touchMode === 'trackpad' ? ' active' : ''}`}
+            onClick={() => {
+              onPlaySound?.('click')
+              setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
+            }}
+            title={
+              touchMode === 'trackpad'
+                ? 'Trackpad mode (drag moves virtual cursor) — tap for Direct Touch'
+                : 'Direct mode (tap clicks exact spot) — tap for Trackpad'
+            }
+            aria-label={`Switch pointer mode (current: ${touchMode})`}
+          >
+            {touchMode === 'trackpad' ? <MousePointer2 size={14} /> : <Hand size={14} />}
+            <span className="ag-agg-ctrl-label">
+              {touchMode === 'trackpad' ? 'Trackpad' : 'Direct'}
+            </span>
+          </button>
+
+          {/* Soft Keyboard Toggle (Always reachable on mobile & touch) */}
+          <button
+            type="button"
+            className={`ag-agg-ctrl-btn${softKeyboardOpen ? ' active' : ''}`}
+            onClick={handleToggleSoftKeyboard}
+            aria-pressed={softKeyboardOpen}
+            title="Toggle on-screen keyboard"
+            aria-label="Toggle keyboard"
+          >
+            <Keyboard size={14} />
+            <span className="ag-agg-ctrl-label">Keys</span>
+          </button>
+
+          {/* Desktop Controls (collapsed into overflow menu on <= 640px mobile) */}
+          {!isMobileViewport && (
+            <>
+              {session.displays.length > 1 && (
+                <select
+                  className="ag-agg-ctrl-select"
+                  value={session.activeDisplayIndex}
+                  onChange={(e) => {
+                    onPlaySound?.('click')
+                    aggregate.selectDisplay(Number(e.target.value))
+                  }}
+                  aria-label="Select remote display"
+                >
+                  {session.displays.map((d, idx) => (
+                    <option key={d.id} value={idx}>
+                      {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <select
+                className="ag-agg-ctrl-select"
+                value={session.quality}
+                onChange={(e) => {
+                  onPlaySound?.('click')
+                  aggregate.setQualityPreset(e.target.value as AggregateQualityPreset)
+                }}
+                aria-label="Stream quality preset"
+              >
+                {QUALITY_OPTIONS.map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {q.label}
+                  </option>
+                ))}
+              </select>
+
+              <div className="ag-agg-popover-anchor">
+                <button
+                  type="button"
+                  className={`ag-agg-ctrl-btn${openMenu === 'combos' ? ' active' : ''}`}
+                  onClick={() => setOpenMenu((m) => (m === 'combos' ? null : 'combos'))}
+                  aria-expanded={openMenu === 'combos'}
+                  title="Send special key combinations"
+                >
+                  <KeyRound size={14} />
+                  <span className="ag-agg-ctrl-label">Combos</span>
+                </button>
+                {openMenu === 'combos' && (
+                  <div className="ag-agg-popover ag-agg-popover-right" role="menu">
+                    <div className="ag-agg-popover-title">Special Keys</div>
+                    <div className="ag-agg-menu-list">
+                      {SPECIAL_COMBOS.map((combo) => (
+                        <button
+                          key={combo.id}
+                          type="button"
+                          role="menuitem"
+                          className="ag-agg-menu-item"
+                          onClick={() => {
+                            onPlaySound?.('click')
+                            aggregate.sendCombo(combo.id)
+                            setOpenMenu(null)
+                          }}
+                        >
+                          <span>{combo.label}</span>
+                          <span className="ag-agg-menu-hint">{combo.hint}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="ag-agg-popover-anchor">
+                <button
+                  type="button"
+                  className={`ag-agg-ctrl-btn${openMenu === 'clipboard' ? ' active' : ''}`}
+                  onClick={() => setOpenMenu((m) => (m === 'clipboard' ? null : 'clipboard'))}
+                  aria-expanded={openMenu === 'clipboard'}
+                  title="Send text to remote clipboard"
+                >
+                  <ClipboardPaste size={14} />
+                </button>
+                {openMenu === 'clipboard' && (
+                  <div className="ag-agg-popover ag-agg-popover-right" role="dialog" aria-label="Send clipboard">
+                    <div className="ag-agg-popover-title">Send to Remote Clipboard</div>
+                    <form className="ag-agg-clip-form" onSubmit={handleSendClipboard}>
+                      <textarea
+                        className="ag-agg-clip-input"
+                        rows={3}
+                        value={clipboardDraft}
+                        onChange={(e) => setClipboardDraft(e.target.value)}
+                        placeholder="Paste or type text to sync…"
+                      />
+                      <button
+                        type="submit"
+                        className="ag-agg-btn primary sm"
+                        disabled={!clipboardDraft}
+                      >
+                        Send Clipboard
+                      </button>
+                    </form>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className={`ag-agg-ctrl-btn${fitMode === 'actual' ? ' active' : ''}`}
+                onClick={() => {
+                  onPlaySound?.('click')
+                  setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'))
+                }}
+                title={fitMode === 'fit' ? 'Switch to 1:1 native pixels' : 'Fit screen to viewport'}
+              >
+                <span className="mono">{fitMode === 'fit' ? 'Fit' : '1:1'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="ag-agg-ctrl-btn"
+                onClick={() => void handleToggleFullscreen()}
+                title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              >
+                {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              </button>
+            </>
+          )}
+
+          {/* Mobile Overflow Menu (Display, Quality, Combos, Clipboard, Fit, Fullscreen) */}
+          {isMobileViewport && (
+            <div className="ag-agg-popover-anchor">
+              <button
+                type="button"
+                className={`ag-agg-ctrl-btn${openMenu === 'overflow' ? ' active' : ''}`}
+                onClick={() => setOpenMenu((m) => (m === 'overflow' ? null : 'overflow'))}
+                aria-expanded={openMenu === 'overflow'}
+                aria-label="More remote controls"
+                title="More controls"
+              >
+                <MoreHorizontal size={15} />
+              </button>
+              {openMenu === 'overflow' && (
+                <div className="ag-agg-popover ag-agg-popover-right ag-agg-overflow-pop" role="dialog">
+                  {session.displays.length > 1 && (
+                    <label className="ag-agg-ov-row">
+                      <span>Display</span>
+                      <select
+                        className="ag-agg-ctrl-select"
+                        value={session.activeDisplayIndex}
+                        onChange={(e) => aggregate.selectDisplay(Number(e.target.value))}
+                      >
+                        {session.displays.map((d, idx) => (
+                          <option key={d.id} value={idx}>
+                            {d.name || `Display ${idx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <label className="ag-agg-ov-row">
+                    <span>Quality</span>
+                    <select
+                      className="ag-agg-ctrl-select"
+                      value={session.quality}
+                      onChange={(e) =>
+                        aggregate.setQualityPreset(e.target.value as AggregateQualityPreset)
+                      }
+                    >
+                      {QUALITY_OPTIONS.map((q) => (
+                        <option key={q.id} value={q.id}>
+                          {q.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="ag-agg-ov-section">
+                    <span className="ag-agg-ov-label">Special Keys</span>
+                    <div className="ag-agg-ov-chips">
+                      {SPECIAL_COMBOS.map((combo) => (
+                        <button
+                          key={combo.id}
+                          type="button"
+                          className="ag-agg-ov-chip"
+                          onClick={() => {
+                            onPlaySound?.('click')
+                            aggregate.sendCombo(combo.id)
+                            setOpenMenu(null)
+                          }}
+                        >
+                          {combo.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <form className="ag-agg-clip-form" onSubmit={handleSendClipboard}>
+                    <input
+                      type="text"
+                      className="ag-agg-input"
+                      value={clipboardDraft}
+                      onChange={(e) => setClipboardDraft(e.target.value)}
+                      placeholder="Send text to clipboard…"
+                    />
+                    <button
+                      type="submit"
+                      className="ag-agg-btn primary sm"
+                      disabled={!clipboardDraft}
+                    >
+                      Send
+                    </button>
+                  </form>
+                  <div className="ag-agg-ov-actions">
+                    <button
+                      type="button"
+                      className="ag-agg-btn sm"
+                      onClick={() => {
+                        setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'))
+                        setOpenMenu(null)
+                      }}
+                    >
+                      <Sliders size={13} />
+                      <span>{fitMode === 'fit' ? 'Scale: Fit' : 'Scale: 1:1'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ag-agg-btn sm"
+                      onClick={() => {
+                        setOpenMenu(null)
+                        void handleToggleFullscreen()
+                      }}
+                    >
+                      {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                      <span>{isFullscreen ? 'Exit Full' : 'Fullscreen'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Disconnect Button */}
+          <button
+            type="button"
+            className="ag-agg-ctrl-btn danger"
+            onClick={() => {
+              onPlaySound?.('click')
+              aggregate.disconnectSession('user-disconnect')
+            }}
+            aria-label="Disconnect remote desktop"
+            title="Disconnect"
+          >
+            <Power size={14} />
+            <span className="ag-agg-ctrl-label">Disconnect</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Interactive Full-Bleed Remote Desktop Stage */}
+      <div
+        ref={stageRef}
+        tabIndex={0}
+        className={`ag-agg-stage${fitMode === 'actual' ? ' is-actual' : ''}${
+          showVirtualCursor ? ' has-virtual-cursor' : ''
+        }`}
+        role="application"
+        aria-label={`Remote desktop stream for ${session.hostName}`}
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={handleStagePointerUp}
+        onPointerCancel={handleStagePointerUp}
+        onWheel={handleStageWheel}
+        onKeyDown={handleStageKeyDown}
+        onKeyUp={handleStageKeyUp}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        <div
+          ref={mediaSurfaceRef}
+          className="ag-agg-viewport-inner"
+          style={{
+            transform: `translate(${zoomState.panX.toFixed(1)}px, ${zoomState.panY.toFixed(
+              1
+            )}px) scale(${zoomState.scale.toFixed(3)})`,
+          }}
+        >
+          {session.remoteStream ? (
+            <video
+              ref={videoRef}
+              className="ag-agg-video"
+              autoPlay
+              playsInline
+              muted
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget
+                if (v.videoWidth > 0 && v.videoHeight > 0) {
+                  setVideoDims({ width: v.videoWidth, height: v.videoHeight })
+                }
+              }}
+            />
+          ) : session.fallbackFrameDataUrl ? (
+            <img
+              src={session.fallbackFrameDataUrl}
+              alt={`Live remote screen of ${session.hostName}`}
+              className="ag-agg-video"
+              draggable={false}
+            />
+          ) : null}
+
+          {/* Lightweight Virtual Cursor Overlay (Trackpad Mode) */}
+          {showVirtualCursor && hasStreamOrFrame && (
+            <div
+              className={`ag-agg-vcursor${cursorPulse ? ' is-pulse' : ''}${
+                dragLock ? ' is-drag-locked' : ''
+              }`}
+              style={{
+                left: `${(cursorNorm.x * 100).toFixed(2)}%`,
+                top: `${(cursorNorm.y * 100).toFixed(2)}%`,
+              }}
+              aria-hidden="true"
+            >
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                <path
+                  d="M3 2L16.5 9.8L10.3 11.4L7.7 17.3L3 2Z"
+                  fill="#ffffff"
+                  stroke="#0b0e14"
+                  strokeWidth="1.6"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          )}
+        </div>
+
+        {/* Floating Reset Zoom Pill */}
+        {zoomState.scale > 1.02 && (
+          <button
+            type="button"
+            className="ag-agg-reset-zoom-pill mono"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={resetZoom}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>Reset Zoom ({zoomState.scale.toFixed(1)}×)</span>
+          </button>
+        )}
+
+        {/* Connecting / Reconnecting / Error Overlay */}
+        {session.phase !== 'connected' && (
+          <div
+            className="ag-agg-stage-overlay"
+            role="status"
+            aria-live="polite"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div className="ag-agg-stage-card">
+              {session.phase === 'error' ? (
+                <Power size={24} className="ag-agg-overlay-err-icon" aria-hidden="true" />
+              ) : (
+                <RefreshCw size={24} className="ag-spin ag-agg-overlay-spin" aria-hidden="true" />
+              )}
+              <h3 className="ag-agg-overlay-title">{phaseHeadline}</h3>
+              <p className="ag-agg-overlay-sub">
+                {session.phase === 'error'
+                  ? session.error || 'Could not establish an encrypted peer-to-peer connection.'
+                  : `Securing direct P2P WebRTC stream to ${session.hostName} with DTLS-SRTP + AES-256-GCM.`}
+              </p>
+              <div className="ag-agg-overlay-actions">
+                {session.phase === 'error' && (
+                  <button
+                    type="button"
+                    className="ag-agg-btn primary"
+                    onClick={() => {
+                      onPlaySound?.('click')
+                      void aggregate.connectToHost(session.hostPubkey, session.activeDisplayIndex)
+                    }}
+                  >
+                    <RefreshCw size={13} />
+                    <span>Retry</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ag-agg-btn"
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    aggregate.disconnectSession('user-back')
+                  }}
+                >
+                  <span>Back to Devices</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Mobile Touchscreen Action Bar */}
+      {showTouchBar && (
+        <div
+          className={`ag-agg-touch-bar${touchBarCollapsed ? ' is-collapsed' : ''}`}
+          role="toolbar"
+          aria-label="Touch controller bar"
+        >
+          <button
+            type="button"
+            className="ag-agg-touch-collapse-btn"
+            onClick={() => {
+              onPlaySound?.('click')
+              setTouchBarCollapsed((v) => !v)
+            }}
+            aria-expanded={!touchBarCollapsed}
+            aria-label={touchBarCollapsed ? 'Show touch controls' : 'Hide touch controls'}
+          >
+            {touchBarCollapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+
+          {!touchBarCollapsed && (
+            <div className="ag-agg-touch-strip">
+              {/* Quick Primary Touch Actions */}
+              <button
+                type="button"
+                className={`ag-agg-touch-btn${softKeyboardOpen ? ' active' : ''}`}
+                aria-pressed={softKeyboardOpen}
+                onClick={handleToggleSoftKeyboard}
+              >
+                <Keyboard size={13} />
+                <span>Keyboard</span>
+              </button>
+
+              <button
+                type="button"
+                className="ag-agg-touch-btn"
+                onClick={() => {
+                  onPlaySound?.('click')
+                  const { x, y } = cursorRef.current
+                  aggregate.sendPointerButton('down', 2, x, y)
+                  aggregate.sendPointerButton('up', 2, x, y)
+                  triggerCursorPulse()
+                }}
+              >
+                <MousePointerClick size={13} />
+                <span>Right-Click</span>
+              </button>
+
+              <button
+                type="button"
+                className={`ag-agg-touch-btn${dragLock ? ' active' : ''}`}
+                aria-pressed={dragLock}
+                onClick={toggleDragLock}
+              >
+                <Hand size={13} />
+                <span>Drag Lock</span>
+              </button>
+
+              {/* Latchable Modifiers */}
+              {(
+                [
+                  { id: 'ctrl', label: 'Ctrl' },
+                  { id: 'alt', label: 'Alt' },
+                  { id: 'meta', label: 'Cmd' },
+                  { id: 'shift', label: 'Shift' },
+                ] as const
+              ).map((mod) => (
+                <button
+                  key={mod.id}
+                  type="button"
+                  className={`ag-agg-touch-btn mono${modifiers[mod.id] ? ' active' : ''}`}
+                  aria-pressed={modifiers[mod.id]}
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    setModifiers((prev) => ({ ...prev, [mod.id]: !prev[mod.id] }))
+                  }}
+                >
+                  {mod.label}
+                </button>
+              ))}
+
+              <button
+                type="button"
+                className="ag-agg-touch-btn mono"
+                onClick={() => handleSendQuickKey('Escape', 'Escape')}
+              >
+                Esc
+              </button>
+
+              <button
+                type="button"
+                className="ag-agg-touch-btn mono"
+                onClick={() => handleSendQuickKey('Tab', 'Tab')}
+              >
+                Tab
+              </button>
+
+              <button
+                type="button"
+                className={`ag-agg-touch-btn${touchMode === 'trackpad' ? ' active' : ''}`}
+                onClick={() => {
+                  onPlaySound?.('click')
+                  setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
+                }}
+              >
+                {touchMode === 'trackpad' ? 'Trackpad' : 'Touch'}
+              </button>
+
+              {zoomState.scale > 1.02 && (
+                <button type="button" className="ag-agg-touch-btn active" onClick={resetZoom}>
+                  Reset Zoom
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* ==========================================================================
+   Main Export: AggregateView (Devices Dashboard + Installer + Live Viewer)
+   ========================================================================== */
+export const AggregateView: React.FC<AggregateViewProps> = ({
+  engine,
+  isMobileViewport = false,
+  onPlaySound,
+}) => {
+  const { aggregate } = engine
+  const [setupOpen, setSetupOpen] = useState(false)
+  const [manualPairOpen, setManualPairOpen] = useState(false)
+  const [manualNpub, setManualNpub] = useState('')
+  const [manualLabel, setManualLabel] = useState('')
+  const [manualError, setManualError] = useState<string | null>(null)
+  const [manualBusy, setManualBusy] = useState(false)
+  const [displayChoiceByHost, setDisplayChoiceByHost] = useState<Record<string, number>>({})
+  const [renamingPk, setRenamingPk] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [confirmRemovePk, setConfirmRemovePk] = useState<string | null>(null)
+  const [copiedNpubPk, setCopiedNpubPk] = useState<string | null>(null)
+
+  const isTouchClient = useMemo(
+    () => isMobileViewport || detectCoarsePointer(),
+    [isMobileViewport]
+  )
+
+  // Activate Aggregate signaling & presence discovery on workspace mount
+  useEffect(() => {
+    aggregate.activate()
+  }, [aggregate])
+
+  const sortedHosts = useMemo(() => {
+    return [...aggregate.hosts].sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1
+      return (b.lastSeenAt || b.addedAt) - (a.lastSeenAt || a.addedAt)
+    })
+  }, [aggregate.hosts])
+
+  const handleManualPairSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!manualNpub.trim() || manualBusy) return
+    setManualBusy(true)
+    setManualError(null)
+    try {
+      const res = await aggregate.addHostByNpub(manualNpub.trim(), manualLabel.trim() || undefined)
+      if (res.ok) {
+        onPlaySound?.('click')
+        setManualNpub('')
+        setManualLabel('')
+        setManualPairOpen(false)
+        engine.pushToast('success', 'Computer authorized', 'Waiting for host presence on Nostr relays.')
+      } else {
+        setManualError(res.error || 'Invalid host npub or hex public key.')
+      }
+    } finally {
+      setManualBusy(false)
+    }
+  }
+
+  const handleStartRename = (host: AggregateHostDevice) => {
+    onPlaySound?.('click')
+    setRenamingPk(host.hostPubkey)
+    setRenameDraft(host.customLabel || host.name)
+    setConfirmRemovePk(null)
+  }
+
+  const handleCommitRename = async (hostPubkey: string) => {
+    const clean = renameDraft.trim()
+    setRenamingPk(null)
+    if (!clean) return
+    await aggregate.renameHost(hostPubkey, clean)
+    onPlaySound?.('click')
+  }
+
+  const handleConnect = (hostPubkey: string) => {
+    onPlaySound?.('click')
+    const chosen = displayChoiceByHost[hostPubkey] ?? 0
+    void aggregate.connectToHost(hostPubkey, chosen)
+  }
+
+  const handleCopyHostNpub = async (host: AggregateHostDevice) => {
+    const ok = await copyTextSafe(host.hostNpub)
+    if (ok) {
+      onPlaySound?.('click')
+      setCopiedNpubPk(host.hostPubkey)
+      window.setTimeout(() => setCopiedNpubPk((cur) => (cur === host.hostPubkey ? null : cur)), 1800)
+    }
+  }
+
+  // Full-stage P2P Remote Desktop Viewer when a session is active
+  if (aggregate.activeSession) {
+    return (
+      <RemoteDesktopViewer
+        engine={engine}
+        isMobileViewport={isMobileViewport}
+        isTouchClient={isTouchClient}
+        onPlaySound={onPlaySound}
+      />
+    )
+  }
+
+  return (
+    <div className="ag-agg-workspace" aria-label="Aggregate Remote Desktop">
+      {/* 1. Header & Status Bar */}
+      <header className="ag-agg-header">
+        <div className="ag-agg-brand">
+          <span className="ag-agg-brand-icon" aria-hidden="true">
+            <Monitor size={19} />
+          </span>
+          <div className="ag-agg-brand-copy">
+            <div className="ag-agg-brand-title-row">
+              <h1 className="ag-agg-brand-title">Aggregate</h1>
+              <span className="ag-agg-security-pill">
+                <Lock size={11} aria-hidden="true" />
+                <span>E2EE · P2P</span>
+              </span>
+            </div>
+            <p className="ag-agg-brand-sub">End-to-end encrypted P2P remote desktop</p>
+          </div>
+        </div>
+
+        <div className="ag-agg-header-actions">
+          <button
+            type="button"
+            className="ag-agg-btn"
+            disabled={aggregate.refreshing}
+            onClick={() => {
+              onPlaySound?.('click')
+              aggregate.refreshHosts()
+            }}
+            aria-label="Refresh computers"
+            title="Refresh online status"
+          >
+            <RefreshCw
+              size={14}
+              className={aggregate.refreshing ? 'ag-spin' : undefined}
+              aria-hidden="true"
+            />
+            <span className="ag-agg-hide-sm">Refresh</span>
+          </button>
+
+          <button
+            type="button"
+            className="ag-agg-btn primary"
+            onClick={() => {
+              onPlaySound?.('click')
+              setSetupOpen(true)
+            }}
+          >
+            <Plus size={14} aria-hidden="true" />
+            <span>Set Up This Computer</span>
+          </button>
+        </div>
+      </header>
+
+      {/* 2. Scrollable Devices Dashboard */}
+      <div className="ag-agg-scroll">
+        <div className="ag-agg-container">
+          {/* Pending Authorization Requests */}
+          {aggregate.pendingHosts.length > 0 && (
+            <section className="ag-agg-section" aria-label="Pending computer authorization requests">
+              <div className="ag-agg-section-head">
+                <h2 className="ag-agg-section-title">
+                  <ShieldCheck size={14} aria-hidden="true" />
+                  <span>Pending Authorization ({aggregate.pendingHosts.length})</span>
+                </h2>
+              </div>
+              <div className="ag-agg-pending-list">
+                {aggregate.pendingHosts.map((host) => (
+                  <div key={host.hostPubkey} className="ag-agg-pending-card">
+                    <div className="ag-agg-pending-info">
+                      <div className="ag-agg-device-title-row">
+                        <strong>{host.name}</strong>
+                        <span className="ag-agg-os-badge">{formatOsLabel(host.os)}</span>
+                      </div>
+                      <span className="ag-agg-npub mono">{shortPubkey(host.hostNpub, 12, 8)}</span>
+                    </div>
+                    <div className="ag-agg-pending-actions">
+                      <button
+                        type="button"
+                        className="ag-agg-btn primary sm"
+                        onClick={() => {
+                          onPlaySound?.('click')
+                          void aggregate.authorizeHost(host.hostPubkey)
+                        }}
+                      >
+                        <Check size={13} />
+                        <span>Approve</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-agg-btn sm"
+                        onClick={() => {
+                          onPlaySound?.('click')
+                          void aggregate.removeHost(host.hostPubkey)
+                        }}
+                      >
+                        <X size={13} />
+                        <span>Dismiss</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Empty State vs Saved Computers Grid */}
+          {sortedHosts.length === 0 ? (
+            <section className="ag-agg-empty-hero">
+              <span className="ag-agg-empty-crest" aria-hidden="true">
+                <Monitor size={30} />
+              </span>
+              <h2 className="ag-agg-empty-title">Control your computers from anywhere</h2>
+              <p className="ag-agg-empty-sub">
+                Aggregate uses your Nostr key for an encrypted NIP-44 handshake, then opens a direct
+                peer-to-peer WebRTC screen stream with AES-256-GCM keyboard and mouse control — zero
+                central servers, zero accounts.
+              </p>
+
+              <div className="ag-agg-empty-pillars">
+                <div className="ag-agg-pillar">
+                  <Lock size={14} aria-hidden="true" />
+                  <span>Double E2EE (DTLS-SRTP + AES-256-GCM)</span>
+                </div>
+                <div className="ag-agg-pillar">
+                  <Wifi size={14} aria-hidden="true" />
+                  <span>Direct P2P WebRTC Video</span>
+                </div>
+                <div className="ag-agg-pillar">
+                  <Hand size={14} aria-hidden="true" />
+                  <span>Desktop &amp; Mobile Trackpad Ready</span>
+                </div>
+              </div>
+
+              <div className="ag-agg-empty-actions">
+                <button
+                  type="button"
+                  className="ag-agg-btn primary lg"
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    setSetupOpen(true)
+                  }}
+                >
+                  <Plus size={15} aria-hidden="true" />
+                  <span>Set Up This Computer</span>
+                </button>
+                <button
+                  type="button"
+                  className="ag-agg-btn lg"
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    setManualPairOpen((v) => !v)
+                  }}
+                >
+                  <KeyRound size={15} aria-hidden="true" />
+                  <span>Pair by Host npub</span>
+                </button>
+              </div>
+            </section>
+          ) : (
+            <section className="ag-agg-section" aria-label="Authorized computers">
+              <div className="ag-agg-section-head">
+                <h2 className="ag-agg-section-title">
+                  <span>Your Computers</span>
+                  <span className="ag-agg-count-pill tabular">
+                    {aggregate.onlineAuthorizedCount}/{sortedHosts.length} online
+                  </span>
+                </h2>
+                <button
+                  type="button"
+                  className="ag-agg-link-btn"
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    setManualPairOpen((v) => !v)
+                  }}
+                >
+                  <KeyRound size={13} aria-hidden="true" />
+                  <span>Pair by Host npub</span>
+                </button>
+              </div>
+
+              <div className="ag-agg-grid">
+                {sortedHosts.map((host) => {
+                  const displayName = host.customLabel || host.name
+                  const primaryDisplay =
+                    host.displays.find((d) => d.isPrimary) ?? host.displays[0] ?? null
+                  const selectedDisplayIdx = displayChoiceByHost[host.hostPubkey] ?? 0
+                  const isRenaming = renamingPk === host.hostPubkey
+                  const isConfirmingRemove = confirmRemovePk === host.hostPubkey
+
+                  return (
+                    <article
+                      key={host.hostPubkey}
+                      className={`ag-agg-device-card${host.online ? ' is-online' : ' is-offline'}`}
+                    >
+                      <div className="ag-agg-device-top">
+                        <div className="ag-agg-device-icon" aria-hidden="true">
+                          <Monitor size={18} />
+                        </div>
+
+                        <div className="ag-agg-device-head-copy">
+                          {isRenaming ? (
+                            <form
+                              className="ag-agg-rename-form"
+                              onSubmit={(e) => {
+                                e.preventDefault()
+                                void handleCommitRename(host.hostPubkey)
+                              }}
+                            >
+                              <input
+                                type="text"
+                                className="ag-agg-input sm"
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                maxLength={48}
+                                autoFocus
+                                aria-label="Device name"
+                              />
+                              <button type="submit" className="ag-agg-icon-btn" aria-label="Save name">
+                                <Check size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ag-agg-icon-btn"
+                                onClick={() => setRenamingPk(null)}
+                                aria-label="Cancel rename"
+                              >
+                                <X size={14} />
+                              </button>
+                            </form>
+                          ) : (
+                            <div className="ag-agg-device-title-row">
+                              <h3 className="ag-agg-device-name truncate">{displayName}</h3>
+                              <span className="ag-agg-os-badge">{formatOsLabel(host.os)}</span>
+                            </div>
+                          )}
+
+                          <div className="ag-agg-device-status-row">
+                            <span
+                              className={`ag-agg-status-dot${
+                                host.online ? (host.busy ? ' busy' : ' online') : ' offline'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {host.online
+                                ? host.busy
+                                  ? 'In session'
+                                  : 'Online'
+                                : `Offline · ${formatRelativeSeen(host.lastSeenAt)}`}
+                            </span>
+                            {primaryDisplay && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="tabular">
+                                  {host.displays.length > 1
+                                    ? `${host.displays.length} displays (${primaryDisplay.width}×${primaryDisplay.height})`
+                                    : `${primaryDisplay.width}×${primaryDisplay.height}`}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="ag-agg-card-tools">
+                          <button
+                            type="button"
+                            className="ag-agg-icon-btn"
+                            onClick={() => handleStartRename(host)}
+                            aria-label={`Rename ${displayName}`}
+                            title="Rename"
+                          >
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ag-agg-icon-btn danger"
+                            onClick={() => {
+                              onPlaySound?.('click')
+                              setConfirmRemovePk((cur) =>
+                                cur === host.hostPubkey ? null : host.hostPubkey
+                              )
+                            }}
+                            aria-label={`Revoke ${displayName}`}
+                            title="Revoke / remove computer"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="ag-agg-device-meta">
+                        <button
+                          type="button"
+                          className="ag-agg-npub-btn mono"
+                          onClick={() => void handleCopyHostNpub(host)}
+                          title="Copy host npub"
+                        >
+                          <span>{shortPubkey(host.hostNpub, 12, 8)}</span>
+                          {copiedNpubPk === host.hostPubkey ? (
+                            <Check size={11} />
+                          ) : (
+                            <Copy size={11} />
+                          )}
+                        </button>
+                        {host.arch && <span className="ag-agg-meta-chip mono">{host.arch}</span>}
+                      </div>
+
+                      {isConfirmingRemove ? (
+                        <div className="ag-agg-remove-confirm">
+                          <span>Revoke access to this computer?</span>
+                          <div className="ag-agg-remove-btns">
+                            <button
+                              type="button"
+                              className="ag-agg-btn sm"
+                              onClick={() => setConfirmRemovePk(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="ag-agg-btn danger sm"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                setConfirmRemovePk(null)
+                                void aggregate.removeHost(host.hostPubkey)
+                              }}
+                            >
+                              Revoke
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="ag-agg-device-footer">
+                          {host.displays.length > 1 && (
+                            <select
+                              className="ag-agg-display-select"
+                              value={selectedDisplayIdx}
+                              onChange={(e) =>
+                                setDisplayChoiceByHost((prev) => ({
+                                  ...prev,
+                                  [host.hostPubkey]: Number(e.target.value),
+                                }))
+                              }
+                              aria-label={`Display for ${displayName}`}
+                            >
+                              {host.displays.map((d, idx) => (
+                                <option key={d.id} value={idx}>
+                                  {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          <button
+                            type="button"
+                            className="ag-agg-btn primary ag-agg-connect-btn"
+                            disabled={!host.online || host.busy}
+                            onClick={() => handleConnect(host.hostPubkey)}
+                          >
+                            <Play size={13} aria-hidden="true" />
+                            <span>
+                              {host.online ? (host.busy ? 'Busy' : 'Connect') : 'Offline'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Manual Pair by Host npub Form */}
+          {manualPairOpen && (
+            <section className="ag-agg-manual-card" aria-label="Pair computer by host npub">
+              <div className="ag-agg-manual-head">
+                <h3>Pair by Host npub</h3>
+                <button
+                  type="button"
+                  className="ag-agg-icon-btn"
+                  onClick={() => {
+                    setManualPairOpen(false)
+                    setManualError(null)
+                  }}
+                  aria-label="Close manual pairing"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <form className="ag-agg-manual-form" onSubmit={(e) => void handleManualPairSubmit(e)}>
+                <input
+                  type="text"
+                  className="ag-agg-input mono"
+                  value={manualNpub}
+                  onChange={(e) => {
+                    setManualNpub(e.target.value)
+                    if (manualError) setManualError(null)
+                  }}
+                  placeholder="npub1… or 64-char hex host pubkey"
+                  aria-label="Host public key"
+                  required
+                />
+                <input
+                  type="text"
+                  className="ag-agg-input"
+                  value={manualLabel}
+                  onChange={(e) => setManualLabel(e.target.value)}
+                  placeholder="Optional label (e.g. Studio Mac)"
+                  maxLength={48}
+                  aria-label="Optional device label"
+                />
+                <button
+                  type="submit"
+                  className="ag-agg-btn primary"
+                  disabled={!manualNpub.trim() || manualBusy}
+                >
+                  <Check size={14} />
+                  <span>{manualBusy ? 'Authorizing…' : 'Authorize Host'}</span>
+                </button>
+              </form>
+              {manualError && <p className="ag-agg-form-error">{manualError}</p>}
+            </section>
+          )}
+        </div>
+      </div>
+
+      {/* In-Tab "Set Up This Computer" Installer Modal */}
+      <SetupInstallerModal
+        open={setupOpen}
+        engine={engine}
+        isTouchClient={isTouchClient}
+        onClose={() => setSetupOpen(false)}
+        onConnectHost={handleConnect}
+        onPlaySound={onPlaySound}
+      />
+    </div>
+  )
+}
+
+export default AggregateView

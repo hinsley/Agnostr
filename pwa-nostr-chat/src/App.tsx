@@ -97,6 +97,7 @@ import type { AmailComposeTarget, AmailInitialSection } from './components/Amail
 const AgoraView = lazy(() => import('./components/AgoraView'))
 const AmailView = lazy(() => import('./components/AmailView'))
 const WalletModal = lazy(() => import('./components/WalletModal'))
+const AggregateView = lazy(() => import('./components/AggregateView'))
 const SettingsModal = lazy(() => import('./components/SettingsModal'))
 const MeshRoom = lazy(() => import('./components/MeshRoom'))
 const ExpandedRadarModal = lazy(() => import('./components/ExpandedRadarModal'))
@@ -183,6 +184,11 @@ function isAgoraLocationHash(hash: string): boolean {
   )
 }
 
+function isAggregateLocationHash(hash: string): boolean {
+  const raw = (hash || '').replace(/^#/, '').trim().toLowerCase()
+  return raw === 'aggregate' || raw.startsWith('aggregate/') || raw.startsWith('aggregate?')
+}
+
 export function App() {
   useMobileViewport()
   const [initialPendingAgora, setInitialPendingAgora] = useState<
@@ -190,12 +196,12 @@ export function App() {
   >(() => extractPendingAgoraFromLocation())
   const engine = useAgnostrEngine()
 
-  const [workspace, setWorkspace] = useState<ActiveWorkspace>(() =>
-    typeof window !== 'undefined' &&
-    (isAgoraLocationHash(window.location.hash) || Boolean(initialPendingAgora))
-      ? 'agora'
-      : 'chat'
-  )
+  const [workspace, setWorkspace] = useState<ActiveWorkspace>(() => {
+    if (typeof window === 'undefined') return 'chat'
+    if (isAgoraLocationHash(window.location.hash) || Boolean(initialPendingAgora)) return 'agora'
+    if (isAggregateLocationHash(window.location.hash)) return 'aggregate'
+    return 'chat'
+  })
   const [listTab, setListTab] = useState<ListTab>('bitchat')
   const [bitchatView, setBitchatView] = useState<'globe' | 'room' | 'mesh'>(() =>
     typeof window !== 'undefined' && Boolean(parseBitchatChannelHash(window.location.hash))
@@ -807,6 +813,11 @@ export function App() {
       document.title = `${mailPrefix}Agmail · Agnostr`
     } else if (workspace === 'wallet') {
       document.title = `${unreadPrefix}Agwallet · Agnostr`
+    } else if (workspace === 'aggregate') {
+      const activeHost = engine.aggregate.activeSession?.hostName
+      document.title = activeHost
+        ? `${unreadPrefix}${activeHost} · Aggregate · Agnostr`
+        : `${unreadPrefix}Aggregate · Agnostr`
     } else if (isBitchatGlobe) {
       document.title = `${unreadPrefix}Bitchat Globe · Agnostr`
     } else if (engine.activeView.type === 'dm' && engine.activeDmThread) {
@@ -825,6 +836,7 @@ export function App() {
     isBitchatGlobe,
     engine.agora.unreadNotificationCount,
     engine.amail.unreadInboxCount,
+    engine.aggregate.activeSession?.hostName,
     engine.activeView,
     engine.activeGeohash,
     engine.activeDmThread,
@@ -1177,6 +1189,10 @@ export function App() {
     setWorkspace('chat')
   }, [])
 
+  const closeAggregate = useCallback(() => {
+    setWorkspace('chat')
+  }, [])
+
   const handleOpenCommandPalette = useCallback(() => {
     setCmdkOpen(true)
   }, [])
@@ -1347,6 +1363,9 @@ export function App() {
       setAmailState((prev) => ({ section: prev.section || 'inbox', composeTo: null }))
     } else if (next === 'wallet') {
       setWalletIntent(undefined)
+    } else if (next === 'aggregate') {
+      setWalletIntent(undefined)
+      setAmailState({ section: 'inbox', composeTo: null })
     }
     setWorkspace(next)
   }, [])
@@ -1631,6 +1650,10 @@ export function App() {
       closeAmail()
       return true
     }
+    if (workspace === 'aggregate') {
+      closeAggregate()
+      return true
+    }
     if (activeCall && callExpanded) {
       setCallExpanded(false)
       return true
@@ -1686,6 +1709,7 @@ export function App() {
     closeAgora,
     closeWallet,
     closeAmail,
+    closeAggregate,
     activeCall,
     callExpanded,
     mobileUserListOpen,
@@ -1865,7 +1889,19 @@ export function App() {
     setWorkspace('wallet')
   }, [])
 
-  // Global Agnostr Suite keyboard shortcuts (Alt+1..Alt+6 when not typing in an input)
+  const handleOpenAggregate = useCallback(() => {
+    setZapTarget(null)
+    setInspectedPeer(null)
+    setAmailState({ section: 'inbox', composeTo: null })
+    setWalletIntent(undefined)
+    setRadarExpanded(false)
+    setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+    setMobileUserListOpen(false)
+    setRoomInfoOpen(false)
+    setWorkspace('aggregate')
+  }, [])
+
+  // Global Agnostr Suite keyboard shortcuts (Alt+1..Alt+7 when not typing in an input)
   useEffect(() => {
     const onSuiteShortcut = (e: KeyboardEvent) => {
       if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return
@@ -1904,6 +1940,10 @@ export function App() {
         e.preventDefault()
         bitchatAudio.play('click')
         handleOpenWallet({ tab: 'overview' })
+      } else if (digit === '7') {
+        e.preventDefault()
+        bitchatAudio.play('click')
+        handleOpenAggregate()
       }
     }
     window.addEventListener('keydown', onSuiteShortcut)
@@ -1915,6 +1955,7 @@ export function App() {
     handleSelectGroups,
     handleOpenAmail,
     handleOpenWallet,
+    handleOpenAggregate,
   ])
 
   const handleOpenZap = useCallback((target: ZapTarget) => {
@@ -2166,6 +2207,10 @@ export function App() {
         handleSelectAgora()
         return
       }
+      if (isAggregateLocationHash(window.location.hash)) {
+        handleOpenAggregate()
+        return
+      }
       const key = parseBitchatChannelHash(window.location.hash)
       if (!key) return
       setWorkspace('chat')
@@ -2181,7 +2226,7 @@ export function App() {
     }
     window.addEventListener('hashchange', onBitchatHash)
     return () => window.removeEventListener('hashchange', onBitchatHash)
-  }, [handleSelectAgora])
+  }, [handleSelectAgora, handleOpenAggregate])
 
   const handleLeftServer = useCallback(() => {
     setServerSettingsState({ serverId: null, tab: 'overview' })
@@ -2741,6 +2786,16 @@ export function App() {
               />
             </Suspense>
           </div>
+        ) : workspace === 'aggregate' ? (
+          <div className="ag-workspace-stage">
+            <Suspense fallback={workspaceLoadingFallback}>
+              <AggregateView
+                engine={engine}
+                isMobileViewport={isMobileViewport}
+                onPlaySound={playSound}
+              />
+            </Suspense>
+          </div>
         ) : isBitchatGlobe ? (
           <div className="ag-workspace-stage ag-bitchat-globe-stage">
             <Suspense fallback={workspaceLoadingFallback}>
@@ -3253,6 +3308,7 @@ export function App() {
         serverUnread={engine.servers.totalServerUnread}
         serverMentions={engine.servers.totalServerMentions}
         mailUnread={engine.amail.unreadInboxCount}
+        aggregateOnline={engine.aggregate.onlineAuthorizedCount}
         settingsActive={settingsState.open && !settingsState.notificationsOnly}
         onOpenNotificationOptions={offerNotificationOptions ? handleOpenNotificationOptions : undefined}
         onSelectAgora={() => {
@@ -3267,6 +3323,10 @@ export function App() {
         onSelectWallet={() => {
           bitchatAudio.play('click')
           handleOpenWallet({ tab: 'overview' })
+        }}
+        onSelectAggregate={() => {
+          bitchatAudio.play('click')
+          handleOpenAggregate()
         }}
         onOpenSettings={() => {
           bitchatAudio.play('click')
@@ -3394,6 +3454,7 @@ export function App() {
             onSelectGroups={handleSelectGroups}
             onOpenAmail={handleOpenAmail}
             onOpenWallet={handleOpenWallet}
+            onOpenAggregate={handleOpenAggregate}
             onToggleSound={handleToggleSound}
             onRunCommand={handleRunCommand}
             onExport={handleExport}

@@ -1,0 +1,52 @@
+[package]
+name = "aggregate-host"
+version = "0.1.0"
+edition = "2021"
+description = "End-to-end encrypted peer-to-peer remote desktop host daemon for Agnostr Aggregate"
+license = "MIT"
+repository = "https://github.com/hinsley/Agnostr"
+
+[[bin]]
+name = "aggregate-host"
+path = "src/main.rs"
+
+[features]
+default = ["h264"]
+h264 = ["dep:openh264"]
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+arboard = "3"
+base64 = "0.22"
+bech32 = "0.11"
+bytes = "1"
+chacha20 = "0.9"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "5"
+enigo = "0.3"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+hostname = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+k256 = { version = "0.13", features = ["schnorr", "ecdh", "arithmetic"] }
+openh264 = { version = "0.8", optional = true }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process", "net"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webrtc = "0.12"
+xcap = "0.6"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

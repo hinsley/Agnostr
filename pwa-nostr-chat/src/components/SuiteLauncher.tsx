@@ -6,6 +6,7 @@ import {
   Mail,
   Map as MapIcon,
   MessageCircle,
+  Monitor,
   Search,
   Settings,
   Users,
@@ -33,6 +34,7 @@ export interface SuiteLauncherProps {
   serverMentions?: number
   mailUnread?: number
   walletSats?: number
+  aggregateOnline?: number
   onClose: () => void
   onSelectAgora: () => void
   onSelectBitchat: () => void
@@ -40,6 +42,7 @@ export interface SuiteLauncherProps {
   onSelectGroups: () => void
   onSelectMail: () => void
   onSelectWallet: () => void
+  onSelectAggregate?: () => void
   onOpenMap: () => void
   onOpenSearch: () => void
   onOpenSettings: () => void
@@ -78,6 +81,7 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
   serverMentions = 0,
   mailUnread = 0,
   walletSats = 0,
+  aggregateOnline = 0,
   onClose,
   onSelectAgora,
   onSelectBitchat,
@@ -85,6 +89,7 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
   onSelectGroups,
   onSelectMail,
   onSelectWallet,
+  onSelectAggregate,
   onOpenMap,
   onOpenSearch,
   onOpenSettings,
@@ -118,6 +123,7 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
   const isGroupsActive = workspace === 'chat' && listTab === 'servers'
   const isMailActive = workspace === 'mail'
   const isWalletActive = workspace === 'wallet'
+  const isAggregateActive = workspace === 'aggregate'
 
   const apps: SuiteAppCardDef[] = [
     {
@@ -185,6 +191,22 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
       icon: <Wallet size={19} strokeWidth={isWalletActive ? 2.15 : 1.85} />,
       onSelect: onSelectWallet,
     },
+    ...(onSelectAggregate
+      ? [
+          {
+            id: 'aggregate',
+            name: 'Aggregate',
+            subtitle:
+              aggregateOnline > 0 ? `${aggregateOnline} online` : 'P2P remote desktop',
+            shortcut: 'Alt+7',
+            active: isAggregateActive,
+            badgeCount: aggregateOnline > 0 ? aggregateOnline : undefined,
+            badgeKind: aggregateOnline > 0 ? ('unread' as const) : undefined,
+            icon: <Monitor size={19} strokeWidth={isAggregateActive ? 2.15 : 1.85} />,
+            onSelect: onSelectAggregate,
+          },
+        ]
+      : []),
   ]
 
   const isPopover = variant === 'popover'

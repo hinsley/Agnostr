@@ -22,6 +22,7 @@ import {
   MessageCircle,
   Mic,
   MicOff,
+  Monitor,
   Palette,
   PenLine,
   Phone,
@@ -107,6 +108,7 @@ export interface CommandPaletteProps {
   onSelectGroups?: () => void
   onOpenAmail?: (section?: 'inbox' | 'compose' | 'contacts' | 'mesh') => void
   onOpenWallet?: (intent?: WalletInitialIntent) => void
+  onOpenAggregate?: () => void
   onToggleSound: () => void
   onRunCommand: (cmdLine: string) => void
   onExport: (format: 'md' | 'json') => void
@@ -135,6 +137,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSelectGroups,
   onOpenAmail,
   onOpenWallet,
+  onOpenAggregate,
   onToggleSound,
   onRunCommand,
   onExport,
@@ -450,6 +453,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => {
           onClose()
           onOpenWallet({ tab: 'overview' })
+        },
+      })
+    }
+
+    if (onOpenAggregate) {
+      const onlineCount = engine.aggregate.onlineAuthorizedCount
+      list.push({
+        id: 'suite-aggregate',
+        group: 'Agnostr Suite',
+        title: 'Open Aggregate',
+        subtitle:
+          onlineCount > 0
+            ? `${onlineCount} ${onlineCount === 1 ? 'computer' : 'computers'} online · Encrypted P2P remote desktop`
+            : 'End-to-end encrypted P2P remote desktop',
+        keywords:
+          'open aggregate remote desktop screen control computer pc mac linux windows p2p alt+7',
+        badge: 'Alt+7',
+        icon: <Monitor size={15} style={{ color: 'var(--accent)' }} />,
+        run: () => {
+          onClose()
+          onOpenAggregate()
         },
       })
     }
@@ -1343,6 +1367,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onSelectGroups,
     onOpenAmail,
     onOpenWallet,
+    onOpenAggregate,
     onToggleSound,
     onExport,
     onRunCommand,
