@@ -10,7 +10,7 @@ import type {
   ZapReceiptSummary,
   ZapTarget,
 } from '../types/wallet.ts'
-import { AGORA_PROFILE_RELAYS } from '../lib/agoraProtocol.ts'
+import { AGORA_PROFILE_RELAYS, AGORA_SOCIAL_RELAYS } from '../lib/agoraProtocol.ts'
 import { normalizeMintUrl } from '../lib/cashuMints.ts'
 import { deriveWalletP2pkPubkeyHex } from '../lib/cashuWallet.ts'
 import { bytesToHex, type IdentityManager } from '../lib/identity.ts'
@@ -87,6 +87,76 @@ const STARTUP_AUTOPUB_DELAY_MS = 5000
 const SESSION_AUTOPUB_KIND0_KEY = 'agnostr:v2:zap_autopub_kind0'
 const SESSION_AUTOPUB_10019_KEY = 'agnostr:v2:zap_autopub_10019'
 const FALLBACK_PROFILE_RELAYS = [...AGORA_PROFILE_RELAYS]
+const AGORA_PROFILE_CACHE_KEYS = ['agnostr:v2:agora_profiles', 'agnostr:agora:profiles:v1'] as const
+
+interface ProfileLookupOutcome {
+  addr: string | null
+  sawEoseCount: number
+  foundEvent: boolean
+}
+
+export type UseZapsEngine = ZapEngine & {
+  ingestOwnProfileRaw: (rawJson: Record<string, unknown>) => void
+}
+
+function loadCachedOwnProfileRaw(pubkey: string): Record<string, unknown> | null {
+  if (!pubkey || !/^[0-9a-f]{64}$/i.test(pubkey)) return null
+  const pk = pubkey.toLowerCase()
+  try {
+    for (const storageKey of AGORA_PROFILE_CACHE_KEYS) {
+      const raw = localStorage.getItem(storageKey)
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as unknown
+      let entry: Record<string, unknown> | null = null
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).pubkey === 'string' &&
+            ((item as Record<string, unknown>).pubkey as string).toLowerCase() === pk
+          ) {
+            entry = item as Record<string, unknown>
+            break
+          }
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        const rec = parsed as Record<string, unknown>
+        const candidate = rec[pk]
+        if (candidate && typeof candidate === 'object') {
+          entry = candidate as Record<string, unknown>
+        }
+      }
+      if (!entry) continue
+
+      const out: Record<string, unknown> = {}
+      const str = (key: string): string | undefined => {
+        const v = entry?.[key]
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined
+      }
+      const name = str('name')
+      const displayName = str('display_name') ?? str('displayName')
+      const about = str('about')
+      const picture = str('picture')
+      const banner = str('banner')
+      const nip05 = str('nip05')
+      const lud16 = str('lud16')
+      const website = str('website')
+      if (name) out.name = name
+      if (displayName) out.display_name = displayName
+      if (about) out.about = about
+      if (picture) out.picture = picture
+      if (banner) out.banner = banner
+      if (nip05) out.nip05 = nip05
+      if (lud16) out.lud16 = lud16
+      if (website) out.website = website
+      if (Object.keys(out).length > 0) return out
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null
+}
 
 function readSessionFlag(key: string): string | null {
   try {
@@ -112,7 +182,7 @@ function removeSessionFlag(key: string): void {
   }
 }
 
-export function useZaps(options: UseZapsOptions): ZapEngine {
+export function useZaps(options: UseZapsOptions): UseZapsEngine {
   const { relayPool, identityManager, wallet, getPublishRelayUrls, ownPubkeys, activeNickname } =
     options
 
@@ -190,7 +260,7 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
   >({})
   const seenZapReceiptIdsRef = useRef<Set<string>>(new Set())
 
-  const inFlightLookupsRef = useRef<Map<string, Promise<string | null>>>(new Map())
+  const inFlightLookupsRef = useRef<Map<string, Promise<ProfileLookupOutcome>>>(new Map())
   const negativeLookupsRef = useRef<Map<string, number>>(new Map())
   const inFlightNutzapLookupsRef = useRef<Map<string, Promise<NutzapInfoRecord | null>>>(new Map())
   const negativeNutzapLookupsRef = useRef<Map<string, number>>(new Map())
@@ -223,8 +293,15 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
   }, [])
 
   const getProfileLookupRelays = useCallback((): string[] => {
-    return Array.from(new Set([...getActiveRelays(), ...AGORA_PROFILE_RELAYS]))
+    return Array.from(
+      new Set([...getActiveRelays(), ...AGORA_PROFILE_RELAYS, ...AGORA_SOCIAL_RELAYS])
+    )
   }, [getActiveRelays])
+
+  const ingestOwnProfileRaw = useCallback((rawJson: Record<string, unknown>) => {
+    if (!rawJson || typeof rawJson !== 'object' || Object.keys(rawJson).length === 0) return
+    ownProfileCacheRef.current = { ...(ownProfileCacheRef.current ?? {}), ...rawJson }
+  }, [])
 
   const ingestPeerLightningAddress = useCallback(
     (pubkey: string, lud16: string | null | undefined) => {
@@ -288,28 +365,30 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
     return peerNutzapInfoRef.current[pk] ?? null
   }, [])
 
-  const lookupPeerLightningAddress = useCallback(
-    async (pubkey: string, force = false): Promise<string | null> => {
-      if (!pubkey || !/^[0-9a-f]{64}$/i.test(pubkey)) return null
+  const lookupPeerMetadataInternal = useCallback(
+    async (pubkey: string, force = false): Promise<ProfileLookupOutcome> => {
+      if (!pubkey || !/^[0-9a-f]{64}$/i.test(pubkey)) {
+        return { addr: null, sawEoseCount: 0, foundEvent: false }
+      }
       const pk = pubkey.toLowerCase()
 
       if (!force) {
         if (ownPubkeysRef.current.has(pk) && lightningAddressRef.current) {
-          return lightningAddressRef.current
+          return { addr: lightningAddressRef.current, sawEoseCount: 0, foundEvent: false }
         }
         const cached = peerLud16Ref.current[pk]
-        if (cached) return cached
+        if (cached) return { addr: cached, sawEoseCount: 0, foundEvent: false }
 
         const negAt = negativeLookupsRef.current.get(pk)
         if (negAt && Date.now() - negAt < NEGATIVE_LOOKUP_TTL_MS) {
-          return null
+          return { addr: null, sawEoseCount: 0, foundEvent: false }
         }
       }
 
       const existingPromise = inFlightLookupsRef.current.get(pk)
       if (existingPromise) return await existingPromise
 
-      const promise = new Promise<string | null>((resolve) => {
+      const promise = new Promise<ProfileLookupOutcome>((resolve) => {
         const relays = getProfileLookupRelays()
         let newestEvent: NostrEvent | null = null
         let settled = false
@@ -328,20 +407,24 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
           const foundAddr = newestEvent ? parseProfileLightningAddress(newestEvent) : null
           if (foundAddr) {
             ingestPeerLightningAddress(pk, foundAddr)
-          } else {
+          } else if (eoseCount > 0) {
             negativeLookupsRef.current.set(pk, Date.now())
           }
           if (newestEvent && ownPubkeysRef.current.has(pk)) {
             try {
-              ownProfileCacheRef.current = JSON.parse(newestEvent.content) as Record<
-                string,
-                unknown
-              >
+              const parsedRaw = JSON.parse(newestEvent.content) as Record<string, unknown>
+              if (parsedRaw && typeof parsedRaw === 'object') {
+                ownProfileCacheRef.current = { ...(ownProfileCacheRef.current ?? {}), ...parsedRaw }
+              }
             } catch {
               // Ignore invalid JSON
             }
           }
-          resolve(foundAddr)
+          resolve({
+            addr: foundAddr,
+            sawEoseCount: eoseCount,
+            foundEvent: Boolean(newestEvent),
+          })
         }
 
         const timer = window.setTimeout(finish, PROFILE_LOOKUP_TIMEOUT_MS)
@@ -377,6 +460,14 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
       }
     },
     [getProfileLookupRelays, ingestPeerLightningAddress, relayPool]
+  )
+
+  const lookupPeerLightningAddress = useCallback(
+    async (pubkey: string, force = false): Promise<string | null> => {
+      const outcome = await lookupPeerMetadataInternal(pubkey, force)
+      return outcome.addr
+    },
+    [lookupPeerMetadataInternal]
   )
 
   const lookupPeerNutzapInfo = useCallback(
@@ -460,14 +551,29 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
   const publishProfileLightningAddress = useCallback(
     async (addr: string | null): Promise<number> => {
       const master = identityManager.getMasterKeyMaterial()
+      const masterPk = master.pubkey.toLowerCase()
+      const localFallback = loadCachedOwnProfileRaw(masterPk)
+      const existingProfile =
+        ownProfileCacheRef.current && localFallback
+          ? { ...localFallback, ...ownProfileCacheRef.current }
+          : (ownProfileCacheRef.current ?? localFallback)
+
       const template = buildProfileMetadataTemplate({
         name: activeNicknameRef.current,
         lud16: addr,
-        existingProfile: ownProfileCacheRef.current,
+        existingProfile,
       })
       const signed = await identityManager.signEventWithMaterial(template, master)
-      const relays = getActiveRelays()
+      const relays = Array.from(new Set([...getActiveRelays(), ...AGORA_PROFILE_RELAYS]))
       const res = await relayPool.publish(relays, signed)
+      try {
+        const publishedPayload = JSON.parse(template.content) as Record<string, unknown>
+        if (publishedPayload && typeof publishedPayload === 'object') {
+          ownProfileCacheRef.current = publishedPayload
+        }
+      } catch {
+        // Ignore
+      }
       return res.acceptedRelays.length
     },
     [getActiveRelays, identityManager, relayPool]
@@ -531,9 +637,20 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
 
       setPublishingProfile(true)
       try {
+        const master = identityManager.getMasterKeyMaterial()
+        const masterPk = master.pubkey.toLowerCase()
+        // Never overwrite existing kind:0 fields (picture, bio, banner, nip05) if not yet loaded
+        if (!ownProfileCacheRef.current) {
+          await lookupPeerMetadataInternal(masterPk, true)
+        }
+        if (!ownProfileCacheRef.current) {
+          const cachedRaw = loadCachedOwnProfileRaw(masterPk)
+          if (cachedRaw) {
+            ownProfileCacheRef.current = cachedRaw
+          }
+        }
         const count = await publishProfileLightningAddress(effectiveAddress)
         if (targetMode === 'builtin' && effectiveAddress) {
-          const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
           const autoKey = `${masterPk}:${effectiveAddress}`
           lastAutoPubKind0Ref.current = autoKey
           writeSessionFlag(SESSION_AUTOPUB_KIND0_KEY, autoKey)
@@ -556,7 +673,12 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
         setPublishingProfile(false)
       }
     },
-    [identityManager, ingestPeerLightningAddress, publishProfileLightningAddress]
+    [
+      identityManager,
+      ingestPeerLightningAddress,
+      lookupPeerMetadataInternal,
+      publishProfileLightningAddress,
+    ]
   )
 
   const setLightningAddress = useCallback(
@@ -796,20 +918,53 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
           const kind0Key = `${resolvedMasterPubkey}:${targetAddr}`
           if (lastAutoPubKind0Ref.current !== kind0Key) {
             try {
-              // Fetch existing kind:0 first so we never clobber existing profile metadata
-              if (!ownProfileCacheRef.current) {
-                const existingAddr = await lookupPeerLightningAddress(resolvedMasterPubkey, true)
-                if (cancelled) return
-                if (existingAddr === targetAddr) {
-                  lastAutoPubKind0Ref.current = kind0Key
-                  writeSessionFlag(SESSION_AUTOPUB_KIND0_KEY, kind0Key)
-                }
-              }
-              if (lastAutoPubKind0Ref.current !== kind0Key) {
-                await publishProfileLightningAddress(targetAddr)
-                if (cancelled) return
+              const preCachedRaw = ownProfileCacheRef.current
+              const preCachedLud16 =
+                (preCachedRaw && typeof preCachedRaw.lud16 === 'string'
+                  ? normalizeLightningAddress(preCachedRaw.lud16)
+                  : null) ??
+                (preCachedRaw && typeof preCachedRaw.lud06 === 'string'
+                  ? normalizeLightningAddress(preCachedRaw.lud06)
+                  : null)
+
+              if (preCachedLud16 === targetAddr) {
                 lastAutoPubKind0Ref.current = kind0Key
                 writeSessionFlag(SESSION_AUTOPUB_KIND0_KEY, kind0Key)
+              } else {
+                // Always verify remote kind:0 from relays before auto-publishing so we NEVER
+                // overwrite existing profile metadata (picture, bio, banner, nip05) with an empty/stale object
+                const lookupOutcome = await lookupPeerMetadataInternal(resolvedMasterPubkey, true)
+                if (cancelled) return
+
+                // Ironclad guard: if relays returned 0 EOSEs (offline / still connecting),
+                // skip kind:0 auto-publish completely so it retries once relays are reachable
+                if (lookupOutcome.sawEoseCount > 0) {
+                  if (!ownProfileCacheRef.current) {
+                    const localFallback = loadCachedOwnProfileRaw(resolvedMasterPubkey)
+                    if (localFallback) {
+                      ownProfileCacheRef.current = localFallback
+                    }
+                  }
+                  const existingRaw = ownProfileCacheRef.current
+                  const existingLud16 =
+                    lookupOutcome.addr ??
+                    (existingRaw && typeof existingRaw.lud16 === 'string'
+                      ? normalizeLightningAddress(existingRaw.lud16)
+                      : null) ??
+                    (existingRaw && typeof existingRaw.lud06 === 'string'
+                      ? normalizeLightningAddress(existingRaw.lud06)
+                      : null)
+
+                  if (existingLud16 === targetAddr) {
+                    lastAutoPubKind0Ref.current = kind0Key
+                    writeSessionFlag(SESSION_AUTOPUB_KIND0_KEY, kind0Key)
+                  } else if (lastAutoPubKind0Ref.current !== kind0Key) {
+                    await publishProfileLightningAddress(targetAddr)
+                    if (cancelled) return
+                    lastAutoPubKind0Ref.current = kind0Key
+                    writeSessionFlag(SESSION_AUTOPUB_KIND0_KEY, kind0Key)
+                  }
+                }
               }
             } catch {
               // Non-fatal background publish error
@@ -845,7 +1000,7 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
   }, [
     builtinLightningAddress,
     isLocalMasterSigner,
-    lookupPeerLightningAddress,
+    lookupPeerMetadataInternal,
     publishNutzapInfo,
     publishProfileLightningAddress,
     resolvedMasterPubkey,
@@ -1271,7 +1426,7 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
     setPublishingProfile(false)
   }, [])
 
-  return useMemo<ZapEngine>(
+  return useMemo<UseZapsEngine>(
     () => ({
       lightningAddress,
       zapMode,
@@ -1298,6 +1453,7 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
       getPeerNutzapInfo,
       lookupPeerNutzapInfo,
       ingestPeerLightningAddress,
+      ingestOwnProfileRaw,
       ingestEventTags,
       ingestZapReceipt,
       watchEventIds,
@@ -1333,6 +1489,7 @@ export function useZaps(options: UseZapsOptions): ZapEngine {
       getPeerNutzapInfo,
       lookupPeerNutzapInfo,
       ingestPeerLightningAddress,
+      ingestOwnProfileRaw,
       ingestEventTags,
       ingestZapReceipt,
       watchEventIds,

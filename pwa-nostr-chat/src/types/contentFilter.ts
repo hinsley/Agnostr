@@ -58,6 +58,7 @@ export interface ScreenImageAttachmentOptions {
 export interface ScreenContentOptions {
   caption?: string
   skipCache?: boolean
+  pinSafeUrl?: boolean
 }
 
 export interface PreloadModelOptions {

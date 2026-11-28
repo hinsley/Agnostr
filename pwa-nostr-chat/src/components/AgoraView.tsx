@@ -411,10 +411,26 @@ const AgoraScreenedImage: React.FC<AgoraScreenedImageProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null)
   const avatarImgRef = useRef<HTMLImageElement | null>(null)
   const autoRequestedKeyRef = useRef<string | null>(null)
+  const rehydrateRef = useRef<{ key: string; count: number; lastAt: number }>({
+    key: '',
+    count: 0,
+    lastAt: 0,
+  })
+  const errorRetryRef = useRef<{ key: string; count: number; onlineRetried: boolean }>({
+    key: '',
+    count: 0,
+    onlineRetried: false,
+  })
   const [inView, setInView] = useState<boolean>(
     () => typeof IntersectionObserver === 'undefined'
   )
   const [revealedState, setRevealedState] = useState<{ key: string; url: string } | null>(null)
+  const [ownDirectFailedUrl, setOwnDirectFailedUrl] = useState<string | null>(null)
+
+  const myPubkeyLower = engine.agora.myPubkey.trim().toLowerCase()
+  const isOwnAvatar =
+    variant === 'avatar' &&
+    Boolean(myPubkeyLower && senderPubkey && senderPubkey.trim().toLowerCase() === myPubkeyLower)
 
   const sanitizedUrl = useMemo(() => sanitizeHttpUrl(url ?? undefined), [url])
   const safeHttpsUrl = isSafeHttpsUrl(sanitizedUrl) ? sanitizedUrl : null
@@ -460,18 +476,124 @@ const AgoraScreenedImage: React.FC<AgoraScreenedImageProps> = ({
     return () => io.disconnect()
   }, [inView, safeHttpsUrl, variant])
 
-  // Trigger on-device safety screening as soon as visible (or rehydrate blob URL for safe cache)
+  // Trigger on-device safety screening as soon as visible (and re-hydrate evicted safe blob URLs cleanly)
   useEffect(() => {
     if (!inView || !safeHttpsUrl || !cacheKey) return
     const needsAutoScreen = !verdict || verdict.status === 'idle'
     const needsSafeRehydrate = verdict?.status === 'safe' && !safeBlobUrl
-    if (!needsAutoScreen && !needsSafeRehydrate) return
+    const needsOwnPin =
+      isOwnAvatar &&
+      verdict?.status === 'safe' &&
+      Boolean(safeBlobUrl) &&
+      autoRequestedKeyRef.current !== cacheKey
+
+    if (needsSafeRehydrate) {
+      if (rehydrateRef.current.key !== cacheKey) {
+        rehydrateRef.current = { key: cacheKey, count: 0, lastAt: 0 }
+      }
+      if (rehydrateRef.current.count >= 3) return
+      const now = Date.now()
+      const elapsed = rehydrateRef.current.lastAt > 0 ? now - rehydrateRef.current.lastAt : 1500
+      const runRehydrate = () => {
+        rehydrateRef.current = {
+          key: cacheKey,
+          count: rehydrateRef.current.count + 1,
+          lastAt: Date.now(),
+        }
+        autoRequestedKeyRef.current = cacheKey
+        void contentFilter.screenExternalImageUrl(cacheKey, safeHttpsUrl, senderPubkey, {
+          caption,
+          pinSafeUrl: isOwnAvatar,
+        })
+      }
+      if (elapsed < 1500) {
+        const timerId = window.setTimeout(runRehydrate, 1500 - elapsed)
+        return () => window.clearTimeout(timerId)
+      }
+      runRehydrate()
+      return
+    }
+
+    if (!needsAutoScreen && !needsOwnPin) return
     if (autoRequestedKeyRef.current === cacheKey) return
     autoRequestedKeyRef.current = cacheKey
     void contentFilter.screenExternalImageUrl(cacheKey, safeHttpsUrl, senderPubkey, {
       caption,
+      pinSafeUrl: isOwnAvatar,
     })
-  }, [inView, safeHttpsUrl, cacheKey, verdict, safeBlobUrl, contentFilter, senderPubkey, caption])
+  }, [
+    inView,
+    safeHttpsUrl,
+    cacheKey,
+    verdict,
+    safeBlobUrl,
+    contentFilter,
+    senderPubkey,
+    caption,
+    isOwnAvatar,
+  ])
+
+  // Automatically recover avatar images after transient fetch/CDN/offline errors (max 2 retries per key)
+  useEffect(() => {
+    if (!inView || variant !== 'avatar' || !safeHttpsUrl || !cacheKey) return
+    if (verdict?.status !== 'error') return
+
+    if (errorRetryRef.current.key !== cacheKey) {
+      errorRetryRef.current = { key: cacheKey, count: 0, onlineRetried: false }
+    }
+
+    let timerId: number | null = null
+    if (
+      errorRetryRef.current.count < 1 &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      timerId = window.setTimeout(() => {
+        if (errorRetryRef.current.key !== cacheKey || errorRetryRef.current.count >= 1) return
+        errorRetryRef.current.count += 1
+        void contentFilter.screenExternalImageUrl(cacheKey, safeHttpsUrl, senderPubkey, {
+          caption,
+          skipCache: true,
+          pinSafeUrl: isOwnAvatar,
+        })
+      }, 2500)
+    }
+
+    const onOnline = () => {
+      if (isOwnAvatar) {
+        setOwnDirectFailedUrl((prev) => (prev === safeHttpsUrl ? null : prev))
+      }
+      if (
+        errorRetryRef.current.key !== cacheKey ||
+        errorRetryRef.current.onlineRetried ||
+        errorRetryRef.current.count >= 2
+      ) {
+        return
+      }
+      errorRetryRef.current.onlineRetried = true
+      errorRetryRef.current.count += 1
+      void contentFilter.screenExternalImageUrl(cacheKey, safeHttpsUrl, senderPubkey, {
+        caption,
+        skipCache: true,
+        pinSafeUrl: isOwnAvatar,
+      })
+    }
+
+    window.addEventListener('online', onOnline)
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId)
+      window.removeEventListener('online', onOnline)
+    }
+  }, [
+    inView,
+    variant,
+    safeHttpsUrl,
+    cacheKey,
+    verdict?.status,
+    contentFilter,
+    senderPubkey,
+    caption,
+    isOwnAvatar,
+  ])
 
   const handleRetry = (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -480,6 +602,7 @@ const AgoraScreenedImage: React.FC<AgoraScreenedImageProps> = ({
     void contentFilter.screenExternalImageUrl(cacheKey, safeHttpsUrl, senderPubkey, {
       caption,
       skipCache: true,
+      pinSafeUrl: isOwnAvatar,
     })
   }
 
@@ -497,7 +620,8 @@ const AgoraScreenedImage: React.FC<AgoraScreenedImageProps> = ({
     setRevealedState(null)
   }
 
-  // Variant 1: Avatar — silently shows geometric identicon until cleared SAFE
+  // Variant 1: Avatar — third-party avatars strictly show identicon until cleared SAFE;
+  // own avatar gracefully falls back to direct HTTPS with no-referrer if CORS blocks fetch screening
   if (variant === 'avatar') {
     const avatarClasses = [
       'ag-agora-avatar',
@@ -506,7 +630,17 @@ const AgoraScreenedImage: React.FC<AgoraScreenedImageProps> = ({
     ]
       .filter(Boolean)
       .join(' ')
-    const displaySrc = verdict?.status === 'safe' && safeBlobUrl ? safeBlobUrl : identicon
+    const useOwnDirectFallback =
+      isOwnAvatar &&
+      Boolean(safeHttpsUrl) &&
+      verdict?.status === 'error' &&
+      ownDirectFailedUrl !== safeHttpsUrl
+    const displaySrc =
+      verdict?.status === 'safe' && safeBlobUrl
+        ? safeBlobUrl
+        : useOwnDirectFallback && safeHttpsUrl
+          ? safeHttpsUrl
+          : identicon
     return (
       <img
         ref={avatarImgRef}
@@ -514,6 +648,12 @@ const AgoraScreenedImage: React.FC<AgoraScreenedImageProps> = ({
         alt={alt}
         className={avatarClasses}
         loading="lazy"
+        referrerPolicy={useOwnDirectFallback ? 'no-referrer' : undefined}
+        onError={
+          useOwnDirectFallback && safeHttpsUrl
+            ? () => setOwnDirectFailedUrl(safeHttpsUrl)
+            : undefined
+        }
       />
     )
   }

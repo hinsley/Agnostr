@@ -32,6 +32,7 @@ import {
 const MAX_FLAGGED_REVEAL_BLOBS = 24
 const MAX_IN_MEMORY_VERDICTS = 250
 const MAX_SAFE_OBJECT_URLS = 240
+const MAX_PINNED_SAFE_URLS = 12
 const MAX_EXTERNAL_IMAGE_BYTES = 16 * 1024 * 1024
 const EXTERNAL_IMAGE_FETCH_TIMEOUT_MS = 20_000
 
@@ -301,6 +302,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   const reqSeqRef = useRef<number>(0)
 
   const safeObjectUrlsRef = useRef<Map<string, string>>(new Map())
+  const pinnedSafeKeysRef = useRef<Set<string>>(new Set())
   const revealedFlaggedUrlsRef = useRef<Map<string, string>>(new Map())
   const flaggedBlobsRef = useRef<Map<string, Blob>>(new Map())
   const keysBySenderRef = useRef<Map<string, Set<string>>>(new Map())
@@ -342,6 +344,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
       }
     }
     safeObjectUrlsRef.current.clear()
+    pinnedSafeKeysRef.current.clear()
 
     for (const url of revealedFlaggedUrlsRef.current.values()) {
       try {
@@ -366,8 +369,24 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
     set.add(cacheKey)
   }, [])
 
+  const pinSafeKey = useCallback((cacheKey: string) => {
+    const pinned = pinnedSafeKeysRef.current
+    if (pinned.has(cacheKey)) {
+      pinned.delete(cacheKey)
+    }
+    pinned.add(cacheKey)
+    while (pinned.size > MAX_PINNED_SAFE_URLS) {
+      const oldestPinned = pinned.values().next().value
+      if (!oldestPinned) break
+      pinned.delete(oldestPinned)
+    }
+  }, [])
+
   const storeSafeObjectUrl = useCallback(
-    (cacheKey: string, blob: Blob, senderPubkey?: string): string => {
+    (cacheKey: string, blob: Blob, senderPubkey?: string, pinSafeUrl = false): string => {
+      if (pinSafeUrl) {
+        pinSafeKey(cacheKey)
+      }
       const existing = safeObjectUrlsRef.current.get(cacheKey)
       if (existing) {
         // Refresh LRU recency
@@ -379,10 +398,16 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
       safeObjectUrlsRef.current.set(cacheKey, url)
       if (senderPubkey) trackSenderKey(senderPubkey, cacheKey)
       while (safeObjectUrlsRef.current.size > MAX_SAFE_OBJECT_URLS) {
-        const oldestKey = safeObjectUrlsRef.current.keys().next().value
-        if (!oldestKey) break
-        const oldestUrl = safeObjectUrlsRef.current.get(oldestKey)
-        safeObjectUrlsRef.current.delete(oldestKey)
+        let evictKey: string | undefined
+        for (const candidateKey of safeObjectUrlsRef.current.keys()) {
+          if (!pinnedSafeKeysRef.current.has(candidateKey)) {
+            evictKey = candidateKey
+            break
+          }
+        }
+        if (!evictKey) break
+        const oldestUrl = safeObjectUrlsRef.current.get(evictKey)
+        safeObjectUrlsRef.current.delete(evictKey)
         if (oldestUrl) {
           try {
             URL.revokeObjectURL(oldestUrl)
@@ -394,7 +419,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
       setSafeUrlVersion((v) => v + 1)
       return url
     },
-    [trackSenderKey]
+    [pinSafeKey, trackSenderKey]
   )
 
   const storeFlaggedBlobForReveal = useCallback(
@@ -1011,16 +1036,28 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
       }
 
       const skipCache = Boolean(options?.skipCache)
+      const pinSafeUrl = Boolean(options?.pinSafeUrl)
       const existing = verdictsRef.current[cacheKey]
       if (!skipCache) {
         if (existing?.status === 'safe' && safeObjectUrlsRef.current.has(cacheKey)) {
+          if (pinSafeUrl) {
+            pinSafeKey(cacheKey)
+          }
+          const liveUrl = safeObjectUrlsRef.current.get(cacheKey)
+          if (liveUrl) {
+            safeObjectUrlsRef.current.delete(cacheKey)
+            safeObjectUrlsRef.current.set(cacheKey, liveUrl)
+          }
           return existing
         }
         if (existing?.status === 'flagged') {
           return existing
         }
         const inflight = inflightScreenRef.current.get(cacheKey)
-        if (inflight) return await inflight
+        if (inflight) {
+          if (pinSafeUrl) pinSafeKey(cacheKey)
+          return await inflight
+        }
       }
 
       const fpAtStart = rulesFingerprintRef.current
@@ -1064,7 +1101,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
             !existing.flagged &&
             rulesFingerprintRef.current === fpAtStart
           ) {
-            storeSafeObjectUrl(cacheKey, blob, pk || undefined)
+            storeSafeObjectUrl(cacheKey, blob, pk || undefined, pinSafeUrl)
             return existing
           }
 
@@ -1093,12 +1130,12 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
 
           if (rulesFingerprintRef.current === fpAtStart && !(pk && blockedSetRef.current.has(pk))) {
             if (finalVerdict.safe && !finalVerdict.flagged) {
-              storeSafeObjectUrl(cacheKey, blob, pk || undefined)
+              storeSafeObjectUrl(cacheKey, blob, pk || undefined, pinSafeUrl)
             } else if (finalVerdict.flagged && !finalVerdict.categories.includes('illegal')) {
               // Hold raw blob ONLY for non-illegal flags so explicit user Reveal works cleanly
               storeFlaggedBlobForReveal(cacheKey, blob, pk || undefined)
             }
-            upsertVerdict(cacheKey, finalVerdict, !skipCache)
+            upsertVerdict(cacheKey, finalVerdict, true)
           }
           return finalVerdict
         } catch {
@@ -1137,6 +1174,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
     },
     [
       getRulesPayload,
+      pinSafeKey,
       upsertVerdict,
       storeSafeObjectUrl,
       storeFlaggedBlobForReveal,
@@ -1207,6 +1245,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
         }
         safeObjectUrlsRef.current.delete(key)
       }
+      pinnedSafeKeysRef.current.delete(key)
       const revUrl = revealedFlaggedUrlsRef.current.get(key)
       if (revUrl) {
         try {

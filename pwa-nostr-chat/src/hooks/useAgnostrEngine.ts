@@ -3163,6 +3163,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     blossomServers,
     pushToast,
     onDiscoverProfileLud16: zapsEngine.ingestPeerLightningAddress,
+    onOwnProfileLoaded: zapsEngine.ingestOwnProfileRaw,
     onProfileNameSaved: handleAgoraProfileNameSaved,
     onNotifyAgora: handleIncomingAgora,
     onNotifyPushPoke: handlePushPoke,

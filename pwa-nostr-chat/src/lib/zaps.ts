@@ -322,18 +322,31 @@ export function parseProfileLightningAddress(event: NostrEvent): string | null {
   return null
 }
 
+const DEFAULT_ANON_NAME_REGEX = /^(?:anon|agnon)(?:[_-]?[0-9a-f]{1,8})?$/i
+
 /**
  * Builds a Nostr `kind: 0` metadata event template preserving existing profile keys
- * while updating `name` and `lud16`.
+ * (including `picture`, `about`, `banner`, `nip05`, `display_name`, `website`, etc.)
+ * while updating `lud16` and keeping any existing non-default `name`.
  */
 export function buildProfileMetadataTemplate(params: {
   name: string
   lud16: string | null
   existingProfile?: Record<string, unknown> | null
 }): EventTemplate {
+  const existing = params.existingProfile ?? null
+  const existingName =
+    existing && typeof existing.name === 'string' ? existing.name.trim() : ''
+  const candidateName = params.name.trim()
+  const isCandidateDefault = !candidateName || DEFAULT_ANON_NAME_REGEX.test(candidateName)
+  const resolvedName =
+    isCandidateDefault && existingName && !DEFAULT_ANON_NAME_REGEX.test(existingName)
+      ? existingName
+      : candidateName || existingName || 'anon'
+
   const payload: Record<string, unknown> = {
-    ...(params.existingProfile ?? {}),
-    name: params.name.trim() || 'anon',
+    ...(existing ?? {}),
+    name: resolvedName,
   }
   const normalized = normalizeLightningAddress(params.lud16)
   if (normalized) {

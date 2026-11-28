@@ -110,8 +110,10 @@ import { normalizeLightningAddress } from '../lib/zaps.ts'
 export const AGORA_PROFILES_STORAGE_KEY = 'agnostr:v2:agora_profiles'
 export const AGORA_BOOKMARKS_STORAGE_KEY = 'agnostr:v2:agora_bookmarks'
 export const AGORA_NOTIF_READ_AT_STORAGE_KEY = 'agnostr:v2:agora_notif_read_at'
+const AGORA_OWN_NOTES_KEY_PREFIX = 'agnostr:agora:own_notes:v1:'
 
 const MAX_CACHED_PROFILES = 250
+const MAX_OWN_CACHED_NOTES = 40
 const MAX_CACHED_BOOKMARKS = 500
 const MAX_FEED_ITEMS = 260
 const MAX_NOTIFICATIONS = 150
@@ -129,6 +131,7 @@ export interface UseAgoraOptions {
   blossomServers: readonly string[]
   pushToast?: (level: ToastLevel, title: string, detail?: string) => void
   onDiscoverProfileLud16?: (pubkey: string, lud16: string) => void
+  onOwnProfileLoaded?: (rawJson: Record<string, unknown>) => void
   onProfileNameSaved?: (name: string) => void
   onNotifyAgora?: (input: NotifyAgoraInput) => void
   onNotifyPushPoke?: (payload: PushPokePayload) => void
@@ -363,12 +366,27 @@ function loadCachedProfiles(): Record<string, AgoraProfile> {
   }
 }
 
+function synthesizeProfileRawJson(profile: AgoraProfile): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (profile.name?.trim()) out.name = profile.name
+  if (profile.displayName?.trim()) out.display_name = profile.displayName
+  if (profile.about?.trim()) out.about = profile.about
+  if (profile.picture?.trim()) out.picture = profile.picture
+  if (profile.banner?.trim()) out.banner = profile.banner
+  if (profile.nip05?.trim()) out.nip05 = profile.nip05
+  if (profile.lud16?.trim()) out.lud16 = profile.lud16
+  if (profile.website?.trim()) out.website = profile.website
+  return out
+}
+
 function saveCachedProfiles(
   profiles: Record<string, AgoraProfile>,
-  touchedAt: Map<string, number>
+  touchedAt: Map<string, number>,
+  pinnedPubkey?: string
 ): void {
   try {
-    const entries: StoredProfileEntry[] = Object.values(profiles)
+    const pinned = pinnedPubkey && isHex64(pinnedPubkey) ? pinnedPubkey.toLowerCase() : null
+    const allEntries: StoredProfileEntry[] = Object.values(profiles)
       .map((p) => ({
         pubkey: p.pubkey,
         name: p.name,
@@ -383,10 +401,83 @@ function saveCachedProfiles(
         cachedAt: touchedAt.get(p.pubkey) ?? p.updatedAt * 1000,
       }))
       .sort((a, b) => b.cachedAt - a.cachedAt)
-      .slice(0, MAX_CACHED_PROFILES)
+
+    let entries: StoredProfileEntry[]
+    if (pinned) {
+      const pinnedEntry = allEntries.find((e) => e.pubkey === pinned)
+      if (pinnedEntry) {
+        entries = [
+          pinnedEntry,
+          ...allEntries.filter((e) => e.pubkey !== pinned).slice(0, MAX_CACHED_PROFILES - 1),
+        ]
+      } else {
+        entries = allEntries.slice(0, MAX_CACHED_PROFILES)
+      }
+    } else {
+      entries = allEntries.slice(0, MAX_CACHED_PROFILES)
+    }
     localStorage.setItem(AGORA_PROFILES_STORAGE_KEY, JSON.stringify(entries))
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+function loadCachedOwnNotes(pubkey: string): AgoraNote[] {
+  if (!isHex64(pubkey)) return []
+  const pk = pubkey.toLowerCase()
+  try {
+    const raw = localStorage.getItem(`${AGORA_OWN_NOTES_KEY_PREFIX}${pk}`)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const byId = new Map<string, AgoraNote>()
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const note = parseAgoraNote(item as NostrEvent)
+      if (!note || note.pubkey !== pk) continue
+      byId.set(note.id, note)
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, MAX_OWN_CACHED_NOTES)
+  } catch {
+    return []
+  }
+}
+
+function saveCachedOwnNotes(pubkey: string, notes: readonly AgoraNote[]): void {
+  if (!isHex64(pubkey)) return
+  const pk = pubkey.toLowerCase()
+  try {
+    const byId = new Map<string, AgoraNote>()
+    for (const note of notes) {
+      if (note.pubkey !== pk) continue
+      byId.set(note.id, note)
+    }
+    const rawEvents = Array.from(byId.values())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, MAX_OWN_CACHED_NOTES)
+      .map((n) => n.rawEvent)
+    localStorage.setItem(`${AGORA_OWN_NOTES_KEY_PREFIX}${pk}`, JSON.stringify(rawEvents))
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearAllCachedOwnNotes(): void {
+  try {
+    const toRemove: string[] = []
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)
+      if (key && key.startsWith(AGORA_OWN_NOTES_KEY_PREFIX)) {
+        toRemove.push(key)
+      }
+    }
+    for (const key of toRemove) {
+      localStorage.removeItem(key)
+    }
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -543,6 +634,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
   const onDiscoverLud16Ref = useRef(options.onDiscoverProfileLud16)
   onDiscoverLud16Ref.current = options.onDiscoverProfileLud16
 
+  const onOwnProfileLoadedRef = useRef(options.onOwnProfileLoaded)
+  onOwnProfileLoadedRef.current = options.onOwnProfileLoaded
+
   const onProfileNameSavedRef = useRef(options.onProfileNameSaved)
   onProfileNameSavedRef.current = options.onProfileNameSaved
 
@@ -589,10 +683,22 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     articles: false,
   })
 
+  // Dedicated per-identity cache of our own notes (posts + replies) so own posts always show across reloads
+  const ownNotesRef = useRef<AgoraNote[]>(loadCachedOwnNotes(myPubkey))
+
   // Feed item stores (hydrated instantly from localStorage cache for zero-flash paint)
-  const [followingItems, setFollowingItems] = useState<AgoraFeedItem[]>(() =>
-    loadCachedFeed('following')
-  )
+  const [followingItems, setFollowingItems] = useState<AgoraFeedItem[]>(() => {
+    const cachedFeed = loadCachedFeed('following')
+    const ownItems: AgoraFeedItem[] = loadCachedOwnNotes(myPubkey)
+      .filter((n) => !n.isReply)
+      .map((note) => ({
+        key: `note:${note.id}`,
+        kind: 'note',
+        note,
+        sortAt: note.createdAt,
+      }))
+    return ownItems.length > 0 ? mergeFeedItems(cachedFeed, ownItems, new Set()) : cachedFeed
+  })
   const [globalItems, setGlobalItems] = useState<AgoraFeedItem[]>(() => loadCachedFeed('global'))
   const [listFeedItems, setListFeedItems] = useState<AgoraFeedItem[]>([])
   const [trendingCandidates, setTrendingCandidates] = useState<AgoraNote[]>([])
@@ -605,7 +711,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     [hiddenTrendingTopics]
   )
 
-  // Normalized caches (pre-seed notesById from cached feeds so threads/bookmarks resolve immediately)
+  // Normalized caches (pre-seed notesById from cached feeds & own notes so threads/profiles/bookmarks resolve immediately)
   const [profilesByPubkey, setProfilesByPubkey] = useState<Record<string, AgoraProfile>>(() =>
     loadCachedProfiles()
   )
@@ -634,6 +740,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     const out: Record<string, AgoraNote> = {}
     for (const item of [...loadCachedFeed('following'), ...loadCachedFeed('global')]) {
       out[item.note.id] = item.note
+    }
+    for (const note of loadCachedOwnNotes(myPubkey)) {
+      out[note.id] = note
     }
     return out
   })
@@ -766,6 +875,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
 
   const threadGenRef = useRef(0)
   const profileViewGenRef = useRef(0)
+  const profileRetryTimerRef = useRef<number | null>(null)
   const searchGenRef = useRef(0)
   const discoveryWarmedRef = useRef(false)
 
@@ -802,9 +912,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
 
   const profileRelays = useMemo(() => {
     const out = new Set<string>(AGORA_PROFILE_RELAYS)
+    for (const r of writeRelays.slice(0, 2)) out.add(r)
     for (const r of socialRelays.slice(0, 3)) out.add(r)
-    return Array.from(out).slice(0, 6)
-  }, [socialRelays])
+    return Array.from(out).slice(0, 8)
+  }, [socialRelays, writeRelays])
   const profileRelaysRef = useRef<string[]>(profileRelays)
   profileRelaysRef.current = profileRelays
 
@@ -839,6 +950,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
 
       let settled = false
       let eoseCount = 0
+      let eventCount = 0
       let unsub: (() => void) | null = null
       let timer: number | null = null
       let graceTimer: number | null = null
@@ -871,6 +983,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         unsub = relayPool.subscribe(subId, uniqueRelays, filters, {
           onEvent: (ev, relayUrl) => {
             if (settled) return
+            eventCount += 1
             opts.onEvent(ev, relayUrl)
           },
           onEose: () => {
@@ -879,7 +992,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
             if (eoseCount >= uniqueRelays.length) {
               finish()
             } else if (eoseCount >= targetEose && graceTimer === null) {
-              graceTimer = window.setTimeout(finish, 240)
+              // Give slower relays extra grace when fast relays returned zero events
+              const graceMs = eventCount > 0 ? 240 : Math.min(1500, timeoutMs)
+              graceTimer = window.setTimeout(finish, graceMs)
             }
           },
         })
@@ -890,12 +1005,12 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     [relayPool]
   )
 
-  // Schedule debounced localStorage persistence for profile cache
+  // Schedule debounced localStorage persistence for profile cache (always pinning own profile)
   const schedulePersistProfiles = useCallback(() => {
     if (profilePersistTimerRef.current !== null) return
     profilePersistTimerRef.current = window.setTimeout(() => {
       profilePersistTimerRef.current = null
-      saveCachedProfiles(profilesRef.current, profileTouchedAtRef.current)
+      saveCachedProfiles(profilesRef.current, profileTouchedAtRef.current, myPubkeyRef.current)
     }, 800)
   }, [])
 
@@ -934,6 +1049,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         if (profile.lud16) {
           onDiscoverLud16Ref.current?.(pk, profile.lud16)
         }
+        if (pk === myPubkeyRef.current) {
+          onOwnProfileLoadedRef.current?.(profile.rawJson ?? synthesizeProfileRawJson(profile))
+        }
         changed = true
       }
 
@@ -950,11 +1068,31 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     if (incoming.length === 0) return
     const updates: Record<string, AgoraNote> = {}
     let changed = false
+    const myPk = myPubkeyRef.current
+    const knownOwnIds = new Set(ownNotesRef.current.map((n) => n.id))
+    const newOwnNotes: AgoraNote[] = []
     for (const note of incoming) {
+      if (
+        myPk &&
+        note.pubkey === myPk &&
+        !deletedNoteIdsRef.current.has(note.id) &&
+        !knownOwnIds.has(note.id)
+      ) {
+        knownOwnIds.add(note.id)
+        newOwnNotes.push(note)
+      }
       if (notesRef.current[note.id]) continue
       updates[note.id] = note
       noteNegativeRef.current.delete(note.id)
       changed = true
+    }
+    if (newOwnNotes.length > 0 && myPk) {
+      const mergedOwn = [...newOwnNotes, ...ownNotesRef.current]
+        .filter((n) => !deletedNoteIdsRef.current.has(n.id))
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, MAX_OWN_CACHED_NOTES)
+      ownNotesRef.current = mergedOwn
+      saveCachedOwnNotes(myPk, mergedOwn)
     }
     if (!changed) return
     const next = { ...notesRef.current, ...updates }
@@ -1051,7 +1189,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         }
         for (const pk of chunk) {
           profileInFlightRef.current.delete(pk)
-          if (!foundByPk.has(pk) && !profilesRef.current[pk]) {
+          if (pk !== myPubkeyRef.current && !foundByPk.has(pk) && !profilesRef.current[pk]) {
             profileNegativeRef.current.set(pk, nowMs)
           }
         }
@@ -1625,8 +1763,12 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     setActive(true)
   }, [])
 
-  // Reset per-identity state when master pubkey rotates or switches
+  // Reset per-identity state & hydrate cached own notes/profile when master pubkey initializes or switches
   useEffect(() => {
+    if (profileRetryTimerRef.current !== null) {
+      window.clearTimeout(profileRetryTimerRef.current)
+      profileRetryTimerRef.current = null
+    }
     myFollowEventRef.current = null
     myBookmarkEventRef.current = null
     myMuteEventRef.current = null
@@ -1641,6 +1783,43 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     setActiveArticleId(null)
     setActiveListIdState(null)
     discoveryWarmedRef.current = false
+
+    const cachedOwn = loadCachedOwnNotes(myPubkey)
+    ownNotesRef.current = cachedOwn
+    if (cachedOwn.length > 0) {
+      setNotesById((prev) => {
+        let changed = false
+        const next = { ...prev }
+        for (const note of cachedOwn) {
+          if (!next[note.id]) {
+            next[note.id] = note
+            changed = true
+          }
+        }
+        if (changed) {
+          notesRef.current = next
+        }
+        return changed ? next : prev
+      })
+      const ownTopLevel: AgoraFeedItem[] = cachedOwn
+        .filter((n) => !n.isReply)
+        .map((note) => ({
+          key: `note:${note.id}`,
+          kind: 'note',
+          note,
+          sortAt: note.createdAt,
+        }))
+      if (ownTopLevel.length > 0) {
+        setFollowingItems((prev) => mergeFeedItems(prev, ownTopLevel, blockedSetRef.current))
+      }
+    }
+
+    const cachedOwnProfile = profilesRef.current[myPubkey]
+    if (cachedOwnProfile) {
+      onOwnProfileLoadedRef.current?.(
+        cachedOwnProfile.rawJson ?? synthesizeProfileRawJson(cachedOwnProfile)
+      )
+    }
   }, [myPubkey])
 
   // 1. Bootstrap my own profile, follow list (kind:3), NIP-65 relays (kind:10002), bookmarks (kind:10003), mute list (kind:10000), & people lists (kind:30000)
@@ -1727,7 +1906,15 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         }
       }
       if (bestNip65) {
-        setMyNip65Relays(bestNip65)
+        const nip65 = bestNip65
+        setMyNip65Relays(nip65)
+        setAuthorRelaysByPubkey((prev) => {
+          const existing = prev[myPubkey]
+          if (existing && existing.updatedAt > nip65.updatedAt) return prev
+          const next = { ...prev, [myPubkey]: nip65 }
+          authorRelaysRef.current = next
+          return next
+        })
       }
       if (bestBookmark) {
         myBookmarkEventRef.current = bestBookmark
@@ -2119,8 +2306,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     }
 
     // `following` or `global` live calm feed
+    const myPk = myPubkeyRef.current
+    const hasMyPk = isHex64(myPk)
     if (activeTab === 'following' && followingRef.current.length === 0) {
-      setLoadingFeed(false)
       // Background discovery warmup so Trending Hashtags & Suggested Voices populate for new users
       if (!discoveryWarmedRef.current) {
         discoveryWarmedRef.current = true
@@ -2150,23 +2338,39 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
           }
         })
       }
-      return
+      // Still subscribe to our own posts below — only bail when we have no valid pubkey
+      if (!hasMyPk) {
+        setLoadingFeed(false)
+        return
+      }
     }
 
     setLoadingFeed(true)
     setHasMoreByTab((prev) => ({ ...prev, [activeTab]: true }))
 
+    const followedAuthors = followingRef.current.slice(0, 240)
     const authors =
       activeTab === 'following'
-        ? Array.from(new Set([...followingRef.current.slice(0, 240), myPubkeyRef.current]))
+        ? Array.from(new Set([...followedAuthors, ...(hasMyPk ? [myPk] : [])]))
         : undefined
 
     const feedRelays =
-      activeTab === 'following' && authors ? getOutboxRelaysForAuthors(authors, 4) : relays
+      activeTab === 'following' && authors
+        ? Array.from(
+            new Set([...writeRelaysRef.current, ...getOutboxRelaysForAuthors(authors, 4)])
+          ).slice(0, 10)
+        : relays
 
     const filters: Filter[] =
       activeTab === 'following'
-        ? [{ kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST], authors, limit: 70 }]
+        ? followedAuthors.length === 0
+          ? [{ kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST], authors: [myPk], limit: 25 }]
+          : [
+              { kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST], authors, limit: 70 },
+              ...(hasMyPk
+                ? [{ kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST], authors: [myPk], limit: 25 }]
+                : []),
+            ]
         : [{ kinds: [KIND_AGORA_NOTE], limit: 70 }]
 
     let initialHydrated = false
@@ -2294,6 +2498,8 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     activeTab,
     activeListId,
     followingKey,
+    myPubkey,
+    myNip65Relays?.updatedAt,
     refreshNonce,
     relayPool,
     queryOneShot,
@@ -2634,25 +2840,42 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     }
 
     setLoadingMore(true)
+    const myPk = myPubkeyRef.current
+    const hasMyPk = isHex64(myPk)
+    const followedAuthors = followingRef.current.slice(0, 240)
     const authors =
       tab === 'following'
-        ? Array.from(new Set([...followingRef.current.slice(0, 240), myPubkeyRef.current]))
+        ? Array.from(new Set([...followedAuthors, ...(hasMyPk ? [myPk] : [])]))
         : undefined
     const relays =
       tab === 'following' && authors
-        ? getOutboxRelaysForAuthors(authors, 4)
+        ? Array.from(
+            new Set([...writeRelaysRef.current, ...getOutboxRelaysForAuthors(authors, 4)])
+          ).slice(0, 10)
         : socialRelaysRef.current
     const until = oldestSortAt - 1
     const filters: Filter[] =
       tab === 'following'
-        ? [
-            {
-              kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST],
-              authors,
-              until,
-              limit: 45,
-            },
-          ]
+        ? followedAuthors.length === 0 && hasMyPk
+          ? [{ kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST], authors: [myPk], until, limit: 25 }]
+          : [
+              {
+                kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST],
+                authors,
+                until,
+                limit: 45,
+              },
+              ...(hasMyPk
+                ? [
+                    {
+                      kinds: [KIND_AGORA_NOTE, KIND_AGORA_REPOST],
+                      authors: [myPk],
+                      until,
+                      limit: 20,
+                    },
+                  ]
+                : []),
+            ]
         : [{ kinds: [KIND_AGORA_NOTE], until, limit: 45 }]
 
     const existingKeys = new Set(current.map((i) => i.key))
@@ -2993,6 +3216,13 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         deletedNoteIdsRef.current.add(id)
         setDeletedVersion((v) => v + 1)
 
+        // Purge from dedicated own-notes persistence cache too
+        const myPk = myPubkeyRef.current
+        if (myPk && ownNotesRef.current.some((n) => n.id === id)) {
+          ownNotesRef.current = ownNotesRef.current.filter((n) => n.id !== id)
+          saveCachedOwnNotes(myPk, ownNotesRef.current)
+        }
+
         // Purge immediately from all local feeds, caches, thread, and profile views
         if (notesRef.current[id]) {
           const nextNotes = { ...notesRef.current }
@@ -3245,7 +3475,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       setPublishing(true)
       try {
         const existing = profilesRef.current[myPubkeyRef.current]
-        const template = buildProfileMetadataTemplate(draft, existing?.rawJson)
+        const existingRaw = existing
+          ? (existing.rawJson ?? synthesizeProfileRawJson(existing))
+          : undefined
+        const template = buildProfileMetadataTemplate(draft, existingRaw)
         const signed = await signMasterEvent(template)
         const relays = Array.from(new Set([...writeRelaysRef.current, ...AGORA_PROFILE_RELAYS]))
         const res = await relayPool.publish(relays, signed)
@@ -3768,6 +4001,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       const gen = ++threadGenRef.current
       setActive(true)
       profileViewGenRef.current += 1
+      if (profileRetryTimerRef.current !== null) {
+        window.clearTimeout(profileRetryTimerRef.current)
+        profileRetryTimerRef.current = null
+      }
       setProfileView(null)
       setActiveArticleId(null)
 
@@ -4057,15 +4294,34 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         pushNavSnapshot({ kind: 'profile', pubkey: pk })
       }
       const gen = ++profileViewGenRef.current
+      if (profileRetryTimerRef.current !== null) {
+        window.clearTimeout(profileRetryTimerRef.current)
+        profileRetryTimerRef.current = null
+      }
       setActive(true)
       threadGenRef.current += 1
       setThread(null)
       setActiveArticleId(null)
 
-      // Seed immediately from cached notes for instant paint
-      const cachedAuthorNotes = Object.values(notesRef.current)
-        .filter((n) => n.pubkey === pk && !deletedNoteIdsRef.current.has(n.id))
-        .sort((a, b) => b.createdAt - a.createdAt)
+      const isSelfProfile = pk === myPubkeyRef.current
+
+      // Seed immediately from cached notes (& dedicated own-notes cache for self) for instant paint
+      const cachedMap = new Map<string, AgoraNote>()
+      for (const n of Object.values(notesRef.current)) {
+        if (n.pubkey === pk && !deletedNoteIdsRef.current.has(n.id)) {
+          cachedMap.set(n.id, n)
+        }
+      }
+      if (isSelfProfile) {
+        for (const n of ownNotesRef.current) {
+          if (n.pubkey === pk && !deletedNoteIdsRef.current.has(n.id)) {
+            cachedMap.set(n.id, n)
+          }
+        }
+      }
+      const cachedAuthorNotes = Array.from(cachedMap.values()).sort(
+        (a, b) => b.createdAt - a.createdAt
+      )
 
       setProfileView({
         pubkey: pk,
@@ -4073,7 +4329,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         posts: cachedAuthorNotes.filter((n) => !n.isReply),
         replies: cachedAuthorNotes.filter((n) => n.isReply),
         likes: [],
-        followingPubkeys: pk === myPubkeyRef.current ? followingRef.current : [],
+        followingPubkeys: isSelfProfile ? followingRef.current : [],
         followerPubkeys: [],
         followsMe: false,
         loading: true,
@@ -4083,10 +4339,15 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       ensureAuthorRelays([pk])
 
       void (async () => {
-        const relays = getOutboxRelaysForAuthors([pk], 3)
+        const relays = isSelfProfile
+          ? Array.from(
+              new Set([...writeRelaysRef.current, ...getOutboxRelaysForAuthors([pk], 3)])
+            ).slice(0, 10)
+          : getOutboxRelaysForAuthors([pk], 3)
         const noteMap = new Map<string, AgoraNote>()
         for (const n of cachedAuthorNotes) noteMap.set(n.id, n)
 
+        let relayNoteCount = 0
         let bestFollowEv: NostrEvent | null = null
         const followerSet = new Set<string>()
         const likedOrder: string[] = []
@@ -4125,6 +4386,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
               if (ev.kind === KIND_AGORA_NOTE) {
                 const parsed = parseAgoraNote(ev)
                 if (parsed && !deletedNoteIdsRef.current.has(parsed.id)) {
+                  relayNoteCount += 1
                   noteMap.set(parsed.id, parsed)
                 }
               } else if (ev.kind === KIND_AGORA_REACTION) {
@@ -4159,7 +4421,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         if (parsedFollows.length > 0) {
           ensureProfiles(parsedFollows.slice(0, 30))
         }
-        const followsMe = pk !== myPubkeyRef.current && parsedFollows.includes(myPubkeyRef.current)
+        const followsMe = !isSelfProfile && parsedFollows.includes(myPubkeyRef.current)
         const posts = allNotes.filter((n) => !n.isReply)
         const replies = allNotes.filter((n) => n.isReply)
 
@@ -4213,7 +4475,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
             followingPubkeys:
               parsedFollows.length > 0
                 ? parsedFollows
-                : pk === myPubkeyRef.current
+                : isSelfProfile
                   ? followingRef.current
                   : prev.followingPubkeys,
             followerPubkeys,
@@ -4221,6 +4483,65 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
             loading: false,
           }
         })
+
+        // If relays were cold/connecting on self-profile open and returned 0 notes, run one silent retry
+        if (isSelfProfile && relayNoteCount === 0 && profileViewGenRef.current === gen) {
+          if (profileRetryTimerRef.current !== null) {
+            window.clearTimeout(profileRetryTimerRef.current)
+          }
+          profileRetryTimerRef.current = window.setTimeout(() => {
+            profileRetryTimerRef.current = null
+            if (profileViewGenRef.current !== gen) return
+            const retryRelays = Array.from(
+              new Set([...writeRelaysRef.current, ...getOutboxRelaysForAuthors([pk], 3)])
+            ).slice(0, 10)
+            const retryMap = new Map<string, AgoraNote>()
+            const { promise: retryPromise } = queryOneShot(
+              'prof-self-retry',
+              retryRelays,
+              [{ kinds: [KIND_AGORA_NOTE], authors: [pk], limit: 60 }],
+              {
+                timeoutMs: 4200,
+                targetEose: Math.min(2, retryRelays.length),
+                onEvent: (ev) => {
+                  if (ev.kind !== KIND_AGORA_NOTE || ev.pubkey.toLowerCase() !== pk) return
+                  const parsed = parseAgoraNote(ev)
+                  if (parsed && !deletedNoteIdsRef.current.has(parsed.id)) {
+                    retryMap.set(parsed.id, parsed)
+                  }
+                },
+              }
+            )
+            void retryPromise.then(() => {
+              if (profileViewGenRef.current !== gen || retryMap.size === 0) return
+              const fresh = Array.from(retryMap.values()).sort(
+                (a, b) => b.createdAt - a.createdAt
+              )
+              ingestNotesBatch(fresh)
+              warmDependenciesForNotes(fresh)
+              setProfileView((prev) => {
+                if (!prev || prev.pubkey !== pk) return prev
+                const mergedPosts = new Map<string, AgoraNote>()
+                const mergedReplies = new Map<string, AgoraNote>()
+                for (const n of prev.posts) mergedPosts.set(n.id, n)
+                for (const n of prev.replies) mergedReplies.set(n.id, n)
+                for (const n of fresh) {
+                  if (n.isReply) mergedReplies.set(n.id, n)
+                  else mergedPosts.set(n.id, n)
+                }
+                return {
+                  ...prev,
+                  posts: Array.from(mergedPosts.values()).sort(
+                    (a, b) => b.createdAt - a.createdAt
+                  ),
+                  replies: Array.from(mergedReplies.values()).sort(
+                    (a, b) => b.createdAt - a.createdAt
+                  ),
+                }
+              })
+            })
+          }, 2800)
+        }
       })()
     },
     [
@@ -4247,6 +4568,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
 
   const closeProfile = useCallback(() => {
     profileViewGenRef.current += 1
+    if (profileRetryTimerRef.current !== null) {
+      window.clearTimeout(profileRetryTimerRef.current)
+      profileRetryTimerRef.current = null
+    }
     navStackRef.current = []
     setNavStackDepth(0)
     setProfileView(null)
@@ -4264,6 +4589,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       threadGenRef.current += 1
       setThread(null)
       profileViewGenRef.current += 1
+      if (profileRetryTimerRef.current !== null) {
+        window.clearTimeout(profileRetryTimerRef.current)
+        profileRetryTimerRef.current = null
+      }
       setProfileView(null)
       setActiveArticleId(cleanId)
     },
@@ -4649,7 +4978,12 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       window.clearTimeout(globalCacheTimerRef.current)
       globalCacheTimerRef.current = null
     }
+    if (profileRetryTimerRef.current !== null) {
+      window.clearTimeout(profileRetryTimerRef.current)
+      profileRetryTimerRef.current = null
+    }
 
+    ownNotesRef.current = []
     pendingItemsRef.current.clear()
     bootSelfProfileFetchedForRef.current = ''
     profileTouchedAtRef.current.clear()
@@ -4688,6 +5022,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     } catch {
       // Ignore storage errors
     }
+    clearAllCachedOwnNotes()
     clearAllAgoraExtrasStorage()
 
     setActive(false)
@@ -4745,6 +5080,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       if (statsStateFlushTimerRef.current !== null) window.clearTimeout(statsStateFlushTimerRef.current)
       if (followingCacheTimerRef.current !== null) window.clearTimeout(followingCacheTimerRef.current)
       if (globalCacheTimerRef.current !== null) window.clearTimeout(globalCacheTimerRef.current)
+      if (profileRetryTimerRef.current !== null) window.clearTimeout(profileRetryTimerRef.current)
     }
   }, [])
 
