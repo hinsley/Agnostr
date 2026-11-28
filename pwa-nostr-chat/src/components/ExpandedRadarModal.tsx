@@ -21,6 +21,7 @@ import {
   PinOff,
   Plus,
   Search,
+  Sparkles,
   Sun,
   X,
 } from 'lucide-react'
@@ -143,6 +144,7 @@ interface LiveDockItem {
 }
 
 const LIVE_DOCK_COLLAPSED_KEY = 'agnostr_globe_live_dock_collapsed'
+const SHOW_CONSTELLATIONS_KEY = 'agnostr:v1:bitchat_show_constellations'
 const LIVE_WARMTH_HOT_MS = 5 * 60 * 1000
 const LIVE_WARMTH_WARM_MS = 60 * 60 * 1000
 
@@ -167,6 +169,16 @@ function readLiveDockCollapsed(): boolean {
     return window.localStorage.getItem(LIVE_DOCK_COLLAPSED_KEY) === '1'
   } catch {
     return false
+  }
+}
+
+function readShowConstellations(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SHOW_CONSTELLATIONS_KEY)
+    if (raw === '0' || raw === 'false') return false
+    return true
+  } catch {
+    return true
   }
 }
 
@@ -340,6 +352,21 @@ export function ExpandedRadarModal({
   const [precisionMode, setPrecisionMode] = useState<PrecisionSelection>('auto')
   const [showSubZones, setShowSubZones] = useState(false)
   const [showBubbles, setShowBubbles] = useState(true)
+  const [showConstellations, setShowConstellations] = useState<boolean>(() =>
+    readShowConstellations(),
+  )
+  const handleToggleConstellations = useCallback(() => {
+    onPlaySound?.('click')
+    setShowConstellations((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem(SHOW_CONSTELLATIONS_KEY, next ? '1' : '0')
+      } catch {
+        // Ignore storage write errors in restricted browsing contexts
+      }
+      return next
+    })
+  }, [onPlaySound])
   const [activePopover, setActivePopover] = useState<GlobePopover>(null)
   const [pulseTab, setPulseTab] = useState<PulsePopoverTab>('live')
   const [liveDockCollapsed, setLiveDockCollapsed] = useState<boolean>(() => readLiveDockCollapsed())
@@ -1213,6 +1240,7 @@ export function ExpandedRadarModal({
               showSubZones={showSubZones}
               showPulse={true}
               showBubbles={showBubbles}
+              showConstellations={showConstellations}
               pulseRooms={celestialPulseRooms}
               pinnedChannels={pinnedChannels}
               topicRooms={topicPulseRooms}
@@ -1322,6 +1350,20 @@ export function ExpandedRadarModal({
           >
             <MessageSquare size={13} />
             <span className="ag-radar-bubble-toggle-label">Bubbles</span>
+          </button>
+
+          <button
+            type="button"
+            className={`ag-radar-top-pill ag-radar-constellations-pill mono ${
+              showConstellations ? 'active' : ''
+            }`}
+            onClick={handleToggleConstellations}
+            aria-pressed={showConstellations}
+            aria-label="Toggle constellations"
+            title="Toggle constellations"
+          >
+            <Sparkles size={13} aria-hidden="true" />
+            <span className="ag-radar-constellations-toggle-label">Constellations</span>
           </button>
 
           <button

@@ -105,6 +105,8 @@ export interface SolarSystemSnapshot {
   readonly focusedSunDir: Vec3Tuple
   /** Rotation from Earth-fixed axes into the focused view, or null for no rotation. */
   readonly earthToViewAxes: Mat3 | null
+  /** Proper rotation from J2000 equatorial unit vectors into the focused view axes. */
+  readonly equatorialToViewAxes: Mat3
   readonly bodies: Record<CelestialBodyId, SolarBodySnapshot>
 }
 
@@ -1139,7 +1141,7 @@ function auToVisualRadius(rAu: number): number {
 // Vector & 3x3 Matrix Primitives (Zero External Dependencies)
 // =============================================================================
 
-type Mat3 = readonly [
+export type Mat3 = readonly [
   number,
   number,
   number,
@@ -1638,6 +1640,16 @@ export function computeSolarSystemSnapshot(
   // Keep the active surface, camera, pins and geohashes in their common local axes.
   // Only when looking from the Moon do we rotate the sky and other bodies instead.
   const earthToViewAxes = focusedBodyId === 'moon' ? mat3Transpose(moonToEarthAxes) : null
+  const eps = (23.439 - 0.0000004 * d) * DEG2RAD
+  const cosE = Math.cos(eps)
+  const sinE = Math.sin(eps)
+  // Inverse of Ecliptic -> Equatorial (rotation around X by -eps):
+  // x_ecl = x_eq; y_ecl = y_eq * cosE + z_eq * sinE; z_ecl = -y_eq * sinE + z_eq * cosE
+  const eqToEcl: Mat3 = [1, 0, 0, 0, cosE, sinE, 0, -sinE, cosE]
+  const eqToEarthScene = mat3Mul(eclToScene, eqToEcl)
+  const equatorialToViewAxes = earthToViewAxes
+    ? mat3Mul(earthToViewAxes, eqToEarthScene)
+    : eqToEarthScene
   const toView = (v: Vec3Tuple): Vec3Tuple => earthToViewAxes ? mat3MulVec(earthToViewAxes, v) : v
   // The visually magnified Earth–Moon separation must not distort lunar phase.
   // The Solar direction from Earth and from the Moon differs by at most ~0.16°.
@@ -1756,6 +1768,7 @@ export function computeSolarSystemSnapshot(
     sunPos: bodies.sun.position,
     focusedSunDir: toView(focusedSunDir),
     earthToViewAxes,
+    equatorialToViewAxes,
     bodies,
   }
 }

@@ -41,9 +41,16 @@ import {
   type CelestialBodyDef,
   type CelestialBodyId,
   type GeohashableBodyId,
+  type Mat3,
   type SolarBodySnapshot,
   type SolarSystemSnapshot,
 } from '../lib/solarSystem.ts'
+import {
+  CONSTELLATIONS,
+  CONSTELLATION_STARS,
+  bvToStarRgb,
+  equatorialRaDecToUnitVec3,
+} from '../lib/constellations.ts'
 import { createPlanetaryRingTexture } from '../lib/planetTextures.ts'
 import { SolarSurfaceMaps } from '../lib/solarSurfaceMaps.ts'
 import { SolarSurfaceTiles } from '../lib/solarSurfaceTiles.ts'
@@ -73,6 +80,7 @@ export interface TacticalGeohashMapProps {
   showSubZones: boolean
   showPulse: boolean
   showBubbles?: boolean
+  showConstellations?: boolean
   pulseRooms: PulseRoom[]
   pinnedChannels?: PinnedChannel[]
   topicRooms?: PulseRoom[]
@@ -773,6 +781,106 @@ const STAR_FRAGMENT_SHADER = `
   }
 `
 
+const CONSTELLATION_SKYBOX_RADIUS = 1200
+
+const CONSTELLATION_LINE_VERTEX_SHADER = `
+  attribute vec3 aColor;
+  attribute float aTierAlpha;
+  uniform float uOpacity;
+  uniform float uMinorBoost;
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    vColor = aColor;
+    float tierFactor = mix(aTierAlpha, min(1.0, aTierAlpha + 0.28), uMinorBoost);
+    vAlpha = tierFactor * uOpacity;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`
+
+const CONSTELLATION_LINE_FRAGMENT_SHADER = `
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    if (vAlpha <= 0.005) discard;
+    gl_FragColor = vec4(vColor, vAlpha);
+  }
+`
+
+const CONSTELLATION_STAR_VERTEX_SHADER = `
+  attribute float aSize;
+  attribute float aBrightness;
+  attribute vec3 aColor;
+  uniform float uOpacity;
+  varying vec3 vColor;
+  varying float vBrightness;
+  varying float vOpacity;
+
+  void main() {
+    vColor = aColor;
+    vBrightness = aBrightness;
+    vOpacity = uOpacity;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = aSize;
+    gl_Position = projectionMatrix * mvPos;
+  }
+`
+
+const CONSTELLATION_STAR_FRAGMENT_SHADER = `
+  varying vec3 vColor;
+  varying float vBrightness;
+  varying float vOpacity;
+
+  void main() {
+    vec2 p = gl_PointCoord - vec2(0.5);
+    float d2 = dot(p, p);
+    if (d2 > 0.25) discard;
+    float core = exp(-d2 * 40.0);
+    float halo = exp(-d2 * 9.5) * 0.52;
+    vec3 col = mix(vColor, vec3(1.0), core * 0.72) * vBrightness;
+    float alpha = clamp((core + halo) * vOpacity, 0.0, 1.0);
+    if (alpha <= 0.005) discard;
+    gl_FragColor = vec4(col, alpha);
+  }
+`
+
+const CONSTELLATION_LABEL_VERTEX_SHADER = `
+  attribute vec2 aOffset;
+  attribute float aAlphaTier;
+  uniform float uOpacity;
+  uniform float uMinorBoost;
+  varying vec2 vUv;
+  varying float vAlpha;
+
+  void main() {
+    vUv = uv;
+    float tierFactor = mix(aAlphaTier, min(1.0, aAlphaTier + 0.28), uMinorBoost);
+    vAlpha = tierFactor * uOpacity;
+    vec4 mvCenter = modelViewMatrix * vec4(position, 1.0);
+    if (mvCenter.z > -1.0) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    mvCenter.xy += aOffset;
+    gl_Position = projectionMatrix * mvCenter;
+  }
+`
+
+const CONSTELLATION_LABEL_FRAGMENT_SHADER = `
+  uniform sampler2D uAtlas;
+  varying vec2 vUv;
+  varying float vAlpha;
+
+  void main() {
+    vec4 texel = texture2D(uAtlas, vUv);
+    float alpha = texel.a * vAlpha;
+    if (alpha <= 0.01) discard;
+    gl_FragColor = vec4(texel.rgb, alpha);
+  }
+`
+
 // ---------------------------------------------------------------------------
 // Procedural Textures & Starfield / Asteroid / Patch / Overlay Builders
 // ---------------------------------------------------------------------------
@@ -1079,7 +1187,7 @@ function createStarfieldPoints(pixelRatio: number): {
       z = s * Math.sin(az)
     }
 
-    const r = 560 + rand() * 300
+    const r = 1240 + rand() * 240
     positions[i * 3] = x * r
     positions[i * 3 + 1] = y * r
     positions[i * 3 + 2] = z * r
@@ -1108,9 +1216,9 @@ function createStarfieldPoints(pixelRatio: number): {
     const idx = starCount + p
     const pl = planets[p]
     const [px, py, pz] = latLonToUnitVec3(pl.lat, pl.lon)
-    positions[idx * 3] = px * 620
-    positions[idx * 3 + 1] = py * 620
-    positions[idx * 3 + 2] = pz * 620
+    positions[idx * 3] = px * 1300
+    positions[idx * 3 + 1] = py * 1300
+    positions[idx * 3 + 2] = pz * 1300
     const col = new THREE.Color(pl.color)
     colors[idx * 3] = col.r
     colors[idx * 3 + 1] = col.g
@@ -1135,6 +1243,359 @@ function createStarfieldPoints(pixelRatio: number): {
   points.frustumCulled = false
   points.renderOrder = -10
   return { points, geometry, material }
+}
+
+interface ConstellationSkyboxBundle {
+  group: THREE.Group
+  lines: THREE.LineSegments
+  lineMaterial: THREE.ShaderMaterial
+  stars: THREE.Points
+  starMaterial: THREE.ShaderMaterial
+  labels: THREE.Mesh
+  labelMaterial: THREE.ShaderMaterial
+  dispose: () => void
+}
+
+function measureTrackedTextWidth(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  trackingPx: number,
+): number {
+  if (text.length === 0) return 0
+  let total = 0
+  for (let i = 0; i < text.length; i++) {
+    total += ctx.measureText(text[i]).width
+    if (i < text.length - 1) total += trackingPx
+  }
+  return total
+}
+
+function drawTrackedLabelText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  centerX: number,
+  centerY: number,
+  trackingPx: number,
+  strokeStyle: string,
+  fillStyle: string,
+): void {
+  const totalW = measureTrackedTextWidth(ctx, text, trackingPx)
+  let x = centerX - totalW / 2
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+
+  // Crisp dark halo stroke first
+  ctx.save()
+  ctx.strokeStyle = strokeStyle
+  ctx.lineWidth = 4
+  ctx.lineJoin = 'round'
+  ctx.shadowColor = 'rgba(2, 6, 14, 0.94)'
+  ctx.shadowBlur = 7
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    ctx.strokeText(ch, x, centerY)
+    x += ctx.measureText(ch).width + trackingPx
+  }
+  ctx.restore()
+
+  // Crisp celestial fill on top
+  x = centerX - totalW / 2
+  ctx.fillStyle = fillStyle
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    ctx.fillText(ch, x, centerY)
+    x += ctx.measureText(ch).width + trackingPx
+  }
+}
+
+function createConstellationLabelAtlas(): {
+  texture: THREE.CanvasTexture
+  cols: number
+  rows: number
+  atlasW: number
+  atlasH: number
+} {
+  const cols = 8
+  const rows = Math.max(11, Math.ceil(CONSTELLATIONS.length / cols))
+  const atlasW = 2048
+  const atlasH = 1024
+  const slotW = atlasW / cols
+  const slotH = atlasH / rows
+
+  const canvas = document.createElement('canvas')
+  canvas.width = atlasW
+  canvas.height = atlasH
+  const ctx = canvas.getContext('2d')
+
+  if (ctx) {
+    ctx.clearRect(0, 0, atlasW, atlasH)
+    for (let i = 0; i < CONSTELLATIONS.length; i++) {
+      const c = CONSTELLATIONS[i]
+      const col = i % cols
+      const row = Math.floor(i / cols)
+      const cx = (col + 0.5) * slotW
+      const cy = (row + 0.5) * slotH
+      const label = c.name.toUpperCase()
+
+      let fontSize = c.prominence === 1 ? 26 : c.prominence === 2 ? 23 : 21
+      let tracking = c.prominence === 1 ? 2.6 : 2.0
+      const maxTextW = slotW - 22
+
+      const fontStack = 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif'
+      ctx.font = `600 ${fontSize}px ${fontStack}`
+      while (fontSize > 15 && measureTrackedTextWidth(ctx, label, tracking) > maxTextW) {
+        fontSize -= 1.5
+        tracking = Math.max(1.0, tracking - 0.25)
+        ctx.font = `600 ${fontSize}px ${fontStack}`
+      }
+
+      const fillStyle = c.isZodiac ? 'rgba(244, 219, 158, 0.96)' : 'rgba(182, 214, 255, 0.94)'
+      drawTrackedLabelText(
+        ctx,
+        label,
+        cx,
+        cy,
+        tracking,
+        'rgba(4, 8, 16, 0.78)',
+        fillStyle,
+      )
+    }
+  }
+
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.flipY = false
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.minFilter = THREE.LinearMipmapLinearFilter
+  texture.magFilter = THREE.LinearFilter
+  texture.generateMipmaps = true
+  texture.needsUpdate = true
+  return { texture, cols, rows, atlasW, atlasH }
+}
+
+function createConstellationSkybox(pixelRatio: number): ConstellationSkyboxBundle {
+  const group = new THREE.Group()
+  const R = CONSTELLATION_SKYBOX_RADIUS
+
+  // Precompute all star unit vectors once
+  const starPositionsUnit: Array<[number, number, number]> = CONSTELLATION_STARS.map((s) =>
+    equatorialRaDecToUnitVec3(s.raDeg, s.decDeg),
+  )
+
+  // 1. Batched Stick-Figure Lines (1 draw call)
+  let totalSegments = 0
+  for (const c of CONSTELLATIONS) {
+    totalSegments += c.segments.length
+  }
+  const linePositions = new Float32Array(totalSegments * 2 * 3)
+  const lineColors = new Float32Array(totalSegments * 2 * 3)
+  const lineTiers = new Float32Array(totalSegments * 2)
+
+  const stdLineCol = new THREE.Color('#7CB7FF')
+  const zodiacLineCol = new THREE.Color('#E6C987')
+
+  let vIdx = 0
+  for (const c of CONSTELLATIONS) {
+    const col = c.isZodiac ? zodiacLineCol : stdLineCol
+    const tierAlpha = c.prominence === 1 ? 1.0 : c.prominence === 2 ? 0.64 : 0.38
+    for (const [idxA, idxB] of c.segments) {
+      const uA = starPositionsUnit[idxA]
+      const uB = starPositionsUnit[idxB]
+      if (!uA || !uB) continue
+
+      const pA = vIdx * 3
+      linePositions[pA] = uA[0] * R
+      linePositions[pA + 1] = uA[1] * R
+      linePositions[pA + 2] = uA[2] * R
+      lineColors[pA] = col.r
+      lineColors[pA + 1] = col.g
+      lineColors[pA + 2] = col.b
+      lineTiers[vIdx] = tierAlpha
+      vIdx += 1
+
+      const pB = vIdx * 3
+      linePositions[pB] = uB[0] * R
+      linePositions[pB + 1] = uB[1] * R
+      linePositions[pB + 2] = uB[2] * R
+      lineColors[pB] = col.r
+      lineColors[pB + 1] = col.g
+      lineColors[pB + 2] = col.b
+      lineTiers[vIdx] = tierAlpha
+      vIdx += 1
+    }
+  }
+
+  const lineGeo = new THREE.BufferGeometry()
+  lineGeo.setAttribute('position', new THREE.BufferAttribute(linePositions.subarray(0, vIdx * 3), 3))
+  lineGeo.setAttribute('aColor', new THREE.BufferAttribute(lineColors.subarray(0, vIdx * 3), 3))
+  lineGeo.setAttribute('aTierAlpha', new THREE.BufferAttribute(lineTiers.subarray(0, vIdx), 1))
+
+  const lineMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uOpacity: { value: 0.34 },
+      uMinorBoost: { value: 0.0 },
+    },
+    vertexShader: CONSTELLATION_LINE_VERTEX_SHADER,
+    fragmentShader: CONSTELLATION_LINE_FRAGMENT_SHADER,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  })
+  const lines = new THREE.LineSegments(lineGeo, lineMaterial)
+  lines.frustumCulled = false
+  lines.renderOrder = -9
+  group.add(lines)
+
+  // 2. Real Catalog Constellation Stars (1 draw call — stays visible even when lines/labels are hidden)
+  const starCount = CONSTELLATION_STARS.length
+  const starPos = new Float32Array(starCount * 3)
+  const starCol = new Float32Array(starCount * 3)
+  const starSize = new Float32Array(starCount)
+  const starBright = new Float32Array(starCount)
+  const dprScale = Math.min(2, pixelRatio)
+
+  for (let i = 0; i < starCount; i++) {
+    const s = CONSTELLATION_STARS[i]
+    const u = starPositionsUnit[i]
+    starPos[i * 3] = u[0] * R
+    starPos[i * 3 + 1] = u[1] * R
+    starPos[i * 3 + 2] = u[2] * R
+
+    const [sr, sg, sb] = bvToStarRgb(s.bv)
+    starCol[i * 3] = sr
+    starCol[i * 3 + 1] = sg
+    starCol[i * 3 + 2] = sb
+
+    const magNorm = clamp((5.6 - s.mag) / 7.0, 0, 1)
+    starSize[i] = (2.4 + Math.pow(magNorm, 1.55) * 9.8) * dprScale
+    starBright[i] = 0.56 + Math.pow(magNorm, 0.85) * 0.64
+  }
+
+  const starGeo = new THREE.BufferGeometry()
+  starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3))
+  starGeo.setAttribute('aColor', new THREE.BufferAttribute(starCol, 3))
+  starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSize, 1))
+  starGeo.setAttribute('aBrightness', new THREE.BufferAttribute(starBright, 1))
+
+  const starMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uOpacity: { value: 0.92 },
+    },
+    vertexShader: CONSTELLATION_STAR_VERTEX_SHADER,
+    fragmentShader: CONSTELLATION_STAR_FRAGMENT_SHADER,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  })
+  const stars = new THREE.Points(starGeo, starMaterial)
+  stars.frustumCulled = false
+  stars.renderOrder = -8
+  group.add(stars)
+
+  // 3. Single-Draw-Call Billboard Constellation Labels (1 shared CanvasTexture atlas)
+  const { texture: atlasTex, cols, rows, atlasW, atlasH } = createConstellationLabelAtlas()
+  const labelCount = CONSTELLATIONS.length
+  const lblPos = new Float32Array(labelCount * 4 * 3)
+  const lblOffsets = new Float32Array(labelCount * 4 * 2)
+  const lblUvs = new Float32Array(labelCount * 4 * 2)
+  const lblTiers = new Float32Array(labelCount * 4)
+  const lblIndices = new Uint16Array(labelCount * 6)
+
+  const slotAspect = atlasW / cols / (atlasH / rows)
+  const insetU = 1.5 / atlasW
+  const insetV = 1.5 / atlasH
+
+  for (let i = 0; i < labelCount; i++) {
+    const c = CONSTELLATIONS[i]
+    const [ux, uy, uz] = equatorialRaDecToUnitVec3(c.labelRaDeg, c.labelDecDeg)
+    const cx = ux * R
+    const cy = uy * R
+    const cz = uz * R
+
+    const col = i % cols
+    const row = Math.floor(i / cols)
+    const u0 = col / cols + insetU
+    const u1 = (col + 1) / cols - insetU
+    const v0 = row / rows + insetV
+    const v1 = (row + 1) / rows - insetV
+
+    const halfH = c.prominence === 1 ? 26 : c.prominence === 2 ? 22.5 : 20
+    const halfW = halfH * slotAspect
+    const tierAlpha = c.prominence === 1 ? 1.0 : c.prominence === 2 ? 0.54 : 0.28
+
+    const base = i * 4
+    const corners: ReadonlyArray<readonly [number, number, number, number]> = [
+      [-halfW, halfH, u0, v0],
+      [halfW, halfH, u1, v0],
+      [halfW, -halfH, u1, v1],
+      [-halfW, -halfH, u0, v1],
+    ]
+
+    for (let k = 0; k < 4; k++) {
+      const vi = base + k
+      lblPos[vi * 3] = cx
+      lblPos[vi * 3 + 1] = cy
+      lblPos[vi * 3 + 2] = cz
+      lblOffsets[vi * 2] = corners[k][0]
+      lblOffsets[vi * 2 + 1] = corners[k][1]
+      lblUvs[vi * 2] = corners[k][2]
+      lblUvs[vi * 2 + 1] = corners[k][3]
+      lblTiers[vi] = tierAlpha
+    }
+
+    const ii = i * 6
+    lblIndices[ii] = base
+    lblIndices[ii + 1] = base + 3
+    lblIndices[ii + 2] = base + 2
+    lblIndices[ii + 3] = base
+    lblIndices[ii + 4] = base + 2
+    lblIndices[ii + 5] = base + 1
+  }
+
+  const labelGeo = new THREE.BufferGeometry()
+  labelGeo.setAttribute('position', new THREE.BufferAttribute(lblPos, 3))
+  labelGeo.setAttribute('aOffset', new THREE.BufferAttribute(lblOffsets, 2))
+  labelGeo.setAttribute('uv', new THREE.BufferAttribute(lblUvs, 2))
+  labelGeo.setAttribute('aAlphaTier', new THREE.BufferAttribute(lblTiers, 1))
+  labelGeo.setIndex(new THREE.BufferAttribute(lblIndices, 1))
+
+  const labelMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uAtlas: { value: atlasTex },
+      uOpacity: { value: 0.78 },
+      uMinorBoost: { value: 0.0 },
+    },
+    vertexShader: CONSTELLATION_LABEL_VERTEX_SHADER,
+    fragmentShader: CONSTELLATION_LABEL_FRAGMENT_SHADER,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  })
+  const labels = new THREE.Mesh(labelGeo, labelMaterial)
+  labels.frustumCulled = false
+  labels.renderOrder = -7
+  group.add(labels)
+
+  return {
+    group,
+    lines,
+    lineMaterial,
+    stars,
+    starMaterial,
+    labels,
+    labelMaterial,
+    dispose: () => {
+      lineGeo.dispose()
+      lineMaterial.dispose()
+      starGeo.dispose()
+      starMaterial.dispose()
+      labelGeo.dispose()
+      labelMaterial.dispose()
+      atlasTex.dispose()
+    },
+  }
 }
 
 function createMercatorPatchGeometry(
@@ -1625,6 +2086,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       showSubZones,
       showPulse,
       showBubbles = true,
+      showConstellations = true,
       pulseRooms,
       pinnedChannels,
       topicRooms,
@@ -1706,6 +2168,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     const showSubZonesRef = useRef(showSubZones)
     const showPulseRef = useRef(showPulse)
     const showBubblesRef = useRef(showBubbles)
+    const showConstellationsRef = useRef(showConstellations)
     const userCoordsRef = useRef(userCoords)
 
     useEffect(() => {
@@ -1728,6 +2191,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       showSubZonesRef.current = showSubZones
       showPulseRef.current = showPulse
       showBubblesRef.current = showBubbles
+      showConstellationsRef.current = showConstellations
       userCoordsRef.current = userCoords
     }, [
       onSelectGeohash,
@@ -1749,6 +2213,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       showSubZones,
       showPulse,
       showBubbles,
+      showConstellations,
       userCoords,
     ])
 
@@ -2636,7 +3101,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       const scene = new THREE.Scene()
       scene.background = new THREE.Color(palette.spaceBg)
 
-      const camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, initW / initH, 0.01, 1400)
+      const camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, initW / initH, 0.01, 2200)
       camera.up.set(0, 1, 0)
 
       // Live Floating-Origin Solar System Snapshot (all 24 bodies: Sun + 9 Planets + 14 Moons)
@@ -2646,6 +3111,33 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
       const starfield = createStarfieldPoints(dpr)
       scene.add(starfield.points)
+
+      const skyboxRotation = new THREE.Matrix4()
+      const applyMat3ToObject = (obj: THREE.Object3D, m: Mat3) => {
+        skyboxRotation.set(
+          m[0],
+          m[1],
+          m[2],
+          0,
+          m[3],
+          m[4],
+          m[5],
+          0,
+          m[6],
+          m[7],
+          m[8],
+          0,
+          0,
+          0,
+          0,
+          1,
+        )
+        obj.quaternion.setFromRotationMatrix(skyboxRotation)
+      }
+
+      const constellationSkybox = createConstellationSkybox(dpr)
+      applyMat3ToObject(constellationSkybox.group, currentSnapshot.equatorialToViewAxes)
+      scene.add(constellationSkybox.group)
 
       // Radiant Sun (radius 5.2, positioned at snapshot.sunPos, clickable -> fitSolarSystem)
       const sunGroup = new THREE.Group()
@@ -3096,6 +3588,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         currentSnapshot = snap
         sunDir.set(...snap.focusedSunDir).normalize()
         sunGroup.position.set(...snap.sunPos)
+        applyMat3ToObject(constellationSkybox.group, snap.equatorialToViewAxes)
 
         // 1. Configure Central Focused World Surface, Atmosphere, Rings & Earth-only groups
         const isEarth = bodyId === 'earth'
@@ -3325,6 +3818,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         currentSnapshot = snap
         sunDir.set(...snap.focusedSunDir).normalize()
         sunGroup.position.set(...snap.sunPos)
+        applyMat3ToObject(constellationSkybox.group, snap.equatorialToViewAxes)
 
         for (const [id, entry] of bodyEntries.entries()) {
           const bSnap = snap.bodies[id]
@@ -4159,7 +4653,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         const dist = zoomToDistance(cam.zoom)
         const alt = Math.max(0, dist - EARTH_RADIUS)
         const nextNear = clamp(alt * 0.12, 5e-7, 1.5)
-        const nextFar = alt < 0.05 ? Math.max(20, alt * 4000) : 1400
+        const nextFar = alt < 0.05 ? Math.max(20, alt * 4000) : 2200
         if (
           Math.abs(camera.near - nextNear) > Math.max(1e-7, camera.near * 0.05) ||
           Math.abs(camera.far - nextFar) > Math.max(0.5, camera.far * 0.05)
@@ -4173,6 +4667,27 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         camera.position.set(cx * dist, cy * dist, cz * dist)
         camera.lookAt(0, 0, 0)
         camDir.set(cx, cy, cz).normalize()
+        // True infinite-skybox zero parallax: center starfield & constellations on camera every frame
+        starfield.points.position.copy(camera.position)
+        constellationSkybox.group.position.copy(camera.position)
+        const skyAltFade = alt >= 0.05 ? clamp((alt - 0.05) / 0.14, 0, 1) : 0
+        const spaceBoost = clamp((1.5 - cam.zoom) / 3.5, 0, 1)
+        constellationSkybox.stars.visible = skyAltFade > 0.005
+        if (constellationSkybox.stars.visible) {
+          constellationSkybox.starMaterial.uniforms.uOpacity.value =
+            skyAltFade * (0.88 + spaceBoost * 0.12)
+        }
+        const showConstOverlay = showConstellationsRef.current && skyAltFade > 0.005
+        constellationSkybox.lines.visible = showConstOverlay
+        constellationSkybox.labels.visible = showConstOverlay
+        if (showConstOverlay) {
+          constellationSkybox.lineMaterial.uniforms.uOpacity.value =
+            skyAltFade * (0.3 + spaceBoost * 0.2)
+          constellationSkybox.lineMaterial.uniforms.uMinorBoost.value = spaceBoost
+          constellationSkybox.labelMaterial.uniforms.uOpacity.value =
+            skyAltFade * (0.74 + spaceBoost * 0.18)
+          constellationSkybox.labelMaterial.uniforms.uMinorBoost.value = spaceBoost
+        }
         const camPosTuple: [number, number, number] = [
           camera.position.x,
           camera.position.y,
@@ -4886,6 +5401,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
         starfield.geometry.dispose()
         starfield.material.dispose()
+        constellationSkybox.dispose()
         sunCoreGeo.dispose()
         sunCoreMat.dispose()
         sunCoronaTex.dispose()
@@ -5704,6 +6220,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         className={`ag-radar-map-host ag-radar-map-${mode} ${className}`}
         data-map-theme={theme}
         data-focused-body={activeBodyId}
+        data-constellations={showConstellations ? 'on' : 'off'}
       >
         {/* Three.js WebGL 3D Interactive Solar System + Focused Geohash Globe Canvas */}
         <div
