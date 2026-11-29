@@ -1,6 +1,6 @@
 [package]
 name = "aggregate-host"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "End-to-end encrypted peer-to-peer remote desktop host daemon for Agnostr Aggregate"
 license = "MIT"
@@ -54,3 +54,8 @@ xkeysym = "0.2"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# xcap 0.6 uses PipeWire 0.8; use newer bindgen without changing its capture APIs.
+[patch.crates-io]
+libspa-sys = { path = "vendor/libspa-sys" }
+pipewire-sys = { path = "vendor/pipewire-sys" }

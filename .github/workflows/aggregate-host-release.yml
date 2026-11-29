@@ -43,6 +43,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            build-essential \
+            libclang-dev \
+            libwayland-dev \
+            libegl-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libxkbcommon-dev \
             libxcb1-dev \
             libxcb-randr0-dev \
             libxcb-shm0-dev \

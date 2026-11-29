@@ -15,6 +15,23 @@ Native Rust host daemon for **Agnostr Aggregate** — decentralized, end-to-end 
 
 ### 1. Build or Install
 
+On Ubuntu and Xubuntu, install the system dependencies before a source install
+or update (prebuilt releases do not need the compiler or development headers):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libclang-dev nasm \
+  libwayland-dev libegl-dev libgbm-dev libdrm-dev libxkbcommon-dev \
+  libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+  libxdo-dev libxtst-dev libx11-dev libdbus-1-dev libpipewire-0.3-dev
+```
+
+The source build uses the distribution's libclang. If you pinned
+`LIBCLANG_PATH` or `BINDGEN_EXTRA_CLANG_ARGS` to work around old PipeWire binding
+generation, you no longer need those overrides as of v0.2.2.
+
+Then install from the repository:
+
 ```bash
 cargo install --git https://github.com/hinsley/Agnostr --locked aggregate-host
 ```
