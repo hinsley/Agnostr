@@ -197,6 +197,14 @@ function isValidB64Key32(raw: unknown): raw is string {
   return Boolean(decoded && decoded.length === 32)
 }
 
+function isSupportedEncryptedGroupSummary(s: ServerSummary | undefined): s is ServerSummary {
+  return Boolean(
+    s &&
+      s.kind === 'virtual' &&
+      (s.encrypted === true || s.protocolVersion === 2 || Boolean(s.v2State))
+  )
+}
+
 function stripServerRuntimeCounts(server: ServerSummary): ServerSummary {
   const {
     protocolVersion: rawProtocolVersion,
@@ -253,6 +261,7 @@ function stripServerRuntimeCounts(server: ServerSummary): ServerSummary {
         : undefined
 
     v2Fields = {
+      encrypted: true,
       protocolVersion: 2,
       ...(v2Epoch !== undefined ? { v2Epoch } : {}),
       ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
@@ -653,10 +662,18 @@ export function reconcileLocalSnapshotIntoCrdt(
 ): { crdt: DeviceSyncCrdtState; changed: boolean } {
   let changed = false
 
-  // 1. Servers (LWW-Element-Set with leftAt tombstones)
-  const nextServers: Record<string, SyncedServerRecord> = { ...prev.servers }
+  // 1. Servers (LWW-Element-Set with leftAt tombstones; E2EE virtual groups only)
+  const nextServers: Record<string, SyncedServerRecord> = {}
+  for (const [id, rec] of Object.entries(prev.servers)) {
+    if (rec.joinedAt > rec.leftAt && rec.summary && !isSupportedEncryptedGroupSummary(rec.summary)) {
+      changed = true
+      continue
+    }
+    nextServers[id] = rec
+  }
   const currentServerMap = new Map<string, ServerSummary>()
   for (const s of snapshot.joinedServers) {
+    if (!isSupportedEncryptedGroupSummary(s)) continue
     currentServerMap.set(s.id, stripServerRuntimeCounts(s))
   }
 
@@ -1044,12 +1061,24 @@ export function mergeCrdtStates(
     itemsUpdated: 0,
   }
 
-  // 1. Merge Servers
+  // 1. Merge Servers (E2EE virtual groups only; drop legacy public or NIP-29 records)
   const mergedServers: Record<string, SyncedServerRecord> = {}
   const serverIds = new Set([...Object.keys(local.servers), ...Object.keys(remote.servers)])
   for (const id of serverIds) {
-    const a = local.servers[id]
-    const b = remote.servers[id]
+    const rawA = local.servers[id]
+    const rawB = remote.servers[id]
+    const a =
+      rawA && !(rawA.joinedAt > rawA.leftAt && rawA.summary && !isSupportedEncryptedGroupSummary(rawA.summary))
+        ? rawA
+        : undefined
+    const b =
+      rawB && !(rawB.joinedAt > rawB.leftAt && rawB.summary && !isSupportedEncryptedGroupSummary(rawB.summary))
+        ? rawB
+        : undefined
+    if (!a && !b) {
+      if (rawA) diff.serversChanged = true
+      continue
+    }
     if (a && !b) {
       mergedServers[id] = a
       continue
@@ -1516,7 +1545,7 @@ export function extractActiveServers(crdt: DeviceSyncCrdtState): ServerSummary[]
   return Object.values(crdt.servers)
     .filter(
       (r): r is SyncedServerRecord & { summary: ServerSummary } =>
-        r.joinedAt > r.leftAt && Boolean(r.summary)
+        r.joinedAt > r.leftAt && isSupportedEncryptedGroupSummary(r.summary)
     )
     .sort((a, b) => {
       const idxA = orderIndex.get(a.id)
@@ -2620,16 +2649,21 @@ export function sanitizeRemoteCrdtState(raw: unknown): DeviceSyncCrdtState | nul
       const leftAt = typeof val.leftAt === 'number' && Number.isFinite(val.leftAt) ? val.leftAt : 0
       const updatedAt = typeof val.updatedAt === 'number' && Number.isFinite(val.updatedAt) ? val.updatedAt : 0
       let summary: ServerSummary | undefined
-      if (joinedAt > leftAt && isRecord(val.summary)) {
+      if (joinedAt > leftAt) {
+        if (!isRecord(val.summary)) continue
         const s = val.summary as unknown as ServerSummary
         if (
           typeof s.id === 'string' &&
           s.id === id &&
-          (s.kind === 'virtual' || s.kind === 'nip29') &&
+          s.kind === 'virtual' &&
+          (s.encrypted === true || s.protocolVersion === 2 || Boolean(s.v2State)) &&
           typeof s.name === 'string' &&
           Array.isArray(s.channels)
         ) {
           summary = stripServerRuntimeCounts(s)
+        } else {
+          // Drop unsupported legacy NIP-29 or plaintext public groups
+          continue
         }
       }
       servers[id] = { id, joinedAt, leftAt, updatedAt, summary }

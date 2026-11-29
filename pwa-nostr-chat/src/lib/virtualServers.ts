@@ -1,6 +1,6 @@
 import { getShareBaseHref } from './appPlatform.ts'
 import { sha256 } from '@noble/hashes/sha256'
-import { nip19, type Event as NostrEvent, type EventTemplate } from 'nostr-tools'
+import type { Event as NostrEvent, EventTemplate } from 'nostr-tools'
 import type { ImageAttachment, ReplyReference, VoiceMemoAttachment } from '../types/protocol.ts'
 import type { TorrentAttachment } from '../types/torrent.ts'
 import type {
@@ -594,7 +594,7 @@ export function parseServerInvite(rawInput: string): ServerInvite | null {
   const v2Invite = parseV2InviteCode(trimmed)
   if (v2Invite) return v2Invite
 
-  // 1. Extract ag1.<base64url> from URL hash, query, or plain code
+  // 1. Extract legacy ag1.<base64url> encrypted group invite from URL hash, query, or plain code
   const agMatch = trimmed.match(/ag1\.[A-Za-z0-9_-]+/)
   if (agMatch) {
     const code = agMatch[0]
@@ -602,99 +602,43 @@ export function parseServerInvite(rawInput: string): ServerInvite | null {
     if (!bytes) return null
     try {
       const p = JSON.parse(utf8Decoder.decode(bytes)) as Partial<CompactInvitePayload>
-      if (p.v !== 1 || typeof p.id !== 'string' || !p.id || typeof p.n !== 'string') return null
+      if (
+        p.v !== 1 ||
+        p.k !== 'v' ||
+        p.e !== 1 ||
+        typeof p.id !== 'string' ||
+        !p.id ||
+        typeof p.n !== 'string'
+      ) {
+        return null
+      }
       const parsedPicture =
         typeof p.p === 'string' && hasUploadedGroupPicture(p.p) ? p.p.trim() : undefined
       const parsedSpec = sanitizeGroupSpecifier(typeof p.i === 'string' ? p.i : undefined) || undefined
-      if (p.k === 'v') {
-        const relays = Array.isArray(p.rs)
-          ? p.rs.map((u) => normalizeRelayUrl(u)).filter((u): u is string => u !== null)
-          : [...CORE_DM_RELAYS]
-        return {
-          v: 1,
-          kind: 'virtual',
-          id: p.id,
-          name: p.n.trim().slice(0, 48) || 'Agnostr Group',
-          description: typeof p.d === 'string' ? p.d : undefined,
-          icon: parsedSpec,
-          ...(parsedPicture ? { picture: parsedPicture } : {}),
-          accentColor: typeof p.c === 'string' ? p.c : undefined,
-          founderPubkey: typeof p.f === 'string' && /^[0-9a-f]{64}$/i.test(p.f) ? p.f.toLowerCase() : undefined,
-          encrypted: p.e === 1,
-          key: typeof p.key === 'string' ? p.key : undefined,
-          relays: relays.length > 0 ? relays : [...CORE_DM_RELAYS],
-          channels: Array.isArray(p.ch)
-            ? p.ch.map((slug) => ({ id: slugifyChannelName(slug), name: slugifyChannelName(slug) }))
-            : [{ id: 'general', name: 'general' }],
-          inviterPubkey: typeof p.by === 'string' && /^[0-9a-f]{64}$/i.test(p.by) ? p.by.toLowerCase() : undefined,
-          rawCode: code,
-        }
-      }
-      if (p.k === 'n' && typeof p.r === 'string') {
-        const relayUrl = normalizeRelayUrl(p.r)
-        if (!relayUrl) return null
-        return {
-          v: 1,
-          kind: 'nip29',
-          id: p.id,
-          name: p.n.trim().slice(0, 48) || p.id,
-          description: typeof p.d === 'string' ? p.d : undefined,
-          icon: parsedSpec,
-          ...(parsedPicture ? { picture: parsedPicture } : {}),
-          accentColor: typeof p.c === 'string' ? p.c : undefined,
-          relayUrl,
-          inviteCode: typeof p.code === 'string' ? p.code : undefined,
-          inviterPubkey: typeof p.by === 'string' && /^[0-9a-f]{64}$/i.test(p.by) ? p.by.toLowerCase() : undefined,
-          rawCode: code,
-        }
+      const relays = Array.isArray(p.rs)
+        ? p.rs.map((u) => normalizeRelayUrl(u)).filter((u): u is string => u !== null)
+        : [...CORE_DM_RELAYS]
+      return {
+        v: 1,
+        kind: 'virtual',
+        id: p.id,
+        name: p.n.trim().slice(0, 48) || 'Agnostr Group',
+        description: typeof p.d === 'string' ? p.d : undefined,
+        icon: parsedSpec,
+        ...(parsedPicture ? { picture: parsedPicture } : {}),
+        accentColor: typeof p.c === 'string' ? p.c : undefined,
+        founderPubkey: typeof p.f === 'string' && /^[0-9a-f]{64}$/i.test(p.f) ? p.f.toLowerCase() : undefined,
+        encrypted: true,
+        key: typeof p.key === 'string' ? p.key : undefined,
+        relays: relays.length > 0 ? relays : [...CORE_DM_RELAYS],
+        channels: Array.isArray(p.ch)
+          ? p.ch.map((slug) => ({ id: slugifyChannelName(slug), name: slugifyChannelName(slug) }))
+          : [{ id: 'general', name: 'general' }],
+        inviterPubkey: typeof p.by === 'string' && /^[0-9a-f]{64}$/i.test(p.by) ? p.by.toLowerCase() : undefined,
+        rawCode: code,
       }
     } catch {
       return null
-    }
-  }
-
-  // 2. NIP-29 `naddr1...?invite=<code>`
-  const naddrMatch = trimmed.match(/(naddr1[0-9a-z]+)(?:\?invite=([^\s&]+))?/i)
-  if (naddrMatch) {
-    try {
-      const decoded = nip19.decode(naddrMatch[1])
-      if (decoded.type === 'naddr' && decoded.data.kind === 39000 && decoded.data.identifier) {
-        const relayHint = decoded.data.relays?.find((r) => normalizeRelayUrl(r) !== null)
-        const relayUrl = relayHint ? normalizeRelayUrl(relayHint) : null
-        if (relayUrl) {
-          return {
-            v: 1,
-            kind: 'nip29',
-            id: decoded.data.identifier,
-            name: decoded.data.identifier,
-            relayUrl,
-            inviteCode: naddrMatch[2] || undefined,
-            rawCode: trimmed,
-          }
-        }
-      }
-    } catch {
-      // Fall through
-    }
-  }
-
-  // 3. NIP-29 shorthand `<relay>'<groupId>` (e.g. `groups.hzrd149.com'79dc07` or `wss://pyramid.fiatjaf.com'bitfest-2026`)
-  const quoteIdx = trimmed.indexOf("'")
-  if (quoteIdx > 0 && quoteIdx < trimmed.length - 1) {
-    const rawRelay = trimmed.slice(0, quoteIdx).trim()
-    const rest = trimmed.slice(quoteIdx + 1).trim()
-    const [groupId, inviteCode] = rest.split('?invite=')
-    const relayUrl = normalizeRelayUrl(rawRelay)
-    if (relayUrl && groupId) {
-      return {
-        v: 1,
-        kind: 'nip29',
-        id: groupId,
-        name: groupId,
-        relayUrl,
-        inviteCode: inviteCode || undefined,
-        rawCode: `${relayUrl}'${groupId}`,
-      }
     }
   }
 

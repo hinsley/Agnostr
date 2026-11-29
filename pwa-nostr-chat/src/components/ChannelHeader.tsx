@@ -10,11 +10,11 @@ import {
   Hash,
   Info,
   Languages,
-  Lock,
   PanelLeft,
   Phone,
   Pin,
   Search,
+  Settings,
   ShieldCheck,
   Sparkles,
   Users,
@@ -543,9 +543,6 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
               <div className="ag-header-text">
                 <div className="ag-header-title-row">
                   <span className="ag-header-title truncate">#{activeChannel.name}</span>
-                  {activeServer.encrypted && (
-                    <Lock size={13} className="ag-header-lock-icon" aria-label="Encrypted" />
-                  )}
                 </div>
                 <div className="ag-header-sub truncate">
                   {isDisconnected && <span className="ag-offline-dot" aria-hidden="true" />}
@@ -795,13 +792,13 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
             </div>
           )}
 
-          {/* Legacy v1 -> v2 Upgrade Pill (Founders) & v2 E2EE Settings Pill */}
+          {/* Legacy v1 -> v2 Upgrade Pill (Founders) & Group Settings Pill */}
           {showLegacyV1UpgradePill && activeServer && onOpenServerSettings && (
             <button
               type="button"
               className="ag-header-upgrade-v2-btn"
               onClick={() => onOpenServerSettings(activeServer.id, 'overview')}
-              title="Upgrade this legacy encrypted group to Agnostr v2 E2EE (epoch autorotation, custom roles & revocable invites)"
+              title="Upgrade this legacy group to v2 (epoch autorotation, custom roles & revocable invites)"
               aria-label="Upgrade to v2"
             >
               <Sparkles size={12} aria-hidden="true" />
@@ -818,8 +815,8 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
               title="Open Group Settings & Roles"
               aria-label="Open Group Settings & Roles"
             >
-              <Lock size={11} aria-hidden="true" />
-              <span>v2 E2EE</span>
+              <Settings size={11} aria-hidden="true" />
+              <span>Settings</span>
             </button>
           )}
 

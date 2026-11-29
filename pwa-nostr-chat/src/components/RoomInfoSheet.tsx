@@ -17,11 +17,11 @@ import {
   PhoneOff,
   Plus,
   QrCode,
-  Server,
   Settings,
   ShieldCheck,
   Trash2,
   User,
+  UserMinus,
   Users,
   Video,
   X,
@@ -1317,13 +1317,6 @@ export function RoomInfoSheet({
       return <p className="ag-sheet-empty">No group selected.</p>
     }
 
-    const modeLabel =
-      activeServer.kind === 'nip29'
-        ? 'Hosted group'
-        : activeServer.encrypted
-          ? 'Encrypted group'
-          : 'Public group'
-
     const handleCopyInvite = async () => {
       const built = servers.buildInviteLink(activeServer.id)
       if (!built) {
@@ -1334,7 +1327,7 @@ export function RoomInfoSheet({
         'invite',
         built.url,
         'Copied invite link',
-        activeServer.encrypted ? 'Includes group key — share only with invited peers' : undefined,
+        'Share only with invited people',
       )
     }
 
@@ -1349,7 +1342,7 @@ export function RoomInfoSheet({
       onShowQr({
         kind: 'server',
         title: activeServer.name,
-        subtitle: activeServer.encrypted ? 'Encrypted group invite' : 'Group invite link',
+        subtitle: 'Group Invite',
         url: built.url,
         codeLabel: 'Invite code',
         codeValue: built.code,
@@ -1388,9 +1381,9 @@ export function RoomInfoSheet({
             )}
           </div>
           <h2 className="ag-sheet-hero-title truncate">{activeServer.name}</h2>
-          <p className={`ag-sheet-hero-sub ${activeServer.encrypted ? 'dm' : ''}`}>
-            {activeServer.encrypted ? <Lock size={12} /> : <Server size={12} />}
-            <span>{modeLabel}</span>
+          <p className="ag-sheet-hero-sub">
+            <Users size={12} />
+            <span>Group</span>
           </p>
           {activeServer.description && (
             <p className="ag-sheet-hero-desc">{activeServer.description}</p>
@@ -1457,6 +1450,13 @@ export function RoomInfoSheet({
                     : m.roles[0] && m.roles[0] !== 'member'
                       ? m.roles[0]
                       : null
+
+                const isV2Server = activeServer.protocolVersion === 2
+                const outranks = !isV2Server || servers.myRoleRank > (m.roleRank ?? 100)
+                const canKickOrBan =
+                  !m.isFounder &&
+                  !m.isBanned &&
+                  (isV2Server ? servers.myPermissions.kickBan && outranks : servers.canModerate)
 
                 return (
                   <div
@@ -1568,19 +1568,33 @@ export function RoomInfoSheet({
                         >
                           <MessageCircle size={15} />
                         </button>
-                        {servers.canModerate && !m.isFounder && !m.isBanned && (
-                          <button
-                            type="button"
-                            className="ag-sheet-mini-btn danger"
-                            onClick={() => {
-                              onPlaySound?.('click')
-                              void servers.banMember(activeServer.id, m.pubkey)
-                            }}
-                            title={`Ban ${m.displayHandle}`}
-                            aria-label={`Ban ${m.displayHandle}`}
-                          >
-                            <Ban size={15} />
-                          </button>
+                        {canKickOrBan && (
+                          <>
+                            <button
+                              type="button"
+                              className="ag-sheet-mini-btn danger"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                void servers.kickMember(activeServer.id, m.pubkey)
+                              }}
+                              title={`Kick ${m.displayHandle}`}
+                              aria-label={`Kick ${m.displayHandle}`}
+                            >
+                              <UserMinus size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ag-sheet-mini-btn danger"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                void servers.banMember(activeServer.id, m.pubkey)
+                              }}
+                              title={`Ban ${m.displayHandle}`}
+                              aria-label={`Ban ${m.displayHandle}`}
+                            >
+                              <Ban size={15} />
+                            </button>
+                          </>
                         )}
                       </div>
                     )}

@@ -14,7 +14,6 @@ import {
   Loader2,
   Lock,
   Map as MapIcon,
-  Server,
   ShieldCheck,
   UserPlus,
   X,
@@ -2352,9 +2351,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   <p className="ag-empty-sub">
                     {activeChannel.topic ||
                       activeServer.description ||
-                      (activeServer.encrypted
-                        ? `Private end-to-end encrypted channel in ${activeServer.name}.`
-                        : `Start the conversation in ${activeServer.name}.`)}
+                      `Start the conversation in ${activeServer.name}.`}
                   </p>
                 </div>
 
@@ -2367,25 +2364,6 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                     <UserPlus size={15} />
                     <span>Invite People</span>
                   </button>
-
-                  {activeServer.kind === 'nip29' &&
-                    !activeServer.isJoinedMember &&
-                    activeServer.relayUrl &&
-                    activeServer.groupId && (
-                      <button
-                        type="button"
-                        className="ag-cta-btn"
-                        onClick={() =>
-                          void engine.servers.joinNip29Group(
-                            activeServer.relayUrl!,
-                            activeServer.groupId!
-                          )
-                        }
-                      >
-                        <Server size={15} />
-                        <span>Join Group</span>
-                      </button>
-                    )}
                 </div>
               </div>
             ) : (

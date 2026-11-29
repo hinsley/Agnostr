@@ -10,7 +10,6 @@ import {
   KeyRound,
   Link2,
   Loader2,
-  Lock,
   LogOut,
   Pencil,
   Plus,
@@ -111,7 +110,6 @@ const PERMISSION_LABELS: Record<GroupPermissionKey, { label: string; short: stri
   sendMessages: { label: 'Send Messages', short: 'Send' },
   react: { label: 'React to Messages', short: 'React' },
   invite: { label: 'Invites & Add Members', short: 'Invite' },
-  editMessages: { label: 'Edit Messages', short: 'Edit Msgs' },
   deleteMessages: { label: 'Delete Messages', short: 'Delete Msgs' },
   muteMembers: { label: 'Mute Members', short: 'Mute' },
   kickBan: { label: 'Kick & Ban Members', short: 'Kick/Ban' },
@@ -178,7 +176,6 @@ function makeDefaultNewRolePerms(): GroupPermissionSet {
     sendMessages: true,
     react: true,
     invite: false,
-    editMessages: false,
     deleteMessages: false,
     muteMembers: false,
     kickBan: false,
@@ -944,26 +941,13 @@ export function ServerSettingsModal({
                 {liveServer.name}
               </h2>
               <div className="ag-srv-info-badges">
-                {liveServer.kind === 'nip29' ? (
-                  <span className="ag-badge ag-badge-mesh">
-                    <Server size={9} />
-                    <span>HOSTED</span>
-                  </span>
-                ) : isV2 && v2State ? (
+                {isV2 && v2State ? (
                   <>
-                    <span className="ag-badge ag-badge-dm">
-                      <Lock size={9} />
-                      <span>v2 E2EE</span>
-                    </span>
+                    <span className="ag-badge ag-badge-accent">v2</span>
                     <span className="ag-badge ag-badge-muted mono">Epoch #{v2State.epoch}</span>
                   </>
-                ) : liveServer.encrypted ? (
-                  <span className="ag-badge ag-badge-dm">
-                    <Lock size={9} />
-                    <span>ENCRYPTED</span>
-                  </span>
                 ) : (
-                  <span className="ag-badge ag-badge-accent">PUBLIC</span>
+                  <span className="ag-badge ag-badge-muted">Legacy v1</span>
                 )}
                 {isV2 && myEffectiveRole ? (
                   <span
@@ -1105,20 +1089,20 @@ export function ServerSettingsModal({
           {/* TAB: OVERVIEW */}
           {tab === 'overview' && (
             <div className="ag-srv-settings-stack">
-              {/* Legacy v1 -> v2 Secure Group Upgrade Banner (Founders Only) */}
+              {/* Legacy v1 -> v2 Group Upgrade Banner (Founders Only) */}
               {showLegacyV1Upgrade && (
                 <section className="ag-panel-card ag-srv-v2-upgrade-card">
                   <div className="ag-panel-card-head">
                     <div className="ag-panel-card-title">
                       <Sparkles size={13} />
-                      <span>UPGRADE TO v2 SECURE GROUP</span>
+                      <span>UPGRADE TO v2 GROUP</span>
                     </div>
                   </div>
                   <p className="ag-field-hint">
-                    Upgrade this legacy encrypted group to <strong>v2 E2EE</strong> for rotating
-                    per-member epoch keys, encrypted group metadata, custom roles, message
-                    edit/delete moderation, and revocable invite links. Existing channels,
-                    moderators, and members are preserved.
+                    Upgrade this legacy group to <strong>v2</strong> for rotating per-member epoch
+                    keys, encrypted group metadata, custom roles, message editing &amp; moderation,
+                    and revocable invite links. Existing channels, moderators, and members are
+                    preserved.
                   </p>
                   <div className="ag-srv-v2-upgrade-actions">
                     <button
@@ -1140,7 +1124,7 @@ export function ServerSettingsModal({
                       ) : (
                         <>
                           <Sparkles size={13} />
-                          <span>Upgrade to v2 Secure Group</span>
+                          <span>Upgrade to v2</span>
                         </>
                       )}
                     </button>
@@ -1358,9 +1342,7 @@ export function ServerSettingsModal({
                             onShowQr({
                               kind: 'server',
                               title: liveServer.name,
-                              subtitle: liveServer.encrypted
-                                ? 'Encrypted group invite'
-                                : 'Group invite link',
+                              subtitle: 'Group Invite',
                               url: inviteData.url,
                               codeLabel: 'Invite code',
                               codeValue: inviteData.code,
@@ -1385,13 +1367,13 @@ export function ServerSettingsModal({
                 </section>
               )}
 
-              {/* Send Invite via Encrypted DM (Legacy or v2 with invite permission) */}
+              {/* Send Invite via DM (Legacy or v2 with invite permission) */}
               {(!isV2 || myPerms.invite) && (
                 <section className="ag-panel-card">
                   <div className="ag-panel-card-head">
                     <div className="ag-panel-card-title">
-                      <Lock size={13} />
-                      <span>SEND INVITE VIA ENCRYPTED DM</span>
+                      <Send size={13} />
+                      <span>SEND INVITE VIA DM</span>
                     </div>
                     {isV2 && (
                       <button
@@ -1698,8 +1680,7 @@ export function ServerSettingsModal({
                   </button>
                 </div>
                 <p className="ag-field-hint">
-                  Removes this group{liveServer.encrypted ? ' and its local E2EE keys' : ''} from
-                  your sidebar.
+                  Removes this group and its local keys from this device.
                 </p>
               </section>
             </div>
@@ -2487,15 +2468,26 @@ export function ServerSettingsModal({
                                 </button>
                               )}
                               {isModOrAdmin && !m.isFounder && (
-                                <button
-                                  type="button"
-                                  className="ag-icon-btn-xs ag-icon-btn-danger"
-                                  onClick={() => void servers.banMember(liveServer.id, m.pubkey)}
-                                  title={`Ban ${m.displayHandle}`}
-                                  aria-label={`Ban ${m.displayHandle}`}
-                                >
-                                  <Ban size={12} />
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    className="ag-icon-btn-xs ag-icon-btn-danger"
+                                    onClick={() => void servers.kickMember(liveServer.id, m.pubkey)}
+                                    title={`Kick ${m.displayHandle}`}
+                                    aria-label={`Kick ${m.displayHandle}`}
+                                  >
+                                    <UserMinus size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ag-icon-btn-xs ag-icon-btn-danger"
+                                    onClick={() => void servers.banMember(liveServer.id, m.pubkey)}
+                                    title={`Ban ${m.displayHandle}`}
+                                    aria-label={`Ban ${m.displayHandle}`}
+                                  >
+                                    <Ban size={12} />
+                                  </button>
+                                </>
                               )}
                             </div>
                           )}
@@ -2696,10 +2688,10 @@ export function ServerSettingsModal({
                                           kind: 'server',
                                           title: liveServer.name,
                                           subtitle: inv.label
-                                            ? `v2 E2EE Invite · ${inv.label}`
-                                            : 'v2 E2EE Secure Group Invite',
+                                            ? `Invite · ${inv.label}`
+                                            : 'Group Invite',
                                           url: encodedLink.url,
-                                          codeLabel: 'v2 Invite Code',
+                                          codeLabel: 'Invite Code',
                                           codeValue: encodedLink.code,
                                         })
                                       }}

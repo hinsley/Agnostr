@@ -54,7 +54,7 @@ import {
   mineNip13NonceTag,
   verifyEventCached,
 } from '../lib/bitchatProtocol.ts'
-import { CORE_DM_RELAYS, normalizeRelayUrl } from '../lib/geoRelays.ts'
+import { CORE_DM_RELAYS } from '../lib/geoRelays.ts'
 import { mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
 import { formatBitchatChannelHash } from '../lib/bitchatChannel.ts'
 import {
@@ -63,30 +63,6 @@ import {
   formatDisplayHandle,
   type IdentityManager,
 } from '../lib/identity.ts'
-import {
-  buildNip29ChatTemplate,
-  buildNip29CreateGroupTemplate,
-  buildNip29DeleteEventTemplate,
-  buildNip29EditMetadataTemplate,
-  buildNip29JoinTemplate,
-  buildNip29LeaveTemplate,
-  buildNip29PutUserTemplate,
-  buildNip29ReactionTemplate,
-  buildNip29RemoveUserTemplate,
-  DEFAULT_NIP29_RELAYS,
-  fetchNip11Info,
-  generateNip29GroupId,
-  KIND_NIP29_CHAT,
-  KIND_NIP29_DELETE_EVENT,
-  KIND_NIP29_GROUP_ADMINS,
-  KIND_NIP29_GROUP_MEMBERS,
-  KIND_NIP29_GROUP_META,
-  nip29ServerId,
-  parseNip29AdminsEvent,
-  parseNip29ChatEvent,
-  parseNip29GroupMeta,
-  parseNip29MembersEvent,
-} from '../lib/nip29.ts'
 import type { PresenceTracker } from '../lib/presenceService.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
 import {
@@ -108,7 +84,6 @@ import {
   buildVirtualChatTemplate,
   buildVirtualManifestTemplate,
   buildVirtualReactionTemplate,
-  defaultMonogram,
   encodeServerInvite,
   extractInviteFromHash,
   generateServerId,
@@ -192,6 +167,17 @@ interface ServerUnreadItem {
 type V2ServerSummary = ServerSummary & {
   protocolVersion: 2
   v2State: SecureGroupStateV2
+}
+
+const EMPTY_NIP29_GROUPS: Nip29GroupMeta[] = []
+const EMPTY_NIP29_PRESETS: ServersEngine['nip29Presets'] = []
+
+function isSupportedEncryptedGroup(s: ServerSummary | null | undefined): s is ServerSummary {
+  return Boolean(
+    s &&
+      s.kind === 'virtual' &&
+      (s.encrypted === true || s.protocolVersion === 2 || Boolean(s.v2State))
+  )
 }
 
 function isV2Server(s: ServerSummary | null | undefined): s is V2ServerSummary {
@@ -361,7 +347,6 @@ function buildLegacyPermissions(role: ServerRole, kind: 'virtual' | 'nip29'): Gr
   if (role === 'founder') {
     return {
       ...ALL_GROUP_PERMISSIONS,
-      editMessages: false,
       deleteMessages: kind === 'nip29',
       manageRoles: false,
       rotateKeys: false,
@@ -516,7 +501,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     pushToast,
   } = opts
 
-  const [joinedServers, setJoinedServers] = useState<ServerSummary[]>(() => loadJoinedServers())
+  const [joinedServers, setJoinedServers] = useState<ServerSummary[]>(() =>
+    loadJoinedServers().filter(isSupportedEncryptedGroup)
+  )
   const [serverMessagesState, setServerMessagesState] = useState<{
     key: string
     items: ServerMessage[]
@@ -528,13 +515,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     if (typeof window === 'undefined') return null
     return extractInviteFromHash(window.location.hash || '')
   })
-
-  // NIP-29 Relay Explorer state
-  const [exploredRelayUrl, setExploredRelayUrl] = useState<string>(DEFAULT_NIP29_RELAYS[0].url)
-  const [exploredGroups, setExploredGroups] = useState<Nip29GroupMeta[]>([])
-  const [exploringRelay, setExploringRelay] = useState(false)
-  const [exploreError, setExploreError] = useState<string | null>(null)
-  const exploreUnsubRef = useRef<(() => void) | null>(null)
 
   const activeServer = useMemo(() => {
     if (activeView.type !== 'server') return null
@@ -635,7 +615,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             freshBadge?.name !== m.roleBadge?.name ||
             freshBadge?.color !== m.roleBadge?.color
           const canonicalEdit = edits[m.id]
-          if (canonicalEdit && canonicalEdit.editedAt > (m.editedAt ?? 0)) {
+          if (
+            canonicalEdit &&
+            canonicalEdit.editedBy.toLowerCase() === m.pubkey.toLowerCase() &&
+            canonicalEdit.editedAt > (m.editedAt ?? 0)
+          ) {
             changed = true
             updatedItems.push({
               ...m,
@@ -644,7 +628,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               mentions: extractMentions(canonicalEdit.text),
               editedAt: canonicalEdit.editedAt,
               editedBy: canonicalEdit.editedBy,
-              editedByModerator: canonicalEdit.editedBy.toLowerCase() !== m.pubkey.toLowerCase(),
+              editedByModerator: false,
               roleBadge: freshBadge,
             })
             continue
@@ -1306,23 +1290,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
   const activeServerRelays = useMemo(() => {
     const set = new Set<string>()
-    if (activeServer) {
+    if (activeServer && activeServer.kind === 'virtual') {
       for (const u of activeServer.relays) set.add(u)
-      if (activeServer.relayUrl) set.add(activeServer.relayUrl)
     }
     for (const s of joinedServers) {
+      if (s.kind !== 'virtual') continue
       for (const u of s.relays) set.add(u)
-      if (s.relayUrl) set.add(s.relayUrl)
-    }
-    if (exploringRelay && exploredRelayUrl) {
-      set.add(exploredRelayUrl)
     }
     return Array.from(set).slice(0, 14)
-  }, [activeServer, joinedServers, exploringRelay, exploredRelayUrl])
+  }, [activeServer, joinedServers])
 
-  // Live metadata sync for active server (Virtual v1 kind 30078 OR NIP-29 kinds 39000/39001/39002)
+  // Live metadata sync for legacy v1 virtual groups (kind 30078)
   const activeServerKey = activeServer
-    ? `${activeServer.id}|${activeServer.kind}|${activeServer.protocolVersion ?? 1}|${activeServer.relayUrl ?? ''}|${activeServer.groupId ?? ''}|${activeServer.founderPubkey}`
+    ? `${activeServer.id}|${activeServer.kind}|${activeServer.protocolVersion ?? 1}|${activeServer.founderPubkey}`
     : ''
 
   useEffect(() => {
@@ -1383,81 +1363,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 }
               })
             )
-          },
-        }
-      )
-      return () => {
-        cancelled = true
-        unsub()
-      }
-    }
-
-    if (activeServer.kind === 'nip29' && activeServer.relayUrl && activeServer.groupId) {
-      const relayUrl = activeServer.relayUrl
-      const groupId = activeServer.groupId
-      const serverId = activeServer.id
-
-      const unsub = pool.subscribe(
-        `agnostr-nip29-state-${++serverSubSeqRef.current}`,
-        [relayUrl],
-        [
-          {
-            kinds: [KIND_NIP29_GROUP_META, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS],
-            '#d': [groupId],
-            limit: 10,
-          },
-        ],
-        {
-          onEvent: (ev) => {
-            if (cancelled) return
-            if (!verifyEventCached(ev)) return
-            if (cancelled) return
-            if (ev.kind === KIND_NIP29_GROUP_META) {
-              const meta = parseNip29GroupMeta(ev, relayUrl)
-              if (!meta) return
-              setJoinedServers((prev) =>
-                prev.map((s) =>
-                  s.id === serverId
-                    ? {
-                        ...s,
-                        name: meta.name,
-                        description: meta.about,
-                        picture: meta.picture,
-                        isPrivate: meta.isPrivate,
-                        isClosed: meta.isClosed,
-                        isRestricted: meta.isRestricted,
-                        channels: [
-                          {
-                            id: groupId,
-                            name: meta.name.toLowerCase().replace(/\s+/g, '-').slice(0, 24) || groupId,
-                            topic: meta.about,
-                            unreadCount: s.channels[0]?.unreadCount ?? s.unreadCount,
-                            mentionCount: s.channels[0]?.mentionCount ?? s.mentionCount,
-                          },
-                        ],
-                      }
-                    : s
-                )
-              )
-            } else if (ev.kind === KIND_NIP29_GROUP_ADMINS) {
-              const admins = parseNip29AdminsEvent(ev)
-              setJoinedServers((prev) =>
-                prev.map((s) => (s.id === serverId ? { ...s, admins } : s))
-              )
-            } else if (ev.kind === KIND_NIP29_GROUP_MEMBERS) {
-              const membersList = parseNip29MembersEvent(ev)
-              setJoinedServers((prev) =>
-                prev.map((s) => {
-                  if (s.id !== serverId) return s
-                  const joined = membersList.some((pk) => ownPubkeysRef.current.has(pk))
-                  return {
-                    ...s,
-                    members: membersList,
-                    isJoinedMember: joined || s.isJoinedMember,
-                  }
-                })
-              )
-            }
           },
         }
       )
@@ -2002,6 +1907,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const since = Math.floor(Date.now() / 1000) - 7 * 24 * 60 * 60
 
     const isVirtual = serverSnapshot.kind === 'virtual'
+    if (!isVirtual) return
     const isV2 = isV2Server(serverSnapshot)
     const v2ChanTags: string[] = []
     if (isV2) {
@@ -2017,15 +1923,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       v2ChanTags.push(...Array.from(tagSetLocal))
     }
     const v2ChanTagSet = new Set(v2ChanTags)
-    const chanTag = isVirtual && !isV2 ? getVirtualChannelTag(serverSnapshot, chanId) : ''
-    const groupId = serverSnapshot.groupId || chanId
-    const targetRelays = isVirtual
-      ? serverSnapshot.relays.length > 0
-        ? serverSnapshot.relays
-        : [...CORE_DM_RELAYS]
-      : serverSnapshot.relayUrl
-        ? [serverSnapshot.relayUrl]
-        : []
+    const chanTag = !isV2 ? getVirtualChannelTag(serverSnapshot, chanId) : ''
+    const targetRelays =
+      serverSnapshot.relays.length > 0 ? serverSnapshot.relays : [...CORE_DM_RELAYS]
 
     if (targetRelays.length === 0) return
     if (isV2 && v2ChanTags.length === 0) return
@@ -2043,23 +1943,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           }
           return out
         })()
-      : isVirtual
-        ? [
-            {
-              kinds: [KIND_VIRTUAL_CHAT, KIND_EPHEMERAL_REACTION],
-              '#t': [chanTag],
-              since,
-              limit: 250,
-            },
-          ]
-        : [
-            {
-              kinds: [KIND_NIP29_CHAT, KIND_EPHEMERAL_REACTION, KIND_NIP29_DELETE_EVENT],
-              '#h': [groupId],
-              since,
-              limit: 250,
-            },
-          ]
+      : [
+          {
+            kinds: [KIND_VIRTUAL_CHAT, KIND_EPHEMERAL_REACTION],
+            '#t': [chanTag],
+            since,
+            limit: 250,
+          },
+        ]
 
     const wipeGen = identityManager.getWipeGeneration()
     const subId = `agnostr-srv-chat-${++serverSubSeqRef.current}`
@@ -2078,9 +1969,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const matchesChannelTag = (tags: string[][]): boolean =>
       isV2
         ? tags.some((t) => t[0] === 't' && v2ChanTagSet.has(t[1]))
-        : isVirtual
-          ? tags.some((t) => t[0] === 't' && t[1] === chanTag)
-          : getTagValue(tags, 'h') === groupId
+        : tags.some((t) => t[0] === 't' && t[1] === chanTag)
 
     const getLiveV2State = (): SecureGroupStateV2 | null => {
       const live = joinedServersRef.current.find((s) => s.id === serverSnapshot.id)
@@ -2107,6 +1996,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (mutation.op === 'delete') {
         return { next: prev.filter((m) => m.id !== mutation.targetId), found: true }
       }
+      if (mutation.actorPubkey.toLowerCase() !== target.pubkey.toLowerCase()) {
+        return { next: null, found: true }
+      }
       if (mutation.text === undefined) return { next: null, found: true }
       if (target.editedAt && mutation.at < target.editedAt) {
         return { next: null, found: true }
@@ -2119,7 +2011,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         mentions: extractMentions(mutation.text),
         editedAt: mutation.at,
         editedBy: mutation.actorPubkey,
-        editedByModerator: mutation.actorPubkey.toLowerCase() !== target.pubkey.toLowerCase(),
+        editedByModerator: false,
       }
       return { next, found: true }
     }
@@ -2145,24 +2037,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const isHistoryReplay = !backfillDone || ev.created_at < subStartSec - 2
 
         const pk = ev.pubkey.toLowerCase()
-
-        // Relay-enforced NIP-29 deletion event (kind 9005 ONLY) — verify group tag ownership
-        if (!isVirtual && ev.kind === KIND_NIP29_DELETE_EVENT) {
-          if (!matchesChannelTag(ev.tags)) return
-          const targetId = getTagValue(ev.tags, 'e')
-          if (!targetId) return
-          const isMod =
-            pk === serverSnapshot.founderPubkey ||
-            serverSnapshot.moderators.includes(pk) ||
-            Boolean(serverSnapshot.admins?.some((a) => a.pubkey === pk))
-          updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
-            const target = prev.find((m) => m.id === targetId)
-            if (!target) return null
-            if (target.pubkey !== pk && !isMod) return null
-            return prev.filter((m) => m.id !== targetId)
-          })
-          return
-        }
 
         if (bannedSet.has(pk)) return
 
@@ -2279,7 +2153,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                       continue
                     }
                     if (mut.op === 'delete') return null
-                    if (mut.op === 'edit' && mut.text !== undefined && mut.at >= (hydrated.editedAt ?? 0)) {
+                    if (
+                      mut.op === 'edit' &&
+                      mut.actorPubkey.toLowerCase() === hydrated.pubkey.toLowerCase() &&
+                      mut.text !== undefined &&
+                      mut.at >= (hydrated.editedAt ?? 0)
+                    ) {
                       hydrated = {
                         ...hydrated,
                         content: mut.text,
@@ -2287,7 +2166,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                         mentions: extractMentions(mut.text),
                         editedAt: mut.at,
                         editedBy: mut.actorPubkey,
-                        editedByModerator: mut.actorPubkey.toLowerCase() !== hydrated.pubkey.toLowerCase(),
+                        editedByModerator: false,
                       }
                     }
                   }
@@ -2428,19 +2307,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               }
               ingest(withBadge)
             })()
-          } else if (isVirtual) {
-            void parseVirtualChatEvent(ev, serverSnapshot, chanId, ownPubkeysRef.current, findParent).then(ingest)
           } else {
-            ingest(
-              parseNip29ChatEvent(
-                ev,
-                serverSnapshot.id,
-                groupId,
-                ownPubkeysRef.current,
-                findParent,
-                (p) => presenceTracker.getNickname(p)
-              )
-            )
+            void parseVirtualChatEvent(ev, serverSnapshot, chanId, ownPubkeysRef.current, findParent).then(ingest)
           }
         }
       },
@@ -2640,89 +2508,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       unsubs.push(unsubVirtual)
     }
 
-    // 2. NIP-29 relay-hosted communities (grouped per relayUrl)
-    const nip29ByRelay = new Map<string, ServerSummary[]>()
-    for (const srv of currentServers) {
-      if (srv.kind !== 'nip29' || !srv.relayUrl || !srv.groupId) continue
-      const list = nip29ByRelay.get(srv.relayUrl) ?? []
-      list.push(srv)
-      nip29ByRelay.set(srv.relayUrl, list)
-    }
-
-    for (const [relayUrl, srvList] of nip29ByRelay.entries()) {
-      const groupToSrv = new Map<string, ServerSummary>()
-      const groupIds: string[] = []
-      for (const srv of srvList) {
-        if (!srv.groupId) continue
-        groupToSrv.set(srv.groupId, srv)
-        groupIds.push(srv.groupId)
-      }
-      if (groupIds.length === 0) continue
-
-      let nip29BackfillDone = false
-      const nip29EoseTimer = window.setTimeout(() => {
-        if (cancelled) return
-        nip29BackfillDone = true
-      }, 2500)
-      timers.push(nip29EoseTimer)
-
-      const unsubNip29 = pool.subscribe(
-        `agnostr-srv-bg-n-${++serverSubSeqRef.current}`,
-        [relayUrl],
-        [{ kinds: [KIND_NIP29_CHAT], '#h': groupIds, since }],
-        {
-          onEose: () => {
-            if (cancelled) return
-            nip29BackfillDone = true
-            window.clearTimeout(nip29EoseTimer)
-          },
-          onEvent: (ev) => {
-            if (cancelled) return
-            if (ev.kind !== KIND_NIP29_CHAT) return
-            if (!nip29BackfillDone && ev.created_at < since - 2) return
-            if (bgSeenIdsRef.current.has(ev.id)) return
-            const pk = ev.pubkey.toLowerCase()
-            if (blockedSetRef.current.has(pk) || ownPubkeysRef.current.has(pk)) return
-            if (!verifyEventCached(ev)) return
-            if (cancelled) return
-
-            const gid = getTagValue(ev.tags, 'h')
-            if (!gid) return
-            const matchedSrv = groupToSrv.get(gid)
-            if (!matchedSrv) return
-
-            const view = activeViewRef.current
-            if (
-              view.type === 'server' &&
-              view.serverId === matchedSrv.id &&
-              view.channelId === gid
-            ) {
-              return
-            }
-
-            bgSeenIdsRef.current.add(ev.id)
-            if (bgSeenIdsRef.current.size > 1200) {
-              const first = bgSeenIdsRef.current.values().next().value
-              if (first) bgSeenIdsRef.current.delete(first)
-            }
-
-            const latestSrv =
-              joinedServersRef.current.find((s) => s.id === matchedSrv.id) ?? matchedSrv
-            const parsed = parseNip29ChatEvent(
-              ev,
-              latestSrv.id,
-              gid,
-              ownPubkeysRef.current,
-              undefined,
-              (p) => presenceTracker.getNickname(p)
-            )
-            handleBackgroundServerMessage(latestSrv, gid, parsed)
-          },
-        }
-      )
-      unsubs.push(unsubNip29)
-    }
-
     return () => {
       cancelled = true
       for (const t of timers) window.clearTimeout(t)
@@ -2808,8 +2593,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         myPerms.manageChannels ||
         myPerms.manageRoles ||
         myPerms.invite ||
-        myPerms.rotateKeys ||
-        myPerms.editMessages
+        myPerms.rotateKeys
 
       const msgNickByPk = new Map<string, string>()
       for (const m of rawMessages) {
@@ -3068,84 +2852,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     [selectServer]
   )
 
-  // NIP-29 Relay Explorer
-  const exploreNip29Relay = useCallback(
-    async (rawRelayUrl: string): Promise<void> => {
-      const url = normalizeRelayUrl(rawRelayUrl)
-      if (!url) {
-        setExploreError('Enter a valid wss:// NIP-29 relay URL.')
-        return
-      }
-      exploreUnsubRef.current?.()
-      exploreUnsubRef.current = null
-
-      setExploredRelayUrl(url)
-      setExploredGroups([])
-      setExploreError(null)
-      setExploringRelay(true)
-
-      if (!pool) {
-        setExploringRelay(false)
-        setExploreError('Relay pool not initialized.')
-        return
-      }
-
-      // Non-blocking NIP-11 check (informational; some proxies block HTTP NIP-11 while WS works)
-      void fetchNip11Info(url)
-
-      const foundMap = new Map<string, Nip29GroupMeta>()
-      let finished = false
-      const finish = () => {
-        if (finished) return
-        finished = true
-        setExploringRelay(false)
-        if (foundMap.size === 0) {
-          setExploreError('No public NIP-29 groups returned by this relay.')
-        }
-      }
-
-      const timeout = window.setTimeout(() => {
-        exploreUnsubRef.current?.()
-        exploreUnsubRef.current = null
-        finish()
-      }, 6500)
-
-      const unsub = pool.subscribe(
-        `agnostr-nip29-explore-${Date.now()}`,
-        [url],
-        [{ kinds: [KIND_NIP29_GROUP_META], limit: 60 }],
-        {
-          onEvent: (ev) => {
-            if (!verifyEventCached(ev)) return
-            const meta = parseNip29GroupMeta(ev, url)
-            if (!meta) return
-            const prev = foundMap.get(meta.groupId)
-            if (!prev || meta.updatedAt >= prev.updatedAt) {
-              foundMap.set(meta.groupId, meta)
-              setExploredGroups(
-                Array.from(foundMap.values()).sort((a, b) => a.name.localeCompare(b.name))
-              )
-            }
-          },
-          onEose: () => {
-            window.clearTimeout(timeout)
-            finish()
-          },
-        }
-      )
-
-      exploreUnsubRef.current = () => {
-        window.clearTimeout(timeout)
-        unsub()
-      }
-    },
-    [pool]
-  )
-
-  useEffect(() => {
-    return () => {
-      exploreUnsubRef.current?.()
-    }
+  // Legacy no-op retained for ServersEngine compatibility (NIP-29 groups removed)
+  const exploreNip29Relay = useCallback(async (_rawRelayUrl: string): Promise<void> => {
+    void _rawRelayUrl
   }, [])
 
   // Helper to publish updated Virtual Server manifest
@@ -3179,7 +2888,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     [pool, identityManager]
   )
 
-  // Create Instant Virtual Server (Public v1 OR E2EE Secure Group v2)
+  // Create Agnostr Group (always E2EE Protocol v2)
   const createVirtualServer = useCallback(
     async (input: CreateVirtualServerInput): Promise<ServerSummary | null> => {
       const name = input.name.trim().slice(0, 48)
@@ -3199,163 +2908,126 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const uniqueSlugs = Array.from(new Set(rawChannels.length > 0 ? rawChannels : ['general']))
         const channels: ServerChannel[] = uniqueSlugs.map((slug) => ({ id: slug, name: slug }))
 
-        if (input.encrypted) {
-          const nowSec = Math.floor(Date.now() / 1000)
-          const { state: baseGenesis, epochSecretB64, epochSecretBytes } = createGenesisGroupStateV2({
-            id: serverId,
-            name,
-            description: input.description?.trim().slice(0, 200) ?? '',
-            icon: input.icon,
-            accentColor: input.accentColor || SERVER_ACCENT_SWATCHES[0],
-            founderPubkey: masterPk,
-            channels,
-            relays: [...CORE_DM_RELAYS],
-            founderNicknameHint: identityManager.getNickname(),
-            nowSec,
-          })
+        const nowSec = Math.floor(Date.now() / 1000)
+        const { state: baseGenesis, epochSecretB64, epochSecretBytes } = createGenesisGroupStateV2({
+          id: serverId,
+          name,
+          description: input.description?.trim().slice(0, 200) ?? '',
+          icon: input.icon,
+          accentColor: input.accentColor || SERVER_ACCENT_SWATCHES[0],
+          founderPubkey: masterPk,
+          channels,
+          relays: [...CORE_DM_RELAYS],
+          founderNicknameHint: identityManager.getNickname(),
+          nowSec,
+        })
 
-          // Create 1 default active revocable invite at Genesis Epoch 1 so synchronous
-          // `buildInviteLink(serverId)` works immediately and can be revoked/rotated anytime.
-          const defaultInvite: GroupInviteRecord = {
-            id: generateShortIdV2(8),
-            label: 'Default invite',
-            roleId: 'member',
-            createdBy: masterPk,
-            createdAt: nowSec,
-            expiresAt: null,
-            maxUses: null,
-            usedBy: [],
-            revokedAt: null,
-            secretB64: generateInviteSecretV2().secretB64,
+        // Create 1 default active revocable invite at Genesis Epoch 1 so synchronous
+        // `buildInviteLink(serverId)` works immediately and can be revoked/rotated anytime.
+        const defaultInvite: GroupInviteRecord = {
+          id: generateShortIdV2(8),
+          label: 'Default invite',
+          roleId: 'member',
+          createdBy: masterPk,
+          createdAt: nowSec,
+          expiresAt: null,
+          maxUses: null,
+          usedBy: [],
+          revokedAt: null,
+          secretB64: generateInviteSecretV2().secretB64,
+        }
+        const genesisState: SecureGroupStateV2 = {
+          ...baseGenesis,
+          invites: [defaultInvite],
+        }
+
+        const uploadServers = blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
+        const pkg = await buildV2EpochBundlePackage({
+          state: genesisState,
+          epochSecretBytes,
+          authorPubkey: masterPk,
+          blossomServers: uploadServers,
+          signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
+          nowSec,
+        })
+        const targetRelays = genesisState.relays
+        const signedShards: NostrEvent[] = []
+        for (const shardTmpl of pkg.shardTemplates) {
+          signedShards.push(await identityManager.signEventWithMaterial(shardTmpl, master))
+        }
+        const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
+        let ok = false
+        try {
+          for (const signedShard of signedShards) {
+            await pool.publish(targetRelays, signedShard, 4500)
           }
-          const genesisState: SecureGroupStateV2 = {
-            ...baseGenesis,
-            invites: [defaultInvite],
-          }
-
-          const uploadServers = blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
-          const pkg = await buildV2EpochBundlePackage({
-            state: genesisState,
-            epochSecretBytes,
-            authorPubkey: masterPk,
-            blossomServers: uploadServers,
-            signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
-            nowSec,
-          })
-          const targetRelays = genesisState.relays
-          const signedShards: NostrEvent[] = []
-          for (const shardTmpl of pkg.shardTemplates) {
-            signedShards.push(await identityManager.signEventWithMaterial(shardTmpl, master))
-          }
-          const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
-          let ok = false
-          try {
-            for (const signedShard of signedShards) {
-              await pool.publish(targetRelays, signedShard, 4500)
-            }
-            const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
-            ok = pubRes.acceptedRelays.length > 0
-          } catch {
-            ok = false
-          }
-
-          const server: ServerSummary = {
-            id: serverId,
-            kind: 'virtual',
-            protocolVersion: 2,
-            name: genesisState.name,
-            description: genesisState.description,
-            icon: genesisState.icon,
-            accentColor: genesisState.accentColor,
-            encrypted: true,
-            founderPubkey: masterPk,
-            relays: targetRelays,
-            channels,
-            moderators: [],
-            bannedPubkeys: [],
-            members: [masterPk],
-            rev: genesisState.rev,
-            joinedAt: Date.now(),
-            lastActiveChannelId: channels[0].id,
-            unreadCount: 0,
-            mentionCount: 0,
-            v2Epoch: 1,
-            v2EpochStartedAt: nowSec,
-            v2EpochSecretB64: epochSecretB64,
-            v2State: genesisState,
-            v2ActiveEpochEventId: signedEpoch.id,
-          }
-
-          v2CanonicalMetaRef.current.set(server.id, {
-            eventId: signedEpoch.id,
-            createdAt: signedEpoch.created_at,
-            authorPubkey: masterPk,
-            epoch: 1,
-            rev: 1,
-          })
-          v2LastIssuedSecRef.current.set(server.id, signedEpoch.created_at)
-          recordExtraEpochSecret(server.id, {
-            epoch: 1,
-            secretB64: epochSecretB64,
-            startedAt: nowSec,
-          })
-
-          const nextListImmediate = [
-            server,
-            ...joinedServersRef.current.filter((s) => s.id !== server.id),
-          ]
-          joinedServersRef.current = nextListImmediate
-          saveJoinedServers(nextListImmediate)
-          setJoinedServers((prev) => {
-            const nextList = [server, ...prev.filter((s) => s.id !== server.id)]
-            joinedServersRef.current = nextList
-            saveJoinedServers(nextList)
-            return nextList
-          })
-          setActiveView({ type: 'server', serverId: server.id, channelId: channels[0].id })
-
-          pushToast(
-            ok ? 'success' : 'warning',
-            `E2EE Secure Group "${server.name}" created`,
-            ok
-              ? 'Epoch #1 encrypted bundle published. Share an invite link to add members.'
-              : 'Saved locally; Epoch #1 will sync when relays reconnect.'
-          )
-          return server
+          const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
+          ok = pubRes.acceptedRelays.length > 0
+        } catch {
+          ok = false
         }
 
         const server: ServerSummary = {
           id: serverId,
           kind: 'virtual',
-          protocolVersion: 1,
-          name,
-          description: input.description?.trim().slice(0, 200) ?? '',
-          icon: getGroupSpecifier(name, input.icon),
-          accentColor: input.accentColor || SERVER_ACCENT_SWATCHES[0],
-          encrypted: false,
-          encryptionKeyB64: undefined,
+          protocolVersion: 2,
+          name: genesisState.name,
+          description: genesisState.description,
+          icon: genesisState.icon,
+          accentColor: genesisState.accentColor,
+          encrypted: true,
           founderPubkey: masterPk,
-          relays: [...CORE_DM_RELAYS],
+          relays: targetRelays,
           channels,
           moderators: [],
           bannedPubkeys: [],
-          rev: 1,
+          members: [masterPk],
+          rev: genesisState.rev,
           joinedAt: Date.now(),
           lastActiveChannelId: channels[0].id,
           unreadCount: 0,
           mentionCount: 0,
+          v2Epoch: 1,
+          v2EpochStartedAt: nowSec,
+          v2EpochSecretB64: epochSecretB64,
+          v2State: genesisState,
+          v2ActiveEpochEventId: signedEpoch.id,
         }
 
-        const ok = await publishVirtualManifest(server)
-        setJoinedServers((prev) => [server, ...prev.filter((s) => s.id !== server.id)])
+        v2CanonicalMetaRef.current.set(server.id, {
+          eventId: signedEpoch.id,
+          createdAt: signedEpoch.created_at,
+          authorPubkey: masterPk,
+          epoch: 1,
+          rev: 1,
+        })
+        v2LastIssuedSecRef.current.set(server.id, signedEpoch.created_at)
+        recordExtraEpochSecret(server.id, {
+          epoch: 1,
+          secretB64: epochSecretB64,
+          startedAt: nowSec,
+        })
+
+        const nextListImmediate = [
+          server,
+          ...joinedServersRef.current.filter((s) => s.id !== server.id),
+        ]
+        joinedServersRef.current = nextListImmediate
+        saveJoinedServers(nextListImmediate)
+        setJoinedServers((prev) => {
+          const nextList = [server, ...prev.filter((s) => s.id !== server.id)]
+          joinedServersRef.current = nextList
+          saveJoinedServers(nextList)
+          return nextList
+        })
         setActiveView({ type: 'server', serverId: server.id, channelId: channels[0].id })
 
         pushToast(
           ok ? 'success' : 'warning',
           `Group "${server.name}" created`,
           ok
-            ? `Manifest published across core relays. Share your invite link to add members.`
-            : 'Saved locally; manifest will sync when relays reconnect.'
+            ? 'Share an invite link to add members.'
+            : 'Saved locally; will sync when relays reconnect.'
         )
         return server
       } catch (err) {
@@ -3365,164 +3037,32 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         setCreating(false)
       }
     },
-    [pool, identityManager, blossomServers, publishVirtualManifest, recordExtraEpochSecret, setActiveView, pushToast]
+    [pool, identityManager, blossomServers, recordExtraEpochSecret, setActiveView, pushToast]
   )
 
-  // Create real NIP-29 relay-moderated group (kind 9007 -> kind 9002)
+  // Legacy no-ops retained for ServersEngine compatibility (NIP-29 groups removed)
   const createNip29Group = useCallback(
-    async (input: CreateNip29GroupInput): Promise<ServerSummary | null> => {
-      const relayUrl = normalizeRelayUrl(input.relayUrl)
-      const name = input.name.trim().slice(0, 48)
-      if (!relayUrl || !name || !pool) {
-        pushToast('warning', 'Missing fields', 'Enter a valid NIP-29 relay URL and group name.')
-        return null
-      }
-
-      setCreating(true)
-      try {
-        const groupId = generateNip29GroupId(name)
-        const createTmpl = buildNip29CreateGroupTemplate(groupId)
-        const signedCreate = await identityManager.signEvent(createTmpl)
-        const createRes = await pool.publish([relayUrl], signedCreate, 6000)
-
-        if (createRes.acceptedRelays.length === 0) {
-          const reason = createRes.rejectedRelays[0]?.reason || 'Relay rejected group creation.'
-          pushToast('error', 'NIP-29 group creation failed', reason)
-          return null
-        }
-
-        // Immediately publish metadata (kind 9002)
-        const metaTmpl = buildNip29EditMetadataTemplate({
-          groupId,
-          name,
-          about: input.about?.trim() ?? '',
-          isPrivate: Boolean(input.isPrivate),
-          isClosed: Boolean(input.isClosed),
-        })
-        const signedMeta = await identityManager.signEvent(metaTmpl)
-        await pool.publish([relayUrl], signedMeta, 5000)
-
-        const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
-        const serverId = nip29ServerId(relayUrl, groupId)
-        const server: ServerSummary = {
-          id: serverId,
-          kind: 'nip29',
-          name,
-          description: input.about?.trim() ?? '',
-          icon: getGroupSpecifier(name, input.icon),
-          accentColor: input.accentColor || SERVER_ACCENT_SWATCHES[1],
-          encrypted: false,
-          founderPubkey: masterPk,
-          relayUrl,
-          groupId,
-          isPrivate: Boolean(input.isPrivate),
-          isClosed: Boolean(input.isClosed),
-          relays: [relayUrl],
-          channels: [{ id: groupId, name: slugifyChannelName(name) || groupId, topic: input.about?.trim() }],
-          moderators: [],
-          bannedPubkeys: [],
-          admins: [{ pubkey: masterPk, roles: ['admin'] }],
-          members: [masterPk],
-          isJoinedMember: true,
-          rev: 1,
-          joinedAt: Date.now(),
-          lastActiveChannelId: groupId,
-          unreadCount: 0,
-          mentionCount: 0,
-        }
-
-        setJoinedServers((prev) => [server, ...prev.filter((s) => s.id !== server.id)])
-        setActiveView({ type: 'server', serverId: server.id, channelId: groupId })
-        pushToast('success', `NIP-29 Group "${name}" created`, `Hosted on ${new URL(relayUrl).host}`)
-        return server
-      } catch (err) {
-        pushToast('error', 'NIP-29 creation error', err instanceof Error ? err.message : 'Unable to create group')
-        return null
-      } finally {
-        setCreating(false)
-      }
+    async (_input: CreateNip29GroupInput): Promise<ServerSummary | null> => {
+      void _input
+      return null
     },
-    [pool, identityManager, setActiveView, pushToast]
+    []
   )
 
-  // Join NIP-29 Community (kind 9021 + add to joinedServers)
   const joinNip29Group = useCallback(
     async (
-      rawRelayUrl: string,
-      groupId: string,
-      metaHint?: Nip29GroupMeta,
-      inviteCode?: string
+      _rawRelayUrl: string,
+      _groupId: string,
+      _metaHint?: Nip29GroupMeta,
+      _inviteCode?: string
     ): Promise<ServerSummary | null> => {
-      const relayUrl = normalizeRelayUrl(rawRelayUrl)
-      if (!relayUrl || !groupId.trim() || !pool) {
-        pushToast('warning', 'Invalid NIP-29 target', 'Check relay URL and group ID.')
-        return null
-      }
-      const cleanGid = groupId.trim()
-      const serverId = nip29ServerId(relayUrl, cleanGid)
-      const existing = joinedServersRef.current.find((s) => s.id === serverId)
-
-      let joinedOk = Boolean(existing?.isJoinedMember)
-      try {
-        const joinTmpl = buildNip29JoinTemplate(cleanGid, inviteCode)
-        const signedJoin = await identityManager.signEvent(joinTmpl)
-        const res = await pool.publish([relayUrl], signedJoin, 5000)
-        const reason = res.rejectedRelays[0]?.reason ?? ''
-        if (res.acceptedRelays.length > 0 || reason.toLowerCase().includes('duplicate') || reason.toLowerCase().includes('already')) {
-          joinedOk = true
-        } else if (reason) {
-          pushToast('info', 'Joined in read mode', `Relay note: ${reason}`)
-        }
-      } catch {
-        // Still allow browsing open groups
-      }
-
-      const displayName = metaHint?.name || existing?.name || cleanGid
-      const server: ServerSummary = existing
-        ? {
-            ...existing,
-            name: displayName,
-            description: metaHint?.about ?? existing.description,
-            picture: metaHint?.picture ?? existing.picture,
-            isPrivate: metaHint?.isPrivate ?? existing.isPrivate,
-            isClosed: metaHint?.isClosed ?? existing.isClosed,
-            isJoinedMember: joinedOk,
-          }
-        : {
-            id: serverId,
-            kind: 'nip29',
-            name: displayName,
-            description: metaHint?.about ?? '',
-            icon: defaultMonogram(displayName),
-            picture: metaHint?.picture,
-            accentColor: SERVER_ACCENT_SWATCHES[1],
-            encrypted: false,
-            founderPubkey: '',
-            relayUrl,
-            groupId: cleanGid,
-            isPrivate: metaHint?.isPrivate,
-            isClosed: metaHint?.isClosed,
-            isRestricted: metaHint?.isRestricted,
-            relays: [relayUrl],
-            channels: [{ id: cleanGid, name: slugifyChannelName(displayName) || cleanGid, topic: metaHint?.about }],
-            moderators: [],
-            bannedPubkeys: [],
-            isJoinedMember: joinedOk,
-            rev: 1,
-            joinedAt: Date.now(),
-            lastActiveChannelId: cleanGid,
-            unreadCount: 0,
-            mentionCount: 0,
-          }
-
-      setJoinedServers((prev) => [server, ...prev.filter((s) => s.id !== server.id)])
-      setActiveView({ type: 'server', serverId: server.id, channelId: cleanGid })
-      if (joinedOk && !existing) {
-        pushToast('success', `Joined ${displayName}`, `Connected to ${new URL(relayUrl).host}`)
-      }
-      return server
+      void _rawRelayUrl
+      void _groupId
+      void _metaHint
+      void _inviteCode
+      return null
     },
-    [pool, identityManager, setActiveView, pushToast]
+    []
   )
 
   const parseInviteInput = useCallback((raw: string) => parseServerInvite(raw), [])
@@ -3818,41 +3358,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
         pushToast(
           'success',
-          `Joined E2EE Secure Group "${server.name}"`,
+          `Joined group "${server.name}"`,
           `Unlocked Epoch #${state.epoch} (${state.members.length} members).`
         )
         return server
       }
 
-      if (invite.kind === 'nip29') {
-        if (!invite.relayUrl) {
-          pushToast('warning', 'Invalid NIP-29 invite', 'Missing relay URL.')
-          return null
-        }
-        const joined = await joinNip29Group(
-          invite.relayUrl,
-          invite.id,
-          {
-            relayUrl: invite.relayUrl,
-            groupId: invite.id,
-            name: invite.name,
-            about: invite.description ?? '',
-            ...(hasUploadedGroupPicture(invite.picture) ? { picture: invite.picture!.trim() } : {}),
-            isPrivate: false,
-            isClosed: false,
-            isRestricted: false,
-            isHidden: false,
-            updatedAt: Math.floor(Date.now() / 1000),
-          },
-          invite.inviteCode
-        )
+      if (invite.kind !== 'virtual' || !invite.encrypted) {
+        pushToast('warning', 'Unsupported invite', 'Only Agnostr group invites are supported.')
         clearPendingInvite()
-        return joined
+        return null
       }
 
-      // Virtual Server join
-      if (invite.encrypted && !invite.key) {
-        pushToast('warning', 'Missing E2EE key', 'This private group invite is missing its encryption key.')
+      // Legacy v1 encrypted group join
+      if (!invite.key) {
+        pushToast('warning', 'Missing group key', 'This group invite is missing its encryption key.')
         return null
       }
 
@@ -3878,7 +3398,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             icon: getGroupSpecifier(invite.name, invite.icon),
             ...(invitePicture ? { picture: invitePicture } : {}),
             accentColor: invite.accentColor || SERVER_ACCENT_SWATCHES[0],
-            encrypted: Boolean(invite.encrypted),
+            encrypted: true,
             encryptionKeyB64: invite.key,
             founderPubkey: invite.founderPubkey ?? '',
             relays: invite.relays && invite.relays.length > 0 ? invite.relays : [...CORE_DM_RELAYS],
@@ -3892,17 +3412,28 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             mentionCount: 0,
           }
 
-      setJoinedServers((prev) => [server, ...prev.filter((s) => s.id !== server.id)])
+      const nextListImmediate = [
+        server,
+        ...joinedServersRef.current.filter((s) => s.id !== server.id),
+      ]
+      joinedServersRef.current = nextListImmediate
+      saveJoinedServers(nextListImmediate)
+      setJoinedServers((prev) => {
+        const nextList = [server, ...prev.filter((s) => s.id !== server.id)]
+        joinedServersRef.current = nextList
+        saveJoinedServers(nextList)
+        return nextList
+      })
       setActiveView({ type: 'server', serverId: server.id, channelId: server.lastActiveChannelId })
       clearPendingInvite()
       pushToast(
         'success',
-        `Joined ${server.encrypted ? 'E2EE ' : ''}group "${server.name}"`,
-        server.encrypted ? 'End-to-end AES-256-GCM key imported locally.' : 'Syncing group channels & history.'
+        `Joined group "${server.name}"`,
+        'Group key imported locally.'
       )
       return server
     },
-    [pool, identityManager, recordExtraEpochSecret, joinNip29Group, setActiveView, clearPendingInvite, pushToast]
+    [pool, identityManager, recordExtraEpochSecret, setActiveView, clearPendingInvite, pushToast]
   )
 
   const sendInviteViaDm = useCallback(
@@ -3910,7 +3441,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const server = joinedServersRef.current.find((s) => s.id === serverId)
       const link = buildInviteLink(serverId)
       if (!server || !link) return false
-      const msg = `You're invited to join ${server.encrypted ? 'E2EE private ' : ''}group "${server.name}" on Agnostr:\n${link.url}`
+      const msg = `You're invited to join group "${server.name}" on Agnostr:\n${link.url}`
       const ok = await sendDirectMessage(recipientPubkey, msg)
       if (ok) {
         pushToast('success', 'Invite sent via Encrypted DM', `Delivered invite for "${server.name}".`)
@@ -3925,16 +3456,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!target) return
 
-      if (target.kind === 'nip29' && target.relayUrl && target.groupId && pool) {
-        try {
-          const leaveTmpl = buildNip29LeaveTemplate(target.groupId)
-          const signed = await identityManager.signEvent(leaveTmpl)
-          await pool.publish([target.relayUrl], signed, 3500)
-        } catch {
-          // Proceed with local removal
-        }
-      }
-
       for (const ch of target.channels) {
         clearServerChannelMessagesStorage(target.id, ch.id)
         serverUnreadItemsRef.current.delete(makeServerChanKey(target.id, ch.id))
@@ -3946,7 +3467,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       pushToast('info', `Left "${target.name}"`, 'Removed from your groups rail.')
     },
-    [pool, identityManager, activeView, setActiveView, activeGeohash, pushToast]
+    [activeView, setActiveView, activeGeohash, pushToast]
   )
 
   // Messaging (text + voice + image + reactions + delete)
@@ -3990,15 +3511,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (identityManager.getWipeGeneration() !== wipeGen) return false
 
       const chanId = channel.id
-      const targetKey = makeServerChanKey(server.id, chanId)
-      const isVirtual = server.kind === 'virtual'
-      const targetRelays = isVirtual
-        ? server.relays.length > 0
-          ? server.relays
-          : [...CORE_DM_RELAYS]
-        : server.relayUrl
-          ? [server.relayUrl]
-          : []
+      if (server.kind !== 'virtual') return false
+      const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
       if (targetRelays.length === 0) return false
 
       const queueRetry = async (attempt: () => Promise<boolean>) => {
@@ -4030,14 +3544,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
         if (!await pool.waitForChatRelay(targetRelays) && tempId) throw new Error('No connected group relay accepted the message.')
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-        const previousIds =
-          rawMessagesKeyRef.current === targetKey
-            ? rawMessagesRef.current
-                .filter((m) => !m.isSystem && !isUnconfirmed(m))
-                .map((m) => m.id)
-            : loadServerChannelMessages(server.id, chanId)
-                .filter((m) => !m.isSystem && !isUnconfirmed(m))
-                .map((m) => m.id)
 
         const liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? server
         const isV2 = isV2Server(liveServer)
@@ -4063,31 +3569,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               imageAttachment,
               torrentAttachment,
             })
-          : isVirtual
-            ? await buildVirtualChatTemplate({
-                server: liveServer,
-                channelId: chanId,
-                content: body,
-                nickname: nick,
-                replyTo: replyTarget,
-                voiceMemo: voiceAttachment,
-                imageAttachment,
-                torrentAttachment,
-                lightningAddress: lightningAddr,
-              })
-            : buildNip29ChatTemplate({
-                groupId: liveServer.groupId || chanId,
-                content: body,
-                nickname: nick,
-                previousIds,
-                replyTo: replyTarget,
-                voiceMemo: voiceAttachment,
-                imageAttachment,
-                torrentAttachment,
-                lightningAddress: lightningAddr,
-              })
+          : await buildVirtualChatTemplate({
+              server: liveServer,
+              channelId: chanId,
+              content: body,
+              nickname: nick,
+              replyTo: replyTarget,
+              voiceMemo: voiceAttachment,
+              imageAttachment,
+              torrentAttachment,
+              lightningAddress: lightningAddr,
+            })
 
-        if (isVirtual && powEnabled && powTargetBits > 0 && masterPk) {
+        if (powEnabled && powTargetBits > 0 && masterPk) {
           const nonceTag = await mineNip13NonceTag(tmpl, masterPk, powTargetBits, 450)
           if (nonceTag) tmpl.tags = [...tmpl.tags, nonceTag]
         }
@@ -5067,20 +4561,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           emoji: cleanEmoji,
         })
       } else {
-        tmpl = isVirtual
-          ? buildVirtualReactionTemplate({
-              server,
-              channelId: chanId,
-              targetEventId: message.id,
-              targetPubkey: message.pubkey,
-              emoji: cleanEmoji,
-            })
-          : buildNip29ReactionTemplate({
-              groupId: server.groupId || chanId,
-              targetEventId: message.id,
-              targetPubkey: message.pubkey,
-              emoji: cleanEmoji,
-            })
+        if (!isVirtual) return
+        tmpl = buildVirtualReactionTemplate({
+          server,
+          channelId: chanId,
+          targetEventId: message.id,
+          targetPubkey: message.pubkey,
+          emoji: cleanEmoji,
+        })
       }
 
       try {
@@ -5114,9 +4602,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   )
 
   const canDeleteMessages = Boolean(
-    activeServer &&
-      ((activeServer.kind === 'nip29' && canModerate && activeServer.relayUrl) ||
-        (isV2Server(activeServer) && myPermissions.deleteMessages))
+    activeServer && isV2Server(activeServer) && myPermissions.deleteMessages
   )
 
   const canEditMessage = useCallback(
@@ -5133,10 +4619,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const selfAuth = getSelfEffectiveV2Auth(server, myPk)
       const msgPk = message.pubkey.toLowerCase()
-      if (msgPk === myPk || ownPubkeys.has(msgPk) || ownPubkeysRef.current.has(msgPk)) {
-        return !selfAuth.isMuted
+      if (msgPk !== myPk && !ownPubkeys.has(msgPk) && !ownPubkeysRef.current.has(msgPk)) {
+        return false
       }
-      return canActorMutateMessage(server.v2State, myPk, message.pubkey, 'edit')
+      return !selfAuth.isMuted
     },
     [activeServer, identityManager, ownPubkeys]
   )
@@ -5151,18 +4637,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (!server) return false
       if (activeServer && server.id !== activeServer.id) return false
       if (server.kind === 'virtual' && server.protocolVersion !== 2) return false
-      if (isV2Server(server)) {
-        const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
-        const selfAuth = getSelfEffectiveV2Auth(server, myPk)
-        const msgPk = message.pubkey.toLowerCase()
-        if (msgPk === myPk || ownPubkeys.has(msgPk) || ownPubkeysRef.current.has(msgPk)) {
-          return !selfAuth.isMuted
-        }
-        return canActorMutateMessage(server.v2State, myPk, message.pubkey, 'delete')
+      if (!isV2Server(server)) return false
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const selfAuth = getSelfEffectiveV2Auth(server, myPk)
+      const msgPk = message.pubkey.toLowerCase()
+      if (msgPk === myPk || ownPubkeys.has(msgPk) || ownPubkeysRef.current.has(msgPk)) {
+        return !selfAuth.isMuted
       }
-      return Boolean(server.kind === 'nip29' && canModerate && server.relayUrl)
+      return canActorMutateMessage(server.v2State, myPk, message.pubkey, 'delete')
     },
-    [activeServer, canModerate, identityManager, ownPubkeys]
+    [activeServer, identityManager, ownPubkeys]
   )
 
   const editMessage = useCallback(
@@ -5173,12 +4657,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const server = joinedServersRef.current.find((s) => s.id === message.serverId)
       const chanId = message.channelId || activeChannel?.id
       if (!isV2Server(server) || !chanId) return false
-      if (!canEditMessage(message)) {
-        pushToast('warning', 'Cannot edit message', 'You do not have permission to edit this message.')
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const msgPk = message.pubkey.toLowerCase()
+      const isOwnAuthor =
+        msgPk === myPk || ownPubkeys.has(msgPk) || ownPubkeysRef.current.has(msgPk)
+      if (!isOwnAuthor || !canEditMessage(message)) {
+        pushToast('warning', 'Cannot edit message', 'You can only edit your own messages.')
         return false
       }
 
-      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const nowSec = Math.floor(Date.now() / 1000)
       const targetEpoch = message.epoch ?? server.v2Epoch ?? server.v2State.epoch
       const epEntry = getEffectiveEpochHistory(server).find((e) => e.epoch === targetEpoch)
@@ -5199,8 +4686,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
         await pool.publish(targetRelays, signed, 4500)
 
-        const msgPk = message.pubkey.toLowerCase()
-        const isModEdit = msgPk !== myPk && !ownPubkeysRef.current.has(msgPk)
         updateServerChannelMessages(
           server.id,
           chanId,
@@ -5216,7 +4701,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 mentions: extractMentions(trimmed),
                 editedAt: nowSec,
                 editedBy: myPk,
-                editedByModerator: isModEdit,
+                editedByModerator: false,
               }
             })
             return changed ? next : null
@@ -5224,32 +4709,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           { allowBackgroundPersist: true }
         )
 
-        if (isModEdit && getMemberPermissions(server.v2State, myPk, nowSec).editMessages) {
-          await publishV2StateUpdate(
-            server.id,
-            (prev, actorPk, ts) => ({
-              nextState: {
-                ...prev,
-                messageEdits: capMessageEdits({
-                  ...(prev.messageEdits ?? {}),
-                  [message.id]: { text: trimmed, editedAt: ts, editedBy: actorPk },
-                }),
-                auditLog: [
-                  ...prev.auditLog,
-                  {
-                    id: generateShortIdV2(8),
-                    at: ts,
-                    actorPubkey: actorPk,
-                    action: 'edit_message',
-                    targetPubkey: message.pubkey.toLowerCase(),
-                    detail: `Edited message in #${chanId}`,
-                  },
-                ],
-              },
-            }),
-            { silent: true }
-          )
-        }
         return true
       } catch (err) {
         pushToast('error', 'Failed to edit message', err instanceof Error ? err.message : 'Encryption error')
@@ -5261,9 +4720,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       pool,
       canEditMessage,
       identityManager,
+      ownPubkeys,
       getEffectiveEpochHistory,
       updateServerChannelMessages,
-      publishV2StateUpdate,
       pushToast,
     ]
   )
@@ -5344,37 +4803,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
       }
 
-      if (server.kind !== 'nip29' || !canModerate || !server.relayUrl) {
-        return false
-      }
-
-      try {
-        const tmpl = buildNip29DeleteEventTemplate(server.groupId || chanId, message.id)
-        const signed = await identityManager.signEvent(tmpl)
-        const res = await pool.publish([server.relayUrl], signed, 4000)
-        if (res.acceptedRelays.length === 0) {
-          pushToast('error', 'Relay did not delete message')
-          return false
-        }
-        updateServerChannelMessages(
-          server.id,
-          chanId,
-          (prev) => {
-            const next = prev.filter((m) => m.id !== message.id)
-            return next.length === prev.length ? null : next
-          },
-          { allowBackgroundPersist: true }
-        )
-        return true
-      } catch {
-        pushToast('error', 'Relay did not delete message')
-        return false
-      }
+      return false
     },
     [
       activeChannel,
       pool,
-      canModerate,
       canDeleteMessage,
       identityManager,
       getEffectiveEpochHistory,
@@ -5501,49 +4934,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         )
       }
 
-      if (target.relayUrl && target.groupId && pool) {
-        try {
-          const tmpl = buildNip29EditMetadataTemplate({
-            groupId: target.groupId,
-            name: nextName,
-            about: patch.description ?? target.description,
-            ...(patch.picture !== undefined ? { picture: nextPicture ?? '' } : {}),
-          })
-          const signed = await identityManager.signEvent(tmpl)
-          const res = await pool.publish([target.relayUrl], signed, 5000)
-          const ok = res.acceptedRelays.length > 0
-          if (ok) {
-            setJoinedServers((prev) =>
-              prev.map((s) =>
-                s.id === serverId
-                  ? {
-                      ...s,
-                      name: nextName,
-                      description:
-                        patch.description !== undefined ? patch.description.trim() : s.description,
-                      icon: nextIcon,
-                      picture: nextPicture,
-                      accentColor: patch.accentColor || s.accentColor,
-                    }
-                  : s
-              )
-            )
-            pushToast('success', 'NIP-29 group metadata updated')
-          } else {
-            pushToast(
-              'warning',
-              'Relay rejected metadata edit',
-              res.rejectedRelays[0]?.reason || 'Admin rights required'
-            )
-          }
-          return ok
-        } catch {
-          return false
-        }
-      }
       return false
     },
-    [mutateVirtualServer, publishV2StateUpdate, pool, identityManager, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, identityManager, pushToast]
   )
 
   const uploadServerIcon = useCallback(
@@ -5982,41 +5375,113 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
   const kickMember = useCallback(
     async (serverId: string, pubkey: string, reason = ''): Promise<boolean> => {
-      const pk = pubkey.trim().toLowerCase()
+      const pk = decodePubkeyInput(pubkey) ?? pubkey.trim().toLowerCase()
+      if (!pk) return false
       const target = joinedServersRef.current.find((s) => s.id === serverId)
-      if (!isV2Server(target)) return false
-      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
-      if (!canActorManageTarget(target.v2State, myPk, pk)) {
-        pushToast('warning', 'Permission denied', 'You can only kick members ranked strictly below you.')
-        return false
+      if (!target) return false
+
+      if (isV2Server(target)) {
+        const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        if (!canActorManageTarget(target.v2State, myPk, pk)) {
+          pushToast('warning', 'Permission denied', 'You can only kick members ranked strictly below you.')
+          return false
+        }
+        const res = await publishV2StateUpdate(
+          serverId,
+          (prev, actorPk, ts) => ({
+            rotate: true,
+            nextState: {
+              ...prev,
+              members: prev.members.filter((m) => m.pubkey.toLowerCase() !== pk),
+              auditLog: [
+                ...prev.auditLog,
+                {
+                  id: generateShortIdV2(8),
+                  at: ts,
+                  actorPubkey: actorPk,
+                  action: 'kick',
+                  targetPubkey: pk,
+                  detail: reason.trim()
+                    ? `Kicked (${reason.trim().slice(0, 100)}) & rotated epoch key`
+                    : 'Kicked member & rotated epoch key',
+                },
+              ],
+            },
+          }),
+          { successToast: `Kicked #${pk.slice(-4)} and rotated group key` }
+        )
+        return res.ok
       }
-      const res = await publishV2StateUpdate(
-        serverId,
-        (prev, actorPk, ts) => ({
-          rotate: true,
-          nextState: {
-            ...prev,
-            members: prev.members.filter((m) => m.pubkey.toLowerCase() !== pk),
-            auditLog: [
-              ...prev.auditLog,
-              {
-                id: generateShortIdV2(8),
-                at: ts,
-                actorPubkey: actorPk,
-                action: 'kick',
-                targetPubkey: pk,
-                detail: reason.trim()
-                  ? `Kicked (${reason.trim().slice(0, 100)}) & rotated epoch key`
-                  : 'Kicked member & rotated epoch key',
-              },
-            ],
-          },
-        }),
-        { successToast: `Kicked #${pk.slice(-4)} and rotated group key` }
-      )
-      return res.ok
+
+      if (target.kind === 'virtual' && target.protocolVersion !== 2) {
+        const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        const activePk = identityManager.getKeyMaterialForGeohash(activeGeohash).pubkey.toLowerCase()
+        const rawFounderPk = (target.founderPubkey ?? '').trim().toLowerCase()
+        const isFounder =
+          !rawFounderPk ||
+          rawFounderPk === myPk ||
+          rawFounderPk === activePk ||
+          ownPubkeys.has(rawFounderPk) ||
+          ownPubkeysRef.current.has(rawFounderPk)
+        if (!isFounder) {
+          pushToast('warning', 'Permission denied', 'Only the group founder can kick members in legacy groups.')
+          return false
+        }
+        if (pk === myPk || pk === rawFounderPk || ownPubkeys.has(pk) || ownPubkeysRef.current.has(pk)) {
+          pushToast('warning', 'Cannot kick founder', 'You cannot kick yourself from the group.')
+          return false
+        }
+        const updated: ServerSummary = {
+          ...target,
+          rev: target.rev + 1,
+          moderators: target.moderators.filter((m) => m.toLowerCase() !== pk),
+          ...(target.members
+            ? { members: target.members.filter((m) => m.toLowerCase() !== pk) }
+            : {}),
+        }
+        const nextListImmediate = joinedServersRef.current.map((s) =>
+          s.id === serverId ? updated : s
+        )
+        joinedServersRef.current = nextListImmediate
+        saveJoinedServers(nextListImmediate)
+        setJoinedServers((prev) => {
+          const nextList = prev.map((s) => (s.id === serverId ? updated : s))
+          joinedServersRef.current = nextList
+          saveJoinedServers(nextList)
+          return nextList
+        })
+        try {
+          const ok = await publishVirtualManifest(updated)
+          if (ok) {
+            pushToast('success', `Kicked #${pk.slice(-4)}`)
+          } else {
+            pushToast(
+              'warning',
+              `Kicked #${pk.slice(-4)}`,
+              'Saved locally; manifest will sync when relays reconnect.'
+            )
+          }
+          return true
+        } catch (err) {
+          pushToast(
+            'error',
+            'Failed to update group manifest',
+            err instanceof Error ? err.message : 'Signing error'
+          )
+          return false
+        }
+      }
+
+      return false
     },
-    [identityManager, publishV2StateUpdate, pushToast]
+    [
+      identityManager,
+      activeGeohash,
+      ownPubkeys,
+      publishV2StateUpdate,
+      publishVirtualManifest,
+      pushToast,
+    ]
   )
 
   const muteMember = useCallback(
@@ -6467,18 +5932,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         )
       }
 
-      if (target.relayUrl && target.groupId && pool) {
-        const tmpl = buildNip29PutUserTemplate(target.groupId, pk, ['admin'])
-        const signed = await identityManager.signEvent(tmpl)
-        const res = await pool.publish([target.relayUrl], signed, 5000)
-        const ok = res.acceptedRelays.length > 0
-        if (ok) pushToast('success', 'Promoted admin on NIP-29 relay')
-        else pushToast('error', 'Relay rejected admin promotion', res.rejectedRelays[0]?.reason)
-        return ok
-      }
       return false
     },
-    [mutateVirtualServer, assignMemberRole, addMemberDirect, pool, identityManager, pushToast]
+    [mutateVirtualServer, assignMemberRole, addMemberDirect, pushToast]
   )
 
   const removeModerator = useCallback(
@@ -6502,17 +5958,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         )
       }
 
-      if (target.relayUrl && target.groupId && pool) {
-        const tmpl = buildNip29PutUserTemplate(target.groupId, pk, [])
-        const signed = await identityManager.signEvent(tmpl)
-        const res = await pool.publish([target.relayUrl], signed, 5000)
-        const ok = res.acceptedRelays.length > 0
-        if (ok) pushToast('info', 'Demoted NIP-29 admin')
-        return ok
-      }
       return false
     },
-    [mutateVirtualServer, assignMemberRole, pool, identityManager, pushToast]
+    [mutateVirtualServer, assignMemberRole]
   )
 
   const banMember = useCallback(
@@ -6593,18 +6041,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         return ok
       }
 
-      if (target.relayUrl && target.groupId && pool) {
-        const tmpl = buildNip29RemoveUserTemplate(target.groupId, pk, reason)
-        const signed = await identityManager.signEvent(tmpl)
-        const res = await pool.publish([target.relayUrl], signed, 5000)
-        const ok = res.acceptedRelays.length > 0
-        if (ok) pushToast('info', `Removed #${pk.slice(-6)} from NIP-29 group`)
-        else pushToast('error', 'Relay rejected remove-user', res.rejectedRelays[0]?.reason)
-        return ok
-      }
       return false
     },
-    [mutateVirtualServer, publishV2StateUpdate, recomputeServerUnreads, pool, identityManager, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, recomputeServerUnreads, pushToast]
   )
 
   const unbanMember = useCallback(
@@ -6654,15 +6093,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         )
       }
 
-      if (target.relayUrl && target.groupId && pool) {
-        const tmpl = buildNip29PutUserTemplate(target.groupId, pk, [])
-        const signed = await identityManager.signEvent(tmpl)
-        const res = await pool.publish([target.relayUrl], signed, 5000)
-        return res.acceptedRelays.length > 0
-      }
       return false
     },
-    [mutateVirtualServer, publishV2StateUpdate, pool, identityManager]
+    [mutateVirtualServer, publishV2StateUpdate]
   )
 
   const reorderJoinedServers = useCallback((fromIndex: number, toIndex: number) => {
@@ -6689,11 +6122,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
   const applySyncedJoinedServers = useCallback(
     (incomingServers: ServerSummary[]) => {
+      const supportedIncoming = incomingServers.filter(isSupportedEncryptedGroup)
       const prevMap = new Map<string, ServerSummary>()
       for (const s of joinedServersRef.current) {
-        prevMap.set(s.id, s)
+        if (isSupportedEncryptedGroup(s)) {
+          prevMap.set(s.id, s)
+        }
       }
-      const nextIds = new Set(incomingServers.map((s) => s.id))
+      const nextIds = new Set(supportedIncoming.map((s) => s.id))
 
       // Clean up cached messages & unread items for servers left on another device
       for (const prevServer of joinedServersRef.current) {
@@ -6705,7 +6141,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
       }
 
-      const merged = incomingServers.map((incoming) => {
+      const merged = supportedIncoming.map((incoming) => {
         const existing = prevMap.get(incoming.id)
         if (!existing) {
           return {
@@ -6818,15 +6254,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             const existing = prevById.get(inc.id)
             if (!existing) {
               toAdd.push(inc)
-            } else if (inc.editedAt && inc.editedAt > (existing.editedAt ?? 0)) {
+            } else if (
+              inc.editedAt &&
+              inc.editedAt > (existing.editedAt ?? 0) &&
+              (!inc.editedBy || inc.editedBy.toLowerCase() === existing.pubkey.toLowerCase())
+            ) {
               editedUpdates.set(inc.id, {
                 ...existing,
                 content: inc.content,
                 isEmote: isEmoteContent(inc.content),
                 mentions: extractMentions(inc.content),
                 editedAt: inc.editedAt,
-                editedBy: inc.editedBy,
-                editedByModerator: inc.editedByModerator,
+                editedBy: inc.editedBy ?? existing.pubkey,
+                editedByModerator: false,
                 ...(inc.roleBadge ? { roleBadge: inc.roleBadge } : {}),
                 ...(inc.epoch !== undefined ? { epoch: inc.epoch } : {}),
               })
@@ -6862,8 +6302,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     inFlightSendCountRef.current = 0
     setSending(false)
     replyingToRef.current = null
-    exploreUnsubRef.current?.()
-    exploreUnsubRef.current = null
     bgSeenIdsRef.current.clear()
     serverUnreadItemsRef.current.clear()
     serverSubGenRef.current += 1
@@ -6872,9 +6310,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     setServerMessagesState({ key: '', items: [] })
     setReplyingTo(null)
     setPendingInvite(null)
-    setExploredGroups([])
-    setExploringRelay(false)
-    setExploreError(null)
   }, [revokeAllOptimisticVoiceUrls])
 
   const totalServerUnread = useMemo(
@@ -6925,11 +6360,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       getServerMentionCount,
       pendingInvite,
       clearPendingInvite,
-      nip29Presets: [...DEFAULT_NIP29_RELAYS],
-      exploredRelayUrl,
-      exploredGroups,
-      exploringRelay,
-      exploreError,
+      nip29Presets: EMPTY_NIP29_PRESETS,
+      exploredRelayUrl: '',
+      exploredGroups: EMPTY_NIP29_GROUPS,
+      exploringRelay: false,
+      exploreError: null,
       exploreNip29Relay,
       selectServer,
       selectChannel,
@@ -6997,10 +6432,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       getServerMentionCount,
       pendingInvite,
       clearPendingInvite,
-      exploredRelayUrl,
-      exploredGroups,
-      exploringRelay,
-      exploreError,
       exploreNip29Relay,
       selectServer,
       selectChannel,

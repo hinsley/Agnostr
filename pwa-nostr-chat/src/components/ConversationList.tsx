@@ -14,7 +14,6 @@ import {
   Hash,
   Link2,
   Loader2,
-  Lock,
   LogOut,
   Mail,
   Map as MapIcon,
@@ -181,7 +180,6 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   const [channelNameDraft, setChannelNameDraft] = useState('')
   const [creatingChannel, setCreatingChannel] = useState(false)
   const [joiningVoiceServerId, setJoiningVoiceServerId] = useState<string | null>(null)
-  const [joiningNip29ServerId, setJoiningNip29ServerId] = useState<string | null>(null)
   const [dragPinIndex, setDragPinIndex] = useState<number | null>(null)
   const [dropPinTarget, setDropPinTarget] = useState<{
     index: number
@@ -736,7 +734,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       items.push({
         id: `srv-open-ch-${server.id}-${channel.id}`,
         label: `Open #${channel.name}`,
-        icon: server.encrypted ? <Lock size={15} /> : <Hash size={15} />,
+        icon: <Hash size={15} />,
         onSelect: () => {
           onPlaySound?.('click')
           onSelectServerChannel(server.id, channel.id)
@@ -748,7 +746,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       items.push({
         id: `srv-open-${server.id}`,
         label: `Open #${targetCh.name}`,
-        icon: server.encrypted ? <Lock size={15} /> : <Hash size={15} />,
+        icon: <Hash size={15} />,
         onSelect: () => {
           onPlaySound?.('click')
           onSelectServerChannel(server.id, targetCh.id)
@@ -776,7 +774,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             onShowQr({
               kind: 'server',
               title: server.name,
-              subtitle: server.encrypted ? 'Encrypted Group Invite' : 'Group Invite',
+              subtitle: 'Group Invite',
               url: invite.url,
               codeLabel: 'Invite Code',
               codeValue: invite.code,
@@ -874,7 +872,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             onShowQr({
               kind: 'server',
               title: server.name,
-              subtitle: server.encrypted ? 'Encrypted Group Invite' : 'Group Invite',
+              subtitle: 'Group Invite',
               url: invite.url,
               codeLabel: 'Invite Code',
               codeValue: invite.code,
@@ -988,17 +986,6 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       }
     } finally {
       setJoiningVoiceServerId(null)
-    }
-  }
-
-  const handleJoinNip29 = async (server: ServerSummary) => {
-    if (!server.relayUrl || !server.groupId || joiningNip29ServerId) return
-    setJoiningNip29ServerId(server.id)
-    try {
-      await engine.servers.joinNip29Group(server.relayUrl, server.groupId)
-      onPlaySound?.('tune')
-    } finally {
-      setJoiningNip29ServerId(null)
     }
   }
 
@@ -1152,18 +1139,18 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 }}
               >
                 <Plus size={14} />
-                <span>Create or Join</span>
+                <span>Create Group</span>
               </button>
               <button
                 type="button"
                 className="ag-srv-empty-ghost"
                 onClick={() => {
                   onPlaySound?.('click')
-                  onOpenServerHub('explore')
+                  onOpenServerHub('join')
                 }}
               >
-                <Compass size={14} />
-                <span>Browse</span>
+                <Link2 size={14} />
+                <span>Join Group</span>
               </button>
             </div>
           </div>
@@ -1224,33 +1211,12 @@ export const ConversationList: React.FC<ConversationListProps> = ({
           aria-label={`${server.name} menu`}
         >
           <span className="ag-srv-pane-head-left truncate">
-            {server.encrypted ? (
-              <Lock size={13} className="ag-srv-pane-kind dm" aria-hidden="true" />
-            ) : (
-              <Globe size={13} className="ag-srv-pane-kind" aria-hidden="true" />
-            )}
             <span className="ag-srv-pane-name truncate">{server.name}</span>
           </span>
           <ChevronDown size={15} className="ag-srv-pane-caret" aria-hidden="true" />
         </button>
 
         <div className="ag-srv-pane-scroll">
-          {server.kind === 'nip29' && server.isJoinedMember === false && (
-            <button
-              type="button"
-              className="ag-srv-join-community-btn"
-              onClick={() => void handleJoinNip29(server)}
-              disabled={joiningNip29ServerId === server.id}
-            >
-              {joiningNip29ServerId === server.id ? (
-                <Loader2 size={13} className="ag-spin" />
-              ) : (
-                <UserPlus size={13} />
-              )}
-              <span>{joiningNip29ServerId === server.id ? 'Joining…' : 'Join Group'}</span>
-            </button>
-          )}
-
           {/* TEXT CHANNELS Category */}
           <section className="ag-srv-pane-section" aria-label="Text channels">
             <div className="ag-srv-pane-cat">
@@ -1299,11 +1265,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     onContextMenu={(e) => openServerContextMenu(e, server, ch)}
                   >
                     <span className="ag-srv-ch-left truncate">
-                      {server.encrypted ? (
-                        <Lock size={13} className="ag-srv-ch-icon dm" />
-                      ) : (
-                        <Hash size={14} className="ag-srv-ch-icon" />
-                      )}
+                      <Hash size={13} className="ag-srv-ch-icon" />
                       <span className="truncate">{ch.name}</span>
                     </span>
                     {chMentions > 0 ? (

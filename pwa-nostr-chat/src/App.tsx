@@ -2583,7 +2583,7 @@ export function App() {
         } else {
           const lines = [
             `# ${activeServer.name} — #${activeChannel.name}`,
-            `Exported ${new Date().toISOString()} (${activeServer.kind === 'nip29' ? 'Hosted Group' : activeServer.encrypted ? 'Private Encrypted Group' : 'Public Group'})`,
+            `Exported ${new Date().toISOString()} (Group)`,
             '',
             ...engine.servers.messages.map((m) => {
               const ts = new Date(m.createdAt * 1000).toISOString()

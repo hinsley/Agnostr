@@ -61,7 +61,6 @@ export const ALL_GROUP_PERMISSION_KEYS: readonly GroupPermissionKey[] = [
   'sendMessages',
   'react',
   'invite',
-  'editMessages',
   'deleteMessages',
   'muteMembers',
   'kickBan',
@@ -75,7 +74,6 @@ export const EMPTY_GROUP_PERMISSIONS: Readonly<GroupPermissionSet> = {
   sendMessages: false,
   react: false,
   invite: false,
-  editMessages: false,
   deleteMessages: false,
   muteMembers: false,
   kickBan: false,
@@ -89,7 +87,6 @@ export const ALL_GROUP_PERMISSIONS: Readonly<GroupPermissionSet> = {
   sendMessages: true,
   react: true,
   invite: true,
-  editMessages: true,
   deleteMessages: true,
   muteMembers: true,
   kickBan: true,
@@ -561,7 +558,6 @@ export function normalizePermissionSetV2(
     sendMessages: Boolean(raw?.sendMessages),
     react: Boolean(raw?.react),
     invite: Boolean(raw?.invite),
-    editMessages: Boolean(raw?.editMessages),
     deleteMessages: Boolean(raw?.deleteMessages),
     muteMembers: Boolean(raw?.muteMembers),
     kickBan: Boolean(raw?.kickBan),
@@ -600,7 +596,6 @@ export function createDefaultRolesV2(): GroupRoleDefinition[] {
         sendMessages: true,
         react: true,
         invite: true,
-        editMessages: true,
         deleteMessages: true,
         muteMembers: true,
         kickBan: true,
@@ -765,7 +760,20 @@ export function canActorMutateMessage(
   const actor = normalizePubkey(actorPubkey)
   const author = normalizePubkey(targetAuthorPubkey)
   if (!actor || !author) return false
+  if (state.bannedPubkeys.some((b) => b.toLowerCase() === actor)) return false
+
   const founder = state.founderPubkey.toLowerCase()
+
+  // Message editing is strictly author-only — never allow editing someone else's message,
+  // even for founder, admins, or moderators.
+  if (op === 'edit') {
+    if (actor !== author) return false
+    if (actor === founder) return true
+    const actorRole = getMemberEffectiveRole(state, actor)
+    if (!actorRole) return false
+    return !isMemberMuted(state, actor, nowSec)
+  }
+
   if (actor === founder) return true
 
   const actorRole = getMemberEffectiveRole(state, actor)
@@ -776,8 +784,7 @@ export function canActorMutateMessage(
   }
 
   const perms = getMemberPermissions(state, actor, nowSec)
-  const hasPerm = op === 'edit' ? perms.editMessages : perms.deleteMessages
-  if (!hasPerm) return false
+  if (!perms.deleteMessages) return false
   return canActorManageTarget(state, actor, author)
 }
 
@@ -1434,8 +1441,8 @@ export function validateStateTransition(
       prevRec.editedAt !== editRec.editedAt ||
       prevRec.editedBy !== editRec.editedBy
     ) {
-      if (!actorPerms.editMessages) {
-        return { ok: false, reason: 'Actor lacks editMessages permission for state edits.' }
+      if (editRec.editedBy.toLowerCase() !== actor) {
+        return { ok: false, reason: 'Only the original author can edit their own messages.' }
       }
     }
   }
@@ -2393,11 +2400,15 @@ export async function parseV2ChatEvent(
   if (p.v !== 2 || (p.op !== undefined && p.op !== 'msg')) return null
   if (p.epoch !== matchedEpoch.epoch || typeof p.text !== 'string') return null
 
-  const canonicalEdit = state.messageEdits?.[event.id]
+  const rawCanonicalEdit = state.messageEdits?.[event.id]
+  const canonicalEdit =
+    rawCanonicalEdit && rawCanonicalEdit.editedBy.toLowerCase() === pubkey
+      ? rawCanonicalEdit
+      : undefined
   const text = canonicalEdit ? canonicalEdit.text : p.text
   const editedBy = canonicalEdit?.editedBy
   const editedAt = canonicalEdit?.editedAt
-  const editedByModerator = Boolean(editedBy && editedBy.toLowerCase() !== pubkey)
+  const editedByModerator = false
 
   const nickname = typeof p.nickname === 'string' && p.nickname.trim() ? p.nickname.trim() : `anon${pubkey.slice(-4)}`
   const role = getMemberEffectiveRole(state, pubkey)

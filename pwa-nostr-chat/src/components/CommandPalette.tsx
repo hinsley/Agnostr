@@ -16,7 +16,6 @@ import {
   Landmark,
   Languages,
   Link2,
-  Lock,
   Mail,
   Map as MapIcon,
   MessageCircle,
@@ -544,27 +543,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       })
     }
 
-    // Joined Servers & Channels
+    // Joined Groups & Channels
     for (const srv of engine.servers.joinedServers) {
       for (const chan of srv.channels) {
         list.push({
           id: `srv-${srv.id}-${chan.id}`,
           group: 'Groups & Channels',
           title: `${srv.name} › #${chan.name}`,
-          subtitle:
-            chan.topic ||
-            (srv.kind === 'nip29'
-              ? srv.relayUrl?.replace(/^wss?:\/\//i, '') ?? 'Hosted group'
-              : srv.encrypted
-                ? 'Private encrypted group'
-                : 'Public group'),
-          keywords: `group server channel ${srv.name} ${chan.name} #${chan.name} ${srv.kind} ${srv.encrypted ? 'e2ee encrypted private' : 'public'}`,
-          badge: srv.kind === 'nip29' ? 'HOSTED' : srv.encrypted ? 'PRIVATE' : undefined,
-          icon: srv.encrypted ? (
-            <Lock size={15} style={{ color: 'var(--dm-accent)' }} />
-          ) : (
-            <Server size={15} />
-          ),
+          subtitle: chan.topic || 'Group',
+          keywords: `group server channel ${srv.name} ${chan.name} #${chan.name}`,
+          icon: <Hash size={15} />,
           run: () => {
             if (onSelectServerChannel) {
               onSelectServerChannel(srv.id, chan.id)
@@ -918,24 +906,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-create-join-server',
         group: 'Actions',
         title: 'New or Join Group',
-        subtitle: 'Create a private encrypted group or join with an invite link',
-        keywords: 'create join group server new invite e2ee private public',
+        subtitle: 'Create a group or join with an invite link',
+        keywords: 'create join group server new invite',
         icon: <Plus size={15} />,
         run: () => {
           onClose()
           onOpenServerHub?.('create')
-        },
-      },
-      {
-        id: 'act-browse-nip29',
-        group: 'Actions',
-        title: 'Browse Groups',
-        subtitle: 'Explore public relay groups',
-        keywords: 'browse explore nip29 communities groups relays servers',
-        icon: <Server size={15} />,
-        run: () => {
-          onClose()
-          onOpenServerHub?.('explore')
         },
       },
       {
@@ -1477,11 +1453,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                               ? 'danger'
                               : entry.badge === 'OFF'
                                 ? 'muted'
-                                : entry.badge === 'PRIVATE'
-                                  ? 'dm'
-                                  : entry.badge === 'HOSTED'
-                                    ? 'mesh'
-                                    : 'accent'
+                                : 'accent'
                         }`}
                       >
                         {entry.badge}

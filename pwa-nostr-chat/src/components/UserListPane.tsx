@@ -634,32 +634,30 @@ export function UserListPane({
           })
         }
 
-        if (isV2 && outranks && servers.myPermissions.kickBan) {
-          items.push({
-            id: 'kick',
-            label: 'Kick from Group',
-            icon: <UserMinus size={14} />,
-            danger: true,
-            dividerBefore: markModDivider(),
-            onSelect: () => {
-              onPlaySound?.('click')
-              void servers.kickMember(activeServer.id, item.pubkey)
-            },
-          })
-        }
-
         if ((isV2 ? servers.myPermissions.kickBan && outranks : servers.canModerate)) {
-          items.push({
-            id: 'ban',
-            label: 'Ban from Group',
-            icon: <Ban size={14} />,
-            danger: true,
-            dividerBefore: markModDivider(),
-            onSelect: () => {
-              onPlaySound?.('click')
-              void servers.banMember(activeServer.id, item.pubkey)
+          items.push(
+            {
+              id: 'kick',
+              label: 'Kick',
+              icon: <UserMinus size={14} />,
+              danger: true,
+              dividerBefore: markModDivider(),
+              onSelect: () => {
+                onPlaySound?.('click')
+                void servers.kickMember(activeServer.id, item.pubkey)
+              },
             },
-          })
+            {
+              id: 'ban',
+              label: 'Ban',
+              icon: <Ban size={14} />,
+              danger: true,
+              onSelect: () => {
+                onPlaySound?.('click')
+                void servers.banMember(activeServer.id, item.pubkey)
+              },
+            }
+          )
         }
       }
     }

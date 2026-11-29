@@ -17,7 +17,6 @@ export type GroupPermissionKey =
   | 'sendMessages'
   | 'react'
   | 'invite'
-  | 'editMessages'
   | 'deleteMessages'
   | 'muteMembers'
   | 'kickBan'

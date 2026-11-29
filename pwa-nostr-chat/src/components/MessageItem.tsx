@@ -259,7 +259,6 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     roleBadge,
     v2MemberModeration,
     editedAt,
-    editedByModerator = false,
     onRetrySend,
     onDiscardFailed,
     onInspectAuthor,
@@ -952,7 +951,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
         targetItems.push(
           {
             id: 'v2-kick-member',
-            label: 'Kick from Group',
+            label: 'Kick',
             icon: <UserMinus size={15} />,
             danger: true,
             dividerBefore: markModDivider(),
@@ -960,7 +959,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           },
           {
             id: 'v2-ban-member',
-            label: 'Ban from Group',
+            label: 'Ban',
             icon: <Ban size={15} />,
             danger: true,
             onSelect: onBan,
@@ -1557,7 +1556,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                   className="ag-msg-edited"
                   title={`Edited ${formatFullTimestamp(editedAt)}`}
                 >
-                  {editedByModerator ? '(edited by mod)' : '(edited)'}
+                  (edited)
                 </span>
               )}
 
@@ -1701,7 +1700,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                     className="ag-msg-edited ag-msg-edited-grouped"
                     title={`Edited ${formatFullTimestamp(editedAt)}`}
                   >
-                    {editedByModerator ? '(edited by mod)' : '(edited)'}
+                    (edited)
                   </span>
                 )}
 

@@ -3,27 +3,19 @@ import type { ChangeEvent, CSSProperties, FormEvent } from 'react'
 import {
   Camera,
   Check,
-  Compass,
-  Globe,
   Hash,
   Link2,
   Loader2,
-  Lock,
   Plus,
   QrCode,
-  RefreshCw,
-  Search,
-  Server,
   ShieldAlert,
   Sparkles,
   Trash2,
   Upload,
-  Users,
   X,
 } from 'lucide-react'
 import type { AgnostrEngine } from '../types/protocol.ts'
 import type {
-  Nip29GroupMeta,
   ServerInvite,
   ServersEngine,
   ServerSummary,
@@ -39,7 +31,7 @@ import { AvatarImg } from './AvatarImg.tsx'
 import { IconCropModal } from './IconCropModal.tsx'
 import type { QrShareTarget } from './QrShareModal.tsx'
 
-export type ServerHubTab = 'create' | 'join' | 'explore'
+export type ServerHubTab = 'create' | 'join'
 
 export interface ServerHubModalProps {
   open: boolean
@@ -53,8 +45,6 @@ export interface ServerHubModalProps {
   onOpenScanner?: () => void
 }
 
-type CreateKindMode = 'virtual-public' | 'virtual-e2ee' | 'nip29'
-
 const ACCENT_CHOICES = [
   { id: 'blue', hex: '#3B82F6', label: 'Cobalt' },
   { id: 'indigo', hex: '#6366F1', label: 'Indigo' },
@@ -63,10 +53,6 @@ const ACCENT_CHOICES = [
   { id: 'amber', hex: '#F59E0B', label: 'Amber' },
   { id: 'rose', hex: '#FB7185', label: 'Coral' },
 ] as const
-
-function stripWs(url: string): string {
-  return url.replace(/^wss?:\/\//i, '').replace(/\/+$/, '')
-}
 
 function readVerifiedCachedPicture(pubkey: string | undefined): string | undefined {
   if (!pubkey || typeof localStorage === 'undefined') return undefined
@@ -106,7 +92,6 @@ export function ServerHubModal({
   const [tab, setTab] = useState<ServerHubTab>(initialTab)
 
   // Create Group state
-  const [createMode, setCreateMode] = useState<CreateKindMode>('virtual-e2ee')
   const [nameDraft, setNameDraft] = useState('')
   const [descDraft, setDescDraft] = useState('')
   const [specifierDraft, setSpecifierDraft] = useState('')
@@ -120,9 +105,6 @@ export function ServerHubModal({
   const pendingIconUrlRef = useRef<string | null>(null)
   const [channelsDraft, setChannelsDraft] = useState<string[]>(['general', 'off-topic'])
   const [newChannelDraft, setNewChannelDraft] = useState('')
-  const [nip29CreateRelay, setNip29CreateRelay] = useState('')
-  const [nip29Private, setNip29Private] = useState(false)
-  const [nip29Closed, setNip29Closed] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
 
   const setPendingIcon = useCallback((blob: Blob | null) => {
@@ -155,16 +137,6 @@ export function ServerHubModal({
   const [joiningInvite, setJoiningInvite] = useState(false)
   const [joinError, setJoinError] = useState<string | null>(null)
 
-  // Explore NIP-29 state
-  const [customExploreRelay, setCustomExploreRelay] = useState('')
-  const [exploreQuery, setExploreQuery] = useState('')
-  const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null)
-
-  const createSupportedPresets = useMemo(
-    () => servers.nip29Presets.filter((p) => p.supportsCreate),
-    [servers.nip29Presets],
-  )
-
   // Sync tab & pending invite on open
   useEffect(() => {
     if (!open) return
@@ -176,29 +148,6 @@ export function ServerHubModal({
       setTab(initialTab)
     }
   }, [open, initialTab, servers.pendingInvite])
-
-  // Default NIP-29 creation relay
-  useEffect(() => {
-    if (!nip29CreateRelay) {
-      const fallback = createSupportedPresets[0]?.url ?? servers.nip29Presets[0]?.url
-      if (fallback) setNip29CreateRelay(fallback)
-    }
-  }, [nip29CreateRelay, createSupportedPresets, servers.nip29Presets])
-
-  // Auto-load Explore relay when switching to Explore tab
-  useEffect(() => {
-    if (!open || tab !== 'explore') return
-    if (servers.exploredGroups.length === 0 && !servers.exploringRelay && !servers.exploreError) {
-      const target = servers.exploredRelayUrl || servers.nip29Presets[0]?.url
-      if (target) {
-        void servers.exploreNip29Relay(target)
-      }
-    }
-  }, [
-    open,
-    tab,
-    servers,
-  ])
 
   // Escape key closes modal
   useEffect(() => {
@@ -234,27 +183,6 @@ export function ServerHubModal({
     if (!inviterPubkey) return undefined
     return engine?.getProfilePicture(inviterPubkey) ?? readVerifiedCachedPicture(inviterPubkey)
   }, [engine, inviterPubkey])
-
-  const joinedKeySet = useMemo(() => {
-    const set = new Set<string>()
-    for (const s of servers.joinedServers) {
-      if (s.kind === 'nip29' && s.relayUrl && s.groupId) {
-        set.add(`${s.relayUrl}::${s.groupId}`)
-      }
-    }
-    return set
-  }, [servers.joinedServers])
-
-  const filteredExploredGroups = useMemo(() => {
-    const q = exploreQuery.trim().toLowerCase()
-    if (!q) return servers.exploredGroups
-    return servers.exploredGroups.filter(
-      (g) =>
-        g.name.toLowerCase().includes(q) ||
-        g.about.toLowerCase().includes(q) ||
-        g.groupId.toLowerCase().includes(q),
-    )
-  }, [servers.exploredGroups, exploreQuery])
 
   if (!open) return null
 
@@ -299,53 +227,12 @@ export function ServerHubModal({
     setCreateError(null)
     const cleanSpecifier = sanitizeGroupSpecifier(specifierDraft)
 
-    if (createMode === 'nip29') {
-      const relay = nip29CreateRelay.trim()
-      if (!relay || !/^wss?:\/\//i.test(relay)) {
-        setCreateError('Enter a valid wss:// relay URL')
-        return
-      }
-      const created = await servers.createNip29Group({
-        relayUrl: relay,
-        name: cleanName,
-        about: descDraft.trim() || undefined,
-        icon: cleanSpecifier || undefined,
-        accentColor: accentDraft,
-        isPrivate: nip29Private,
-        isClosed: nip29Closed,
-      })
-      if (created) {
-        let finalServer = created
-        if (pendingIconBlob) {
-          setUploadingPendingIcon(true)
-          try {
-            const uploadRes = await servers.uploadServerIcon(created.id, pendingIconBlob)
-            if (uploadRes.ok && uploadRes.pictureUrl) {
-              finalServer = { ...created, picture: uploadRes.pictureUrl }
-            }
-          } finally {
-            setUploadingPendingIcon(false)
-          }
-        }
-        onPlaySound?.('tune')
-        setNameDraft('')
-        setDescDraft('')
-        setSpecifierDraft('')
-        setPendingIcon(null)
-        onJoinedServer?.(finalServer)
-        onClose()
-      } else {
-        setCreateError('Relay did not accept group creation. Try another relay.')
-      }
-      return
-    }
-
     const created = await servers.createVirtualServer({
       name: cleanName,
       description: descDraft.trim() || undefined,
       icon: cleanSpecifier || undefined,
       accentColor: accentDraft,
-      encrypted: createMode === 'virtual-e2ee',
+      encrypted: true,
       channels: channelsDraft,
     })
 
@@ -370,14 +257,14 @@ export function ServerHubModal({
       onJoinedServer?.(finalServer)
       onClose()
     } else {
-      setCreateError('Failed to publish group manifest. Check relay connectivity.')
+      setCreateError('Failed to create group. Check relay connectivity.')
     }
   }
 
   const handleJoinInviteSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!parsedInvite) {
-      setJoinError('Paste a valid #invite= link, ag2… / ag1… invite code, or wss://relay\'groupId')
+      setJoinError('Paste a valid group invite link (#invite=ag2… / #invite=ag1…) or code')
       return
     }
     setJoinError(null)
@@ -398,40 +285,6 @@ export function ServerHubModal({
     }
   }
 
-  const handleExploreCustomRelay = (e: FormEvent) => {
-    e.preventDefault()
-    const raw = customExploreRelay.trim()
-    if (!raw) return
-    const normalized = /^wss?:\/\//i.test(raw) ? raw : `wss://${raw}`
-    onPlaySound?.('click')
-    void servers.exploreNip29Relay(normalized)
-  }
-
-  const handleJoinExploredGroup = async (group: Nip29GroupMeta) => {
-    const existing = servers.joinedServers.find(
-      (s) => s.kind === 'nip29' && s.relayUrl === group.relayUrl && s.groupId === group.groupId,
-    )
-    if (existing) {
-      servers.selectServer(existing.id)
-      onPlaySound?.('click')
-      onJoinedServer?.(existing)
-      onClose()
-      return
-    }
-
-    setJoiningGroupId(group.groupId)
-    try {
-      const joined = await servers.joinNip29Group(group.relayUrl, group.groupId, group)
-      if (joined) {
-        onPlaySound?.('tune')
-        onJoinedServer?.(joined)
-        onClose()
-      }
-    } finally {
-      setJoiningGroupId(null)
-    }
-  }
-
   return (
     <div className="ag-modal-backdrop" onClick={handleDismiss} role="presentation">
       <div
@@ -448,7 +301,7 @@ export function ServerHubModal({
               Groups
             </h2>
             <p className="ag-srv-modal-sub">
-              Create, join, or browse groups.
+              Create or join a group.
             </p>
           </div>
           <button
@@ -461,7 +314,7 @@ export function ServerHubModal({
           </button>
         </div>
 
-        {/* 3 Primary Tabs */}
+        {/* Primary Tabs */}
         <div className="ag-segmented ag-srv-hub-tabs" role="tablist" aria-label="Groups hub sections">
           <button
             type="button"
@@ -487,99 +340,15 @@ export function ServerHubModal({
             }}
           >
             <Link2 size={12} />
-            <span>Join via Invite</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'explore'}
-            className={tab === 'explore' ? 'active' : ''}
-            onClick={() => {
-              onPlaySound?.('click')
-              setTab('explore')
-            }}
-          >
-            <Compass size={12} />
-            <span>Explore</span>
+            <span>Join Group</span>
           </button>
         </div>
 
         {/* Scrollable Body */}
         <div className="ag-srv-modal-body">
-          {/* TAB 1: CREATE SERVER */}
+          {/* TAB 1: CREATE GROUP */}
           {tab === 'create' && (
             <form className="ag-srv-form" onSubmit={(e) => void handleCreateSubmit(e)}>
-              {/* Mode Selector */}
-              <div className="ag-srv-mode-grid" role="group" aria-label="Group type">
-                <button
-                  type="button"
-                  aria-pressed={createMode === 'virtual-e2ee'}
-                  className={`ag-srv-mode-card ${createMode === 'virtual-e2ee' ? 'active e2ee' : ''}`}
-                  title="v2 E2EE secure group with rotating epoch keys, custom roles & revocable invites"
-                  onClick={() => {
-                    setCreateMode('virtual-e2ee')
-                    setAccentDraft('#8B5CF6')
-                  }}
-                >
-                  <div className="ag-srv-mode-top">
-                    <Lock size={14} />
-                    <span>Private</span>
-                  </div>
-                  <div className="ag-srv-mode-sub">
-                    <span className="ag-srv-mode-desc">v2 E2EE</span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  aria-pressed={createMode === 'virtual-public'}
-                  className={`ag-srv-mode-card ${createMode === 'virtual-public' ? 'active' : ''}`}
-                  title="Open public group"
-                  onClick={() => {
-                    setCreateMode('virtual-public')
-                    setAccentDraft('#3B82F6')
-                  }}
-                >
-                  <div className="ag-srv-mode-top">
-                    <Globe size={14} />
-                    <span>Public</span>
-                  </div>
-                  <div className="ag-srv-mode-sub">
-                    <span className="ag-srv-mode-desc">Open chat</span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  aria-pressed={createMode === 'nip29'}
-                  className={`ag-srv-mode-card ${createMode === 'nip29' ? 'active nip29' : ''}`}
-                  title="Relay-hosted moderated group"
-                  onClick={() => {
-                    setCreateMode('nip29')
-                    setAccentDraft('#38BDF8')
-                  }}
-                >
-                  <div className="ag-srv-mode-top">
-                    <Server size={14} />
-                    <span>Hosted</span>
-                  </div>
-                  <div className="ag-srv-mode-sub">
-                    <span className="ag-srv-mode-desc">Moderated</span>
-                  </div>
-                </button>
-              </div>
-
-              {createMode === 'virtual-e2ee' && (
-                <div className="ag-srv-v2-callout" role="note">
-                  <Lock size={13} aria-hidden="true" />
-                  <span>
-                    <strong>v2 E2EE Secure Group:</strong> Automatic epoch key rotation, encrypted
-                    group metadata, custom roles &amp; moderation, and instant revocable invite
-                    links.
-                  </span>
-                </div>
-              )}
-
               {/* Name & Description */}
               <div className="ag-srv-field-row">
                 <div>
@@ -591,13 +360,7 @@ export function ServerHubModal({
                     type="text"
                     maxLength={48}
                     className="ag-input"
-                    placeholder={
-                      createMode === 'virtual-e2ee'
-                        ? 'Field Ops Cell'
-                        : createMode === 'nip29'
-                          ? 'Mesh Builders'
-                          : 'Bay Area Bitchat'
-                    }
+                    placeholder="Field Ops"
                     value={nameDraft}
                     onChange={(e) => {
                       setNameDraft(e.target.value)
@@ -723,106 +486,55 @@ export function ServerHubModal({
                 </div>
               </div>
 
-              {/* Virtual Server Channels Editor */}
-              {createMode !== 'nip29' ? (
-                <div>
-                  <span className="ag-field-label">Initial Channels</span>
-                  <div className="ag-channel-chips">
-                    {channelsDraft.map((ch) => (
-                      <span key={ch} className="ag-srv-edit-chip mono">
-                        <Hash size={10} />
-                        <span>{ch}</span>
-                        {ch !== 'general' && (
-                          <button
-                            type="button"
-                            className="ag-srv-chip-rm"
-                            onClick={() =>
-                              setChannelsDraft((prev) => prev.filter((item) => item !== ch))
-                            }
-                            aria-label={`Remove #${ch}`}
-                          >
-                            <X size={10} />
-                          </button>
-                        )}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="ag-jump-form" style={{ marginTop: '0.38rem' }}>
-                    <input
-                      type="text"
-                      className="ag-input mono"
-                      placeholder="Add #channel (e.g. alerts)"
-                      maxLength={24}
-                      value={newChannelDraft}
-                      onChange={(e) => setNewChannelDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          handleAddInitialChannel()
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="ag-btn ag-btn-secondary"
-                      onClick={handleAddInitialChannel}
-                      disabled={!newChannelDraft.trim()}
-                    >
-                      <Plus size={13} />
-                      <span>Add</span>
-                    </button>
-                  </div>
+              {/* Group Channels Editor */}
+              <div>
+                <span className="ag-field-label">Initial Channels</span>
+                <div className="ag-channel-chips">
+                  {channelsDraft.map((ch) => (
+                    <span key={ch} className="ag-srv-edit-chip mono">
+                      <Hash size={10} />
+                      <span>{ch}</span>
+                      {ch !== 'general' && (
+                        <button
+                          type="button"
+                          className="ag-srv-chip-rm"
+                          onClick={() =>
+                            setChannelsDraft((prev) => prev.filter((item) => item !== ch))
+                          }
+                          aria-label={`Remove #${ch}`}
+                        >
+                          <X size={10} />
+                        </button>
+                      )}
+                    </span>
+                  ))}
                 </div>
-              ) : (
-                <div className="ag-srv-nip29-create-box">
-                  <label className="ag-field-label" htmlFor="ag-nip29-create-relay">
-                    Host Relay
-                  </label>
-                  <div className="ag-srv-preset-pills">
-                    {servers.nip29Presets.map((preset) => (
-                      <button
-                        key={preset.url}
-                        type="button"
-                        className={`ag-city-chip ${nip29CreateRelay === preset.url ? 'active' : ''}`}
-                        onClick={() => setNip29CreateRelay(preset.url)}
-                        title={preset.description}
-                      >
-                        <Server size={10} />
-                        <span>{preset.name}</span>
-                        {preset.supportsCreate && (
-                          <span className="ag-badge ag-badge-ok">OPEN</span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
+                <div className="ag-jump-form" style={{ marginTop: '0.38rem' }}>
                   <input
-                    id="ag-nip29-create-relay"
                     type="text"
                     className="ag-input mono"
-                    placeholder="wss://pyramid.fiatjaf.com"
-                    value={nip29CreateRelay}
-                    onChange={(e) => setNip29CreateRelay(e.target.value)}
+                    placeholder="Add #channel (e.g. alerts)"
+                    maxLength={24}
+                    value={newChannelDraft}
+                    onChange={(e) => setNewChannelDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        handleAddInitialChannel()
+                      }
+                    }}
                   />
-                  <div className="ag-srv-inline-toggles">
-                    <label className="ag-srv-check-pill">
-                      <input
-                        type="checkbox"
-                        checked={nip29Private}
-                        onChange={(e) => setNip29Private(e.target.checked)}
-                      />
-                      <span>Private (members read)</span>
-                    </label>
-                    <label className="ag-srv-check-pill">
-                      <input
-                        type="checkbox"
-                        checked={nip29Closed}
-                        onChange={(e) => setNip29Closed(e.target.checked)}
-                      />
-                      <span>Closed (invite/admin only)</span>
-                    </label>
-                  </div>
+                  <button
+                    type="button"
+                    className="ag-btn ag-btn-secondary"
+                    onClick={handleAddInitialChannel}
+                    disabled={!newChannelDraft.trim()}
+                  >
+                    <Plus size={13} />
+                    <span>Add</span>
+                  </button>
                 </div>
-              )}
+              </div>
 
               {createError && <p className="ag-field-hint ag-field-hint-danger">{createError}</p>}
 
@@ -843,13 +555,7 @@ export function ServerHubModal({
                   ) : (
                     <>
                       <Sparkles size={14} />
-                      <span>
-                        {createMode === 'virtual-e2ee'
-                          ? 'Create Private Group'
-                          : createMode === 'nip29'
-                            ? 'Create Hosted Group'
-                            : 'Create Public Group'}
-                      </span>
+                      <span>Create Group</span>
                     </>
                   )}
                 </button>
@@ -857,7 +563,7 @@ export function ServerHubModal({
             </form>
           )}
 
-          {/* TAB 2: JOIN VIA INVITE */}
+          {/* TAB 2: JOIN GROUP */}
           {tab === 'join' && (
             <form className="ag-srv-form" onSubmit={(e) => void handleJoinInviteSubmit(e)}>
               <div>
@@ -884,7 +590,7 @@ export function ServerHubModal({
                   id="ag-srv-invite-input"
                   className="ag-textarea mono"
                   rows={3}
-                  placeholder="Paste https://…/#invite=ag2…, ag2… / ag1… code, or wss://groups.hzrd149.com'test"
+                  placeholder="Paste https://…/#invite=ag2… or an ag2… / ag1… invite code"
                   value={inviteDraft}
                   onChange={(e) => {
                     setInviteDraft(e.target.value)
@@ -926,27 +632,12 @@ export function ServerHubModal({
                     </div>
                     <div className="ag-srv-info-meta">
                       <span className="ag-srv-info-name truncate">
-                        {parsedInvite.name || 'Encrypted Group'}
+                        {parsedInvite.name || 'Group'}
                       </span>
                       <div className="ag-srv-info-badges">
-                        {parsedInvite.kind === 'nip29' ? (
-                          <span className="ag-badge ag-badge-mesh">
-                            <Server size={9} />
-                            <span>HOSTED</span>
-                          </span>
-                        ) : parsedInvite.v === 2 ? (
-                          <span className="ag-badge ag-badge-dm">
-                            <Lock size={9} />
-                            <span>v2 E2EE Secure Group</span>
-                          </span>
-                        ) : parsedInvite.encrypted ? (
-                          <span className="ag-badge ag-badge-dm">
-                            <Lock size={9} />
-                            <span>ENCRYPTED</span>
-                          </span>
-                        ) : (
-                          <span className="ag-badge ag-badge-accent">PUBLIC</span>
-                        )}
+                        <span className="ag-badge ag-badge-accent">
+                          {parsedInvite.v === 2 ? 'Group' : 'Invite'}
+                        </span>
                         {parsedInvite.channels && parsedInvite.channels.length > 0 && (
                           <span className="ag-badge ag-badge-muted">
                             {parsedInvite.channels.length}{' '}
@@ -959,7 +650,7 @@ export function ServerHubModal({
 
                   {parsedInvite.v === 2 && (
                     <div className="ag-srv-preview-meta mono">
-                      <Lock size={11} />
+                      <Link2 size={11} />
                       <span>
                         {parsedInvite.founderPubkey
                           ? `Founder ${shortPubkey(parsedInvite.founderPubkey, 8, 6)}`
@@ -976,15 +667,6 @@ export function ServerHubModal({
 
                   {parsedInvite.description && (
                     <p className="ag-field-hint">{parsedInvite.description}</p>
-                  )}
-
-                  {parsedInvite.relayUrl && (
-                    <div className="ag-srv-preview-meta mono">
-                      <Server size={11} />
-                      <span>
-                        {stripWs(parsedInvite.relayUrl)} · {parsedInvite.id}
-                      </span>
-                    </div>
                   )}
 
                   {parsedInvite.inviterPubkey && (
@@ -1011,9 +693,8 @@ export function ServerHubModal({
                 </div>
               ) : inviteDraft.trim().length > 0 ? (
                 <p className="ag-field-hint ag-field-hint-warn">
-                  Unrecognized invite — paste an <code className="mono">#invite=ag2…</code>,{' '}
-                  <code className="mono">#invite=ag1…</code> link, or{' '}
-                  <code className="mono">relay&apos;groupId</code>.
+                  Unrecognized invite — paste an <code className="mono">#invite=ag2…</code> or{' '}
+                  <code className="mono">#invite=ag1…</code> group invite link or code.
                 </p>
               ) : (
                 <p className="ag-field-hint">
@@ -1046,183 +727,6 @@ export function ServerHubModal({
                 </button>
               </div>
             </form>
-          )}
-
-          {/* TAB 3: EXPLORE NIP-29 RELAYS */}
-          {tab === 'explore' && (
-            <div className="ag-srv-explore">
-              {/* Preset NIP-29 Relays */}
-              <div className="ag-srv-preset-pills">
-                {servers.nip29Presets.map((preset) => {
-                  const active = servers.exploredRelayUrl === preset.url
-                  return (
-                    <button
-                      key={preset.url}
-                      type="button"
-                      className={`ag-city-chip ${active ? 'active' : ''}`}
-                      onClick={() => {
-                        onPlaySound?.('click')
-                        void servers.exploreNip29Relay(preset.url)
-                      }}
-                      title={`${preset.url} — ${preset.description}`}
-                    >
-                      <Server size={10} />
-                      <span>{preset.name}</span>
-                      {preset.supportsCreate && <span className="ag-badge ag-badge-ok">NEW</span>}
-                    </button>
-                  )
-                })}
-              </div>
-
-              {/* Custom NIP-29 Relay Input */}
-              <form className="ag-jump-form" onSubmit={handleExploreCustomRelay}>
-                <input
-                  type="text"
-                  className="ag-input mono"
-                  placeholder="Custom wss:// relay URL…"
-                  value={customExploreRelay}
-                  onChange={(e) => setCustomExploreRelay(e.target.value)}
-                  aria-label="Custom relay URL"
-                />
-                <button
-                  type="submit"
-                  className="ag-btn ag-btn-secondary"
-                  disabled={!customExploreRelay.trim() || servers.exploringRelay}
-                >
-                  Scan
-                </button>
-                <button
-                  type="button"
-                  className="ag-icon-btn-sm"
-                  onClick={() => {
-                    if (servers.exploredRelayUrl) {
-                      onPlaySound?.('click')
-                      void servers.exploreNip29Relay(servers.exploredRelayUrl)
-                    }
-                  }}
-                  disabled={servers.exploringRelay || !servers.exploredRelayUrl}
-                  title="Refresh relay groups"
-                  aria-label="Refresh relay groups"
-                >
-                  <RefreshCw size={13} className={servers.exploringRelay ? 'ag-spin' : ''} />
-                </button>
-              </form>
-
-              {/* Group Search */}
-              <div className="ag-search-field">
-                <Search size={13} className="ag-search-icon" />
-                <input
-                  type="text"
-                  className="ag-input ag-search-input"
-                  placeholder={`Filter groups on ${stripWs(servers.exploredRelayUrl || 'relay')}…`}
-                  value={exploreQuery}
-                  onChange={(e) => setExploreQuery(e.target.value)}
-                  aria-label="Filter discovered groups"
-                />
-                {exploreQuery && (
-                  <button
-                    type="button"
-                    className="ag-search-clear"
-                    onClick={() => setExploreQuery('')}
-                    aria-label="Clear filter"
-                  >
-                    <X size={12} />
-                  </button>
-                )}
-              </div>
-
-              {servers.exploreError && (
-                <p className="ag-field-hint ag-field-hint-danger">{servers.exploreError}</p>
-              )}
-
-              {/* Results */}
-              <div className="ag-srv-explore-list" role="list">
-                {servers.exploringRelay ? (
-                  <div className="ag-empty-panel">
-                    <Loader2 size={20} className="ag-empty-icon ag-spin" />
-                    <p className="ag-empty-title">Scanning relay…</p>
-                    <p className="ag-empty-sub mono">{stripWs(servers.exploredRelayUrl)}</p>
-                  </div>
-                ) : filteredExploredGroups.length === 0 ? (
-                  <div className="ag-empty-panel">
-                    <Users size={20} className="ag-empty-icon" />
-                    <p className="ag-empty-title">No groups found</p>
-                    <p className="ag-empty-sub">
-                      Try another relay above or clear your search.
-                    </p>
-                  </div>
-                ) : (
-                  filteredExploredGroups.map((group) => {
-                    const alreadyJoined = joinedKeySet.has(`${group.relayUrl}::${group.groupId}`)
-                    const isJoining = joiningGroupId === group.groupId
-                    return (
-                      <div key={`${group.relayUrl}-${group.groupId}`} role="listitem" className="ag-srv-group-card">
-                        <div className="ag-srv-group-avatar">
-                          {hasUploadedGroupPicture(group.picture) &&
-                          !failedPictureUrls[group.picture!] ? (
-                            <img
-                              src={group.picture}
-                              alt=""
-                              loading="lazy"
-                              referrerPolicy="no-referrer"
-                              onError={() =>
-                                setFailedPictureUrls((prev) => ({
-                                  ...prev,
-                                  [group.picture!]: true,
-                                }))
-                              }
-                            />
-                          ) : (
-                            <span className="mono">
-                              {getGroupSpecifier(group.name || group.groupId)}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="ag-srv-group-meta">
-                          <div className="ag-srv-group-title-row">
-                            <span className="ag-srv-group-name truncate">
-                              {group.name || group.groupId}
-                            </span>
-                            <span className="ag-srv-group-id mono truncate">{group.groupId}</span>
-                          </div>
-                          <div className="ag-srv-group-badges">
-                            {group.isPrivate ? (
-                              <span className="ag-badge ag-badge-dm">PRIVATE</span>
-                            ) : group.isClosed ? (
-                              <span className="ag-badge ag-badge-warn">CLOSED</span>
-                            ) : (
-                              <span className="ag-badge ag-badge-ok">OPEN</span>
-                            )}
-                            {group.isRestricted && (
-                              <span className="ag-badge ag-badge-muted">MEMBERS POST</span>
-                            )}
-                          </div>
-                          {group.about && (
-                            <p className="ag-srv-group-about">{group.about}</p>
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          className={`ag-btn ag-btn-sm ${alreadyJoined ? 'ag-btn-secondary' : 'ag-btn-primary'}`}
-                          onClick={() => void handleJoinExploredGroup(group)}
-                          disabled={isJoining}
-                        >
-                          {isJoining ? (
-                            <Loader2 size={13} className="ag-spin" />
-                          ) : alreadyJoined ? (
-                            'Open'
-                          ) : (
-                            'Join'
-                          )}
-                        </button>
-                      </div>
-                    )
-                  })
-                )}
-              </div>
-            </div>
           )}
         </div>
       </div>

@@ -802,6 +802,7 @@ function sanitizeStoredServerSummary(
         : undefined
 
     v2Fields = {
+      encrypted: true,
       protocolVersion: 2,
       ...(v2Epoch !== undefined ? { v2Epoch } : {}),
       ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
@@ -884,7 +885,8 @@ export function loadJoinedServers(): ServerSummary[] {
       (s) =>
         s &&
         typeof s.id === 'string' &&
-        (s.kind === 'virtual' || s.kind === 'nip29') &&
+        s.kind === 'virtual' &&
+        Boolean(s.encrypted || s.protocolVersion === 2 || s.v2State) &&
         typeof s.name === 'string'
     )
     .map((s) => sanitizeStoredServerSummary(s, true))
@@ -892,7 +894,15 @@ export function loadJoinedServers(): ServerSummary[] {
 
 export function saveJoinedServers(servers: ServerSummary[]): void {
   if (isProfileVaultSwapPending()) return
-  const clean = servers.slice(0, 40).map((s) => sanitizeStoredServerSummary(s, false))
+  const clean = servers
+    .filter(
+      (s) =>
+        s &&
+        s.kind === 'virtual' &&
+        Boolean(s.encrypted || s.protocolVersion === 2 || s.v2State)
+    )
+    .slice(0, 40)
+    .map((s) => sanitizeStoredServerSummary(s, false))
   safeSet(KEYS.servers, JSON.stringify(clean))
 }
 
