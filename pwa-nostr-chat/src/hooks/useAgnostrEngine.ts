@@ -1,7 +1,7 @@
 import { isNativeAndroidBuild } from '../lib/appPlatform.ts'
 import { useNearbyRuntime } from './useNearbyRuntime.ts'
 import { isGatewayGeohash, isTorrentBridgeEvent } from '../lib/nearby/gatewayPolicy.ts'
-import { acceptChatEcho, chatRetries, publishChatWire } from '../lib/chatDelivery.ts'
+import { acceptChatEcho, chatRetries, isUnconfirmed, publishChatWire } from '../lib/chatDelivery.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
 import type { NotificationFilterMode, PushPokePayload } from '../types/notifications.ts'
@@ -1333,6 +1333,39 @@ export function useAgnostrEngine(): AgnostrEngine {
       })
     },
     [identityManager]
+  )
+
+  const removeUnconfirmedChannelMessage = useCallback(
+    (channelKey: string, messageId: string) => {
+      const cleanId = messageId.trim()
+      if (!cleanId) return
+      const targetKey =
+        normalizeBitchatChannelKey(channelKey) ?? normalizeGeohash(channelKey)
+      if (!targetKey) return
+      updateChannelMessages(
+        targetKey,
+        (prev) => {
+          const target = prev.find((m) => m.id === cleanId)
+          if (!target || !target.isOwn || !isUnconfirmed(target)) return null
+          return prev.filter((m) => m.id !== cleanId)
+        },
+        { allowBackgroundPersist: true }
+      )
+    },
+    [updateChannelMessages]
+  )
+
+  const discardFailedChannelMessage = useCallback(
+    (messageId: string, geohash?: string) => {
+      const cleanId = messageId.trim()
+      if (!cleanId) return
+      chatRetries.discard(cleanId)
+      const targetKey = geohash?.trim() || activeGeohashRef.current
+      if (targetKey) {
+        removeUnconfirmedChannelMessage(targetKey, cleanId)
+      }
+    },
+    [removeUnconfirmedChannelMessage]
   )
 
   const refreshPeers = useCallback(
@@ -2771,6 +2804,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     ensureThread,
     sendDirectMessage,
     sendDmReaction,
+    discardFailedDm,
     sendDirectVoiceMemo,
     sendDirectImageAttachment,
     sendTorrentMessage,
@@ -4044,9 +4078,16 @@ export function useAgnostrEngine(): AgnostrEngine {
           adjustInFlightSend(-1)
         }
       }
+      let discarded = false
+      const onDiscardTemp = () => {
+        discarded = true
+        removeUnconfirmedChannelMessage(gh, tempId)
+      }
       const attempt = async (): Promise<boolean> => {
-        if (identityManager.getWipeGeneration() !== wipeGen) return false
         let activeMsgId = tempId
+        const isCancelled = () =>
+          discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         try {
           updateChannelMessages(gh, (prev) => prev.map((m) =>
             m.id === tempId ? { ...m, deliveryStatus: 'sending' } : m
@@ -4060,7 +4101,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (!directReady && !viaGateway) {
             throw new Error('No connected relay or Bluetooth gateway is available.')
           }
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           const template = isTopic
             ? buildNamedBitchatChatTemplate({
                 content,
@@ -4093,15 +4134,15 @@ export function useAgnostrEngine(): AgnostrEngine {
             }
           }
 
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           const signed = viaGateway ? mesh?.offlineEvent(template, gh) : await identityManager.signEvent(template, gh)
           if (!signed) throw new Error('Bluetooth gateway messages must be public text under 480 bytes.')
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
 
           if (viaGateway && !await mesh?.sendThroughGateway(signed, gh)) {
             throw new Error('No Bluetooth link queued your message. Try again when a gateway is nearby.')
           }
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           activeMsgId = signed.id
           chatRetries.confirm(tempId)
           onPublishedId?.(signed.id)
@@ -4129,10 +4170,14 @@ export function useAgnostrEngine(): AgnostrEngine {
 
           if (viaGateway) return true
 
+          const onDiscardSigned = () => {
+            discarded = true
+            removeUnconfirmedChannelMessage(gh, signed.id)
+          }
           return await publishChatWire({
             rowId: signed.id,
             publish: (ack) => pool.publish([...new Set([...targetRelays, ...(activeGeohashRef.current === gh ? relaySelectionRef.current.channelRelays : [])])], signed, undefined, ack),
-            isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+            isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: queueAttempt,
             update: (deliveryStatus, relayCount) => updateChannelMessages(
               gh,
@@ -4143,6 +4188,7 @@ export function useAgnostrEngine(): AgnostrEngine {
               { allowBackgroundPersist: true }
             ),
             onFailure: (reason) => pushToast('error', 'Failed to broadcast message', reason, signed.id),
+            onDiscard: onDiscardSigned,
             onSuccess: () => {
               if (parsed) {
                 const signedPreview = formatBitchatPreviewText({
@@ -4213,8 +4259,10 @@ export function useAgnostrEngine(): AgnostrEngine {
             },
           })
         } catch (err) {
-          if (identityManager.getWipeGeneration() === wipeGen) {
-            if (activeMsgId === tempId) chatRetries.hold(tempId, () => queueAttempt(attempt))
+          if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
+            if (activeMsgId === tempId) {
+              chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
+            }
             updateChannelMessages(
               gh,
               (prev) => {
@@ -4252,6 +4300,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       settings.broadcastClientTag,
       zapsEngine.lightningAddress,
       updateChannelMessages,
+      removeUnconfirmedChannelMessage,
       revealLocalBitchatSend,
       upsertChannelPreview,
       recordRoomMessage,
@@ -5231,12 +5280,21 @@ export function useAgnostrEngine(): AgnostrEngine {
         }
       }
 
+      let discarded = false
+      const onDiscardTemp = () => {
+        discarded = true
+        releaseOptimisticVoiceUrl(optimisticUrl, true)
+        removeUnconfirmedChannelMessage(gh, tempId)
+      }
+
       const attempt = async (): Promise<boolean> => {
-        if (identityManager.getWipeGeneration() !== wipeGen) {
+        let activeMsgId = tempId
+        const isCancelled = () =>
+          discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
           releaseOptimisticVoiceUrl(optimisticUrl, true)
           return false
         }
-        let activeMsgId = tempId
         try {
           updateChannelMessages(
             gh,
@@ -5261,7 +5319,7 @@ export function useAgnostrEngine(): AgnostrEngine {
               signAuthEvent: (tmpl) => identityManager.signEvent(tmpl, gh),
             })
 
-            if (identityManager.getWipeGeneration() !== wipeGen) {
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
               releaseOptimisticVoiceUrl(optimisticUrl, true)
               return false
             }
@@ -5313,7 +5371,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (!(await pool.waitForChatRelay([...targetRelays, ...latestRelays]))) {
             throw new Error('No connected relay is available.')
           }
-          if (identityManager.getWipeGeneration() !== wipeGen) {
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
             releaseOptimisticVoiceUrl(optimisticUrl, true)
             return false
           }
@@ -5353,12 +5411,12 @@ export function useAgnostrEngine(): AgnostrEngine {
             }
           }
 
-          if (identityManager.getWipeGeneration() !== wipeGen) {
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
             releaseOptimisticVoiceUrl(optimisticUrl, true)
             return false
           }
           const signed = await identityManager.signEvent(template, gh)
-          if (identityManager.getWipeGeneration() !== wipeGen) {
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
             releaseOptimisticVoiceUrl(optimisticUrl, true)
             return false
           }
@@ -5386,6 +5444,11 @@ export function useAgnostrEngine(): AgnostrEngine {
           releaseOptimisticVoiceUrl(optimisticUrl)
 
           setVoiceSendPhase('publishing')
+          const onDiscardSigned = () => {
+            discarded = true
+            releaseOptimisticVoiceUrl(optimisticUrl, true)
+            removeUnconfirmedChannelMessage(gh, signed.id)
+          }
           return await publishChatWire({
             rowId: signed.id,
             publish: (ack) =>
@@ -5402,7 +5465,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                 undefined,
                 ack
               ),
-            isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+            isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: queueAttempt,
             update: (deliveryStatus, relayCount) =>
               updateChannelMessages(
@@ -5420,6 +5483,7 @@ export function useAgnostrEngine(): AgnostrEngine {
               ),
             onFailure: (reason) =>
               pushToast('error', 'Voice memo publish failed', reason, signed.id),
+            onDiscard: onDiscardSigned,
             onSuccess: () => {
               if (parsed) {
                 const signedVoicePreview = formatBitchatPreviewText({
@@ -5454,9 +5518,9 @@ export function useAgnostrEngine(): AgnostrEngine {
             },
           })
         } catch (err) {
-          if (identityManager.getWipeGeneration() === wipeGen) {
+          if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
             if (activeMsgId === tempId) {
-              chatRetries.hold(tempId, () => queueAttempt(attempt))
+              chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
             }
             updateChannelMessages(
               gh,
@@ -5503,6 +5567,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       settings.broadcastClientTag,
       zapsEngine.lightningAddress,
       updateChannelMessages,
+      removeUnconfirmedChannelMessage,
       revealLocalBitchatSend,
       upsertChannelPreview,
       recordRoomMessage,
@@ -5973,10 +6038,14 @@ export function useAgnostrEngine(): AgnostrEngine {
               }
 
               setVoiceSendPhase('publishing')
+              let discarded = false
               return await publishChatWire({
                 rowId: signed.id,
                 publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
-                isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+                isCurrent: () =>
+                  !discarded &&
+                  !chatRetries.isDiscarded(signed.id) &&
+                  identityManager.getWipeGeneration() === wipeGen,
                 queueRetry: (replay) => bitchatSendQueueRef.current.enqueue(`bitchat:${gh}`, replay, () => false),
                 update: (deliveryStatus, relayCount) => updateChannelMessages(gh, (prev) =>
                   sortChannelMessagesWithPending(prev.map((m) =>
@@ -5984,9 +6053,16 @@ export function useAgnostrEngine(): AgnostrEngine {
                     ? m : { ...m, deliveryStatus, relayCount: Math.max(m.relayCount ?? 0, relayCount) }
                   ), 'pending-bitchat-'), { allowBackgroundPersist: true }),
                 onFailure: (reason) => pushToast('error', 'Image publish failed', reason, signed.id),
+                onDiscard: () => {
+                  discarded = true
+                  removeUnconfirmedChannelMessage(gh, signed.id)
+                },
               })
             } catch (err) {
-              if (identityManager.getWipeGeneration() === wipeGen) {
+              if (
+                (!signedMsgId || !chatRetries.isDiscarded(signedMsgId)) &&
+                identityManager.getWipeGeneration() === wipeGen
+              ) {
                 if (signedMsgId) {
                   updateChannelMessages(
                     gh,
@@ -6038,6 +6114,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       settings.broadcastClientTag,
       zapsEngine.lightningAddress,
       updateChannelMessages,
+      removeUnconfirmedChannelMessage,
       revealLocalBitchatSend,
       upsertChannelPreview,
       recordRoomMessage,
@@ -6308,10 +6385,14 @@ export function useAgnostrEngine(): AgnostrEngine {
               }
 
               setVoiceSendPhase('publishing')
+              let discarded = false
               const ok = await publishChatWire({
                 rowId: signed.id,
                 publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
-                isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+                isCurrent: () =>
+                  !discarded &&
+                  !chatRetries.isDiscarded(signed.id) &&
+                  identityManager.getWipeGeneration() === wipeGen,
                 queueRetry: (replay) =>
                   bitchatSendQueueRef.current.enqueue(`bitchat:${gh}`, replay, () => false),
                 update: (deliveryStatus, relayCount) =>
@@ -6335,8 +6416,12 @@ export function useAgnostrEngine(): AgnostrEngine {
                   ),
                 onFailure: (reason) =>
                   pushToast('error', 'File share publish failed', reason, signed.id),
+                onDiscard: () => {
+                  discarded = true
+                  removeUnconfirmedChannelMessage(gh, signed.id)
+                },
               })
-              if (ok && identityManager.getWipeGeneration() === wipeGen) {
+              if (ok && !discarded && identityManager.getWipeGeneration() === wipeGen) {
                 pushToast(
                   'success',
                   'P2P file shared',
@@ -6345,7 +6430,10 @@ export function useAgnostrEngine(): AgnostrEngine {
               }
               return ok
             } catch (err) {
-              if (identityManager.getWipeGeneration() === wipeGen) {
+              if (
+                (!signedMsgId || !chatRetries.isDiscarded(signedMsgId)) &&
+                identityManager.getWipeGeneration() === wipeGen
+              ) {
                 if (signedMsgId) {
                   updateChannelMessages(
                     gh,
@@ -6394,6 +6482,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       settings.broadcastClientTag,
       zapsEngine.lightningAddress,
       updateChannelMessages,
+      removeUnconfirmedChannelMessage,
       revealLocalBitchatSend,
       upsertChannelPreview,
       recordRoomMessage,
@@ -6973,6 +7062,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     dmReplyingTo,
     setDmReplyingTo,
     sendDmReaction,
+    discardFailedDm,
     totalDmUnread,
     openDmThread,
     closeDmThread,
@@ -6984,6 +7074,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     locateMe,
     sendInput,
     sendReaction,
+    discardFailedChannelMessage,
     postLocationNote,
     refreshLocationNotes,
     clearCurrentTimeline,

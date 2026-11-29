@@ -1,11 +1,24 @@
+type ChatRetryEntry = {
+  retry: () => Promise<boolean>
+  onConfirm?: () => void
+  onDiscard?: () => void
+}
+
 /** An in-session outbox. Retrying a signed payload must not create a second event. */
 export class ChatRetryRegistry {
-  private readonly entries = new Map<string, { retry: () => Promise<boolean>; onConfirm?: () => void }>()
+  private readonly entries = new Map<string, ChatRetryEntry>()
   private readonly retrying = new Set<string>()
+  private readonly discarded = new Set<string>()
 
-  hold(id: string, retry: () => Promise<boolean>, onConfirm?: () => void) {
+  hold(
+    id: string,
+    retry: () => Promise<boolean>,
+    onConfirm?: () => void,
+    onDiscard?: () => void
+  ) {
+    this.discarded.delete(id)
     this.entries.delete(id)
-    this.entries.set(id, { retry, onConfirm })
+    this.entries.set(id, { retry, onConfirm, onDiscard })
     if (this.entries.size > 250) {
       const oldest = this.entries.keys().next().value
       if (oldest !== undefined) this.entries.delete(oldest)
@@ -14,15 +27,35 @@ export class ChatRetryRegistry {
 
   has(id: string) { return this.entries.has(id) }
 
+  canDiscard(id: string) { return Boolean(this.entries.get(id)?.onDiscard) }
+
+  isDiscarded(id: string) { return this.discarded.has(id) }
+
   confirm(id: string) {
     const entry = this.entries.get(id)
     this.entries.delete(id)
+    this.discarded.delete(id)
     entry?.onConfirm?.()
+  }
+
+  discard(id: string): boolean {
+    const entry = this.entries.get(id)
+    this.entries.delete(id)
+    this.retrying.delete(id)
+    this.discarded.add(id)
+    if (this.discarded.size > 500) {
+      const oldest = this.discarded.values().next().value
+      if (oldest !== undefined) this.discarded.delete(oldest)
+    }
+    if (!entry) return false
+    entry.onDiscard?.()
+    return true
   }
 
   clear() {
     this.entries.clear()
     this.retrying.clear()
+    this.discarded.clear()
   }
 
   async retry(id: string): Promise<boolean> {
@@ -51,12 +84,15 @@ export async function publishChatWire(opts: {
   queueRetry: (attempt: () => Promise<boolean>) => Promise<boolean>
   onSuccess?: () => void
   onFailure: (reason: string) => void
+  onDiscard?: () => void
 }): Promise<boolean> {
-  const { rowId, publish, isCurrent, update, queueRetry, onSuccess, onFailure } = opts
+  const { rowId, publish, isCurrent, update, queueRetry, onSuccess, onFailure, onDiscard } = opts
   let echoed = false
+  let discarded = false
+  const isCancelled = () => discarded || chatRetries.isDiscarded(rowId)
   const run = async (): Promise<boolean> => {
-    if (!isCurrent()) {
-      chatRetries.confirm(rowId)
+    if (isCancelled() || !isCurrent()) {
+      if (!isCancelled()) chatRetries.confirm(rowId)
       return false
     }
     if (echoed) return true // an echo arrived while the retry was queued
@@ -64,14 +100,14 @@ export async function publishChatWire(opts: {
     let result: PublishResult
     try {
       result = await publish((accepted) => {
-        if (!isCurrent()) return
+        if (isCancelled() || !isCurrent()) return
         chatRetries.confirm(rowId)
         update('sent', accepted)
       })
     } catch (error) {
       result = { acceptedRelays: [], rejectedRelays: [{ reason: error instanceof Error ? error.message : 'Could not reach a relay.' }] }
     }
-    if (!isCurrent()) return false
+    if (isCancelled() || !isCurrent()) return false
     const accepted = result.acceptedRelays.length + result.rejectedRelays.filter(({ reason }) => /^duplicate:/i.test(reason)).length
     if (accepted > 0 || echoed) {
       chatRetries.confirm(rowId)
@@ -83,7 +119,14 @@ export async function publishChatWire(opts: {
     onFailure(result.rejectedRelays[0]?.reason || 'No connected relay accepted the message.')
     return false
   }
-  chatRetries.hold(rowId, () => queueRetry(run), () => { echoed = true })
+  const handleDiscard = onDiscard
+    ? () => {
+        if (discarded) return
+        discarded = true
+        onDiscard()
+      }
+    : undefined
+  chatRetries.hold(rowId, () => queueRetry(run), () => { echoed = true }, handleDiscard)
   return run()
 }
 

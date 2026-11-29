@@ -456,6 +456,14 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
               <div className="ag-header-text">
                 <div className="ag-header-title-row">
                   <span className="ag-header-title truncate">{dmThread.peerNickname}</span>
+                  {dmThread.peerPubkey.length >= 4 &&
+                    !dmThread.peerNickname
+                      .toLowerCase()
+                      .endsWith(`#${dmThread.peerPubkey.slice(-4).toLowerCase()}`) && (
+                      <span className="ag-header-title-suffix mono">
+                        #{dmThread.peerPubkey.slice(-4).toLowerCase()}
+                      </span>
+                    )}
                   {dmPeerTrusted && (
                     <ShieldCheck
                       size={14}

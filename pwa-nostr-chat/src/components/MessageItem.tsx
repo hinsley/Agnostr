@@ -107,8 +107,14 @@ function formatFullTimestamp(unixSec: number): string {
 
 function formatReplyAuthorLabel(nickname?: string, pubkey?: string): string {
   const clean = nickname?.trim().replace(/^@+/, '')
-  if (clean) return clean
-  if (pubkey) return `#${pubkey.slice(-4)}`
+  const suffix = pubkey && pubkey.length >= 4 ? pubkey.slice(-4).toLowerCase() : ''
+  if (clean) {
+    if (suffix && !/#[0-9a-f]{4}$/i.test(clean)) {
+      return `${clean}#${suffix}`
+    }
+    return clean
+  }
+  if (suffix) return `#${suffix}`
   return 'Reply'
 }
 
@@ -154,6 +160,7 @@ export interface MessageItemProps {
   resolveReactorName?: (pubkey: string) => string
   onDelete?: (message: GeoMessage) => void
   onRetrySend?: () => void
+  onDiscardFailed?: () => void
   onInspectAuthor?: (pubkey: string, nickname: string) => void
   onTuneGeohash?: (geohash: string) => void
   onClickMention?: (mention: string) => void
@@ -225,6 +232,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     resolveReactorName,
     onDelete,
     onRetrySend,
+    onDiscardFailed,
     onInspectAuthor,
     onTuneGeohash,
     onClickMention,
@@ -730,18 +738,45 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       onToggleActions(actionsRevealed ? null : message.id)
     }
 
+    const failedActionsBar =
+      message.isOwn && message.deliveryStatus === 'failed' && (onRetrySend || onDiscardFailed) ? (
+        <span className="ag-msg-failed-actions" role="group" aria-label="Failed message actions">
+          {onRetrySend && (
+            <button
+              type="button"
+              className="ag-msg-delivery failed ag-msg-retry"
+              title="Failed to send. Retry sending this message."
+              aria-label="Retry sending message"
+              onClick={(event) => {
+                event.stopPropagation()
+                onRetrySend()
+              }}
+            >
+              <AlertCircle size={12} aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          )}
+          {onDiscardFailed && (
+            <button
+              type="button"
+              className="ag-msg-delivery failed ag-msg-discard"
+              title="Stop trying and delete this unsent message"
+              aria-label="Delete failed message"
+              onClick={(event) => {
+                event.stopPropagation()
+                onDiscardFailed()
+              }}
+            >
+              <Trash2 size={11} aria-hidden="true" />
+              <span>Delete</span>
+            </button>
+          )}
+        </span>
+      ) : null
+
     const deliveryIcon =
-      message.isOwn && message.deliveryStatus === 'failed' && onRetrySend ? (
-        <button
-          type="button"
-          className="ag-msg-delivery failed ag-msg-retry"
-          title="Failed to send. Retry sending this message."
-          aria-label="Retry sending message"
-          onClick={(event) => { event.stopPropagation(); onRetrySend() }}
-        >
-          <AlertCircle size={12} />
-          Retry
-        </button>
+      failedActionsBar ? (
+        failedActionsBar
       ) : message.isOwn && message.deliveryStatus ? (
         <span
           className={`ag-msg-delivery ${message.deliveryStatus}`}
@@ -1074,6 +1109,15 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           dividerBefore: items.length > 0,
           onSelect: () => onDelete(message),
         })
+      } else if (onDiscardFailed && message.isOwn && message.deliveryStatus === 'failed') {
+        items.push({
+          id: 'msg-discard-failed',
+          label: 'Delete Failed Message',
+          icon: <Trash2 size={15} />,
+          danger: true,
+          dividerBefore: items.length > 0,
+          onSelect: () => onDiscardFailed(),
+        })
       }
 
       items.push({
@@ -1196,6 +1240,9 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 title={handle.full}
               >
                 {handle.base}
+                {handle.suffix && !handle.base.toLowerCase().endsWith(`#${handle.suffix}`) && (
+                  <span className="ag-msg-author-suffix mono">#{handle.suffix}</span>
+                )}
               </button>
 
               {isSenderExplicitlyTrusted && !message.isOwn && (
@@ -1475,6 +1522,11 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 onBlockSender={onBlockSender}
               />
             </div>
+          )}
+
+          {/* Inline Failed Delivery Actions for Grouped Messages (Header Hidden) */}
+          {grouped && failedActionsBar && (
+            <div className="ag-msg-failed-inline">{failedActionsBar}</div>
           )}
 
           {/* Aggregated Emoji Reactions & Live NIP-57 Zap Receipt Total */}

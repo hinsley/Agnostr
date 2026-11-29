@@ -521,6 +521,7 @@ export interface AgnostrEngine {
     replyToId?: string
   ) => Promise<boolean>
   sendDmReaction: (peer: string, messageId: string, emoji: string) => Promise<void>
+  discardFailedDm: (peerPubkey: string, messageId: string) => void
   dmReplyingTo: GeoMessage | null
   setDmReplyingTo: (message: GeoMessage | null) => void
 
@@ -541,6 +542,7 @@ export interface AgnostrEngine {
     }
   ) => Promise<boolean>
   sendReaction: (message: GeoMessage, emoji: string) => Promise<void>
+  discardFailedChannelMessage: (messageId: string, geohash?: string) => void
   postLocationNote: (content: string) => Promise<boolean>
   refreshLocationNotes: () => void
   clearCurrentTimeline: () => void

@@ -240,6 +240,7 @@ export interface ServersEngine {
   publishTorrentAttachment: (torrent: TorrentAttachment, caption?: string) => Promise<boolean>
   sendReaction: (message: ServerMessage, emoji: string) => Promise<void>
   deleteMessage: (message: ServerMessage) => Promise<boolean>
+  discardFailedServerMessage: (messageId: string) => void
   clearChannelCache: () => void
 
   // Administration & moderation

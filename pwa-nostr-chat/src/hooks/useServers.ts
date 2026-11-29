@@ -550,6 +550,54 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     []
   )
 
+  const removeUnconfirmedServerMessage = useCallback(
+    (serverId: string, chanId: string, messageId: string) => {
+      const cleanId = messageId.trim()
+      if (!serverId || !chanId || !cleanId) return
+      updateServerChannelMessages(
+        serverId,
+        chanId,
+        (prev) => {
+          const target = prev.find((m) => m.id === cleanId)
+          if (!target || !target.isOwn || !isUnconfirmed(target)) return null
+          return prev.filter((m) => m.id !== cleanId)
+        },
+        { allowBackgroundPersist: true }
+      )
+    },
+    [updateServerChannelMessages]
+  )
+
+  const discardFailedServerMessage = useCallback(
+    (messageId: string) => {
+      const cleanId = messageId.trim()
+      if (!cleanId) return
+      chatRetries.discard(cleanId)
+      const view = activeViewRef.current
+      if (view.type === 'server') {
+        const srv = joinedServersRef.current.find((s) => s.id === view.serverId)
+        const chan =
+          srv?.channels.find((c) => c.id === view.channelId) ?? srv?.channels[0] ?? null
+        if (srv && chan) {
+          removeUnconfirmedServerMessage(srv.id, chan.id, cleanId)
+          return
+        }
+      }
+      const currentKey = activeServerChanKeyRef.current
+      if (currentKey) {
+        for (const srv of joinedServersRef.current) {
+          for (const chan of srv.channels) {
+            if (makeServerChanKey(srv.id, chan.id) === currentKey) {
+              removeUnconfirmedServerMessage(srv.id, chan.id, cleanId)
+              return
+            }
+          }
+        }
+      }
+    },
+    [removeUnconfirmedServerMessage]
+  )
+
   const recomputeServerUnreads = useCallback(() => {
     const blocked = blockedSetRef.current
     const trusted = trustedSetRef.current
@@ -2144,7 +2192,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           adjustInFlightSend(-1)
         }
       }
+      let discarded = false
       let activeMsgId: string | null = tempId ?? null
+      const isCancelled = () =>
+        discarded ||
+        (tempId ? chatRetries.isDiscarded(tempId) : false) ||
+        (activeMsgId ? chatRetries.isDiscarded(activeMsgId) : false)
+      const onDiscardTemp = tempId
+        ? () => {
+            discarded = true
+            removeUnconfirmedServerMessage(server.id, chanId, tempId)
+          }
+        : undefined
+      if (isCancelled()) return false
       try {
         if (tempId) {
           updateServerChannelMessages(server.id, chanId, (prev) => prev.map((m) =>
@@ -2152,7 +2212,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           ), { allowBackgroundPersist: true })
         }
         if (!await pool.waitForChatRelay(targetRelays) && tempId) throw new Error('No connected group relay accepted the message.')
-        if (identityManager.getWipeGeneration() !== wipeGen) return false
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         const previousIds =
           rawMessagesKeyRef.current === targetKey
             ? rawMessagesRef.current
@@ -2191,9 +2251,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           if (nonceTag) tmpl.tags = [...tmpl.tags, nonceTag]
         }
 
-        if (identityManager.getWipeGeneration() !== wipeGen) return false
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         const signed = await identityManager.signEvent(tmpl)
-        if (identityManager.getWipeGeneration() !== wipeGen) return false
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
 
         activeMsgId = signed.id
         if (tempId) chatRetries.confirm(tempId)
@@ -2253,10 +2313,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           { allowBackgroundPersist: true }
         )
 
+        const onDiscardSigned = () => {
+          discarded = true
+          removeUnconfirmedServerMessage(server.id, chanId, signed.id)
+        }
         return await publishChatWire({
           rowId: signed.id,
           publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
-          isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+          isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
           queueRetry,
           update: (deliveryStatus, relayCount) => updateServerChannelMessages(
             server.id,
@@ -2268,6 +2332,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             { allowBackgroundPersist: true }
           ),
           onFailure: (reason) => pushToast('error', 'Message failed to send', reason, signed.id),
+          onDiscard: onDiscardSigned,
           onSuccess: () => {
           const pingPokeSet = new Set<string>()
           const broadcastPokeSet = new Set<string>()
@@ -2364,9 +2429,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           },
         })
       } catch (err) {
-        if (identityManager.getWipeGeneration() === wipeGen) {
+        if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
           if (tempId && activeMsgId === tempId) {
-            chatRetries.hold(tempId, () => queueRetry(() => publishDirect(params)))
+            chatRetries.hold(tempId, () => queueRetry(() => publishDirect(params)), undefined, onDiscardTemp)
           }
           if (activeMsgId || tempId) {
             updateServerChannelMessages(
@@ -2402,7 +2467,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         return false
       }
     },
-    [pool, identityManager, updateServerChannelMessages, adjustInFlightSend, pushToast]
+    [pool, identityManager, updateServerChannelMessages, removeUnconfirmedServerMessage, adjustInFlightSend, pushToast]
   )
 
   const sendMessage = useCallback(
@@ -2643,8 +2708,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
       }
 
+      let discarded = false
+      const isCancelled = () => discarded || chatRetries.isDiscarded(tempId)
+      const onDiscardTemp = () => {
+        discarded = true
+        releaseOptimisticVoiceUrl(optimisticUrl, true)
+        removeUnconfirmedServerMessage(server.id, chanId, tempId)
+      }
+
       const attempt = async (): Promise<boolean> => {
-        if (identityManager.getWipeGeneration() !== wipeGen) {
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
           releaseOptimisticVoiceUrl(optimisticUrl, true)
           return false
         }
@@ -2669,7 +2742,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               setVoiceSendPhase('encrypting')
               const { ciphertext, ciphertextSha256, encryption } =
                 await encryptVoiceBytesAesGcm(rawBytes)
-              if (identityManager.getWipeGeneration() !== wipeGen) {
+              if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
                 releaseOptimisticVoiceUrl(optimisticUrl, true)
                 return false
               }
@@ -2710,7 +2783,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               }
             }
 
-            if (identityManager.getWipeGeneration() !== wipeGen) {
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
               releaseOptimisticVoiceUrl(optimisticUrl, true)
               return false
             }
@@ -2770,8 +2843,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             lightningAddr,
           })
         } catch (err) {
-          if (identityManager.getWipeGeneration() === wipeGen) {
-            chatRetries.hold(tempId, () => queueAttempt(attempt))
+          if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
+            chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
             updateServerChannelMessages(
               server.id,
               chanId,
@@ -2817,6 +2890,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       setVoiceSendPhase,
       onSeedMemoTranscript,
       updateServerChannelMessages,
+      removeUnconfirmedServerMessage,
       trackOptimisticVoiceUrl,
       releaseOptimisticVoiceUrl,
       adjustInFlightSend,
@@ -3755,6 +3829,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       publishTorrentAttachment,
       sendReaction,
       deleteMessage,
+      discardFailedServerMessage,
       clearChannelCache,
       updateServerMetadata,
       uploadServerIcon,
@@ -3806,6 +3881,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       publishTorrentAttachment,
       sendReaction,
       deleteMessage,
+      discardFailedServerMessage,
       clearChannelCache,
       updateServerMetadata,
       uploadServerIcon,

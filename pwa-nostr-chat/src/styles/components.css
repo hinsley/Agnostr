@@ -2032,6 +2032,15 @@ img.ag-avatar-other-client,
   line-height: 1.2;
 }
 
+.ag-header-title-suffix {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  opacity: 0.85;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .ag-header-city {
   font-weight: 400;
   color: var(--text-secondary);
@@ -2731,6 +2740,15 @@ img.ag-avatar-other-client,
   color: var(--text-primary);
 }
 
+.ag-msg-author-suffix {
+  margin-left: 2px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  opacity: 0.85;
+  white-space: nowrap;
+}
+
 .ag-msg-sys-label {
   font-size: 13px;
   font-weight: 600;
@@ -2762,7 +2780,24 @@ img.ag-avatar-other-client,
   color: var(--status-danger);
 }
 
-.ag-msg-retry {
+.ag-msg-failed-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.ag-msg-failed-inline {
+  margin-top: 4px;
+}
+
+.ag-toast-failed-actions {
+  margin-top: 6px;
+}
+
+.ag-msg-retry,
+.ag-msg-discard {
   gap: 4px;
   min-height: 28px;
   padding: 0 7px;
@@ -2771,12 +2806,47 @@ img.ag-avatar-other-client,
   background: none;
   font: inherit;
   font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
 }
 
-.ag-msg-retry:focus-visible {
+.ag-msg-retry:hover {
+  background-color: color-mix(in srgb, var(--status-danger) 14%, transparent);
+}
+
+.ag-msg-discard {
+  color: var(--status-danger);
+  border-color: color-mix(in srgb, var(--status-danger) 48%, transparent);
+  background-color: color-mix(in srgb, var(--status-danger) 10%, transparent);
+}
+
+.ag-msg-discard:hover {
+  background-color: var(--status-danger);
+  border-color: var(--status-danger);
+  color: #ffffff;
+}
+
+.ag-msg-retry:focus-visible,
+.ag-msg-discard:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 2px;
+}
+
+[data-theme='daylight'] .ag-msg-discard {
+  background-color: color-mix(in srgb, var(--status-danger) 8%, #ffffff);
+  border-color: color-mix(in srgb, var(--status-danger) 45%, transparent);
+}
+
+[data-theme='daylight'] .ag-msg-discard:hover {
+  background-color: var(--status-danger);
+  border-color: var(--status-danger);
+  color: #ffffff;
 }
 
 /* Compact Inline Reply Reference Strip */

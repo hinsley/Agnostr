@@ -38,7 +38,7 @@ import { DEFAULT_RECORDING_QUALITY, isValidRecordingQuality } from './callRecord
 import type { GeoRelayEntry } from './geoRelays.ts'
 import { DEFAULT_GEOHASH, normalizeGeohash } from './geohash.ts'
 import { encodeNpubSafe } from './identity.ts'
-import { isGlobalProfileVaultKey } from './profileVault.ts'
+import { isGlobalProfileVaultKey, isProfileVaultSwapPending } from './profileVault.ts'
 import {
   formatBitchatChannelLabel,
   getTopicSlug,
@@ -1014,90 +1014,176 @@ export function scrubBlockedPubkeyFromChannelStorage(pubkey: string, profile: st
   return removed
 }
 
-export function loadDmThreads(): DmThread[] {
-  const parsed = safeJsonParse<DmThread[]>(safeGet(KEYS.dmThreads), [])
-  if (!Array.isArray(parsed)) return []
+const DM_OWNER_HEX64_RE = /^[0-9a-f]{64}$/
+
+interface DmThreadsEnvelopeV2 {
+  v: 2
+  ownerPubkey: string
+  threads: DmThread[]
+}
+
+function normalizeDmOwnerPubkey(ownerPubkey?: string): string | null {
+  if (typeof ownerPubkey !== 'string') return null
+  const clean = ownerPubkey.trim().toLowerCase()
+  return DM_OWNER_HEX64_RE.test(clean) ? clean : null
+}
+
+function parseDmThreadsStoragePayload(raw: string | null): {
+  isEnvelope: boolean
+  envelopeOwner: string | null
+  threads: DmThread[] | null
+} {
+  if (!raw) {
+    return { isEnvelope: false, envelopeOwner: null, threads: null }
+  }
+  const parsed = safeJsonParse<unknown>(raw, null)
+  if (Array.isArray(parsed)) {
+    return { isEnvelope: false, envelopeOwner: null, threads: parsed as DmThread[] }
+  }
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    (parsed as Record<string, unknown>).v === 2 &&
+    Array.isArray((parsed as Record<string, unknown>).threads)
+  ) {
+    const rec = parsed as Record<string, unknown>
+    const owner = normalizeDmOwnerPubkey(
+      typeof rec.ownerPubkey === 'string' ? rec.ownerPubkey : undefined
+    )
+    return {
+      isEnvelope: true,
+      envelopeOwner: owner,
+      threads: rec.threads as DmThread[],
+    }
+  }
+  return { isEnvelope: false, envelopeOwner: null, threads: null }
+}
+
+function hasForeignOwnMessage(messages: readonly DmMessage[], ownerPubkey: string): boolean {
+  for (const m of messages) {
+    if (!m || !m.isOwn) continue
+    if (typeof m.senderPubkey !== 'string') continue
+    const sender = m.senderPubkey.trim().toLowerCase()
+    if (sender.length > 0 && sender !== ownerPubkey) {
+      return true
+    }
+  }
+  return false
+}
+
+export function loadDmThreads(ownerPubkey?: string): DmThread[] {
+  const { isEnvelope, envelopeOwner, threads: parsed } = parseDmThreadsStoragePayload(
+    safeGet(KEYS.dmThreads)
+  )
+  if (!parsed) return []
+
+  const cleanOwner = normalizeDmOwnerPubkey(ownerPubkey)
+  // Strict profile isolation: if storage carries a v2 owner envelope for a different pubkey, never leak it
+  if (isEnvelope && envelopeOwner && cleanOwner && envelopeOwner !== cleanOwner) {
+    return []
+  }
+
   const dmReadAt = loadDmReadAt()
   const dmClearedAt = loadDmClearedAt()
-  let needsRewrite = false
-  const cleaned = parsed
-    .filter((t) => t && typeof t.peerPubkey === 'string' && t.peerPubkey.trim().length > 0 && Array.isArray(t.messages))
-    .map((t) => {
-      const pk = t.peerPubkey.trim().toLowerCase()
-      if (pk !== t.peerPubkey) {
-        needsRewrite = true
-      }
-      let threadScrubbed = false
-      const validMessages: DmMessage[] = []
-      for (const m of t.messages) {
-        if (!m || typeof m.id !== 'string' || typeof m.createdAt !== 'number') continue
-        if (isStuckMediaPlaceholder(m) || isEphemeralPendingMessage(m)) {
-          threadScrubbed = true
-          needsRewrite = true
-          continue
-        }
-        validMessages.push({
-          ...m,
-          orderMs:
-            typeof m.orderMs === 'number' && Number.isFinite(m.orderMs) ? m.orderMs : undefined,
-        })
-      }
-      const previewWasStuck = isStuckMediaPlaceholder({ content: t.lastPreview })
-      if (previewWasStuck) {
-        needsRewrite = true
-      }
+  const needsOwnerUpgrade = Boolean(cleanOwner && (!isEnvelope || !envelopeOwner))
+  let needsRewrite = needsOwnerUpgrade
 
-      const rawUnread =
-        typeof t.unreadCount === 'number' && Number.isFinite(t.unreadCount) && t.unreadCount > 0
-          ? Math.floor(t.unreadCount)
-          : 0
-      let reconciledUnread = rawUnread
-      const cutoff = Math.max(dmReadAt[pk] ?? 0, dmClearedAt[pk] ?? 0)
-      if (validMessages.length === 0) {
-        reconciledUnread = 0
-      } else {
-        if (cutoff > 0) {
-          let newerIncomingCount = 0
-          for (const m of validMessages) {
-            if (!m.isOwn && m.createdAt > cutoff) {
-              newerIncomingCount += 1
-            }
+  const cleaned: DmThread[] = []
+  for (const t of parsed) {
+    if (
+      !t ||
+      typeof t.peerPubkey !== 'string' ||
+      t.peerPubkey.trim().length === 0 ||
+      !Array.isArray(t.messages)
+    ) {
+      needsRewrite = true
+      continue
+    }
+
+    // Auto-heal contaminated legacy arrays (or unowned envelopes): drop any thread with an own message signed by another profile
+    if (needsOwnerUpgrade && cleanOwner && hasForeignOwnMessage(t.messages, cleanOwner)) {
+      needsRewrite = true
+      continue
+    }
+
+    const pk = t.peerPubkey.trim().toLowerCase()
+    if (pk !== t.peerPubkey) {
+      needsRewrite = true
+    }
+    let threadScrubbed = false
+    const validMessages: DmMessage[] = []
+    for (const m of t.messages) {
+      if (!m || typeof m.id !== 'string' || typeof m.createdAt !== 'number') continue
+      if (isStuckMediaPlaceholder(m) || isEphemeralPendingMessage(m)) {
+        threadScrubbed = true
+        needsRewrite = true
+        continue
+      }
+      validMessages.push({
+        ...m,
+        orderMs:
+          typeof m.orderMs === 'number' && Number.isFinite(m.orderMs) ? m.orderMs : undefined,
+      })
+    }
+    const previewWasStuck = isStuckMediaPlaceholder({ content: t.lastPreview })
+    if (previewWasStuck) {
+      needsRewrite = true
+    }
+
+    const rawUnread =
+      typeof t.unreadCount === 'number' && Number.isFinite(t.unreadCount) && t.unreadCount > 0
+        ? Math.floor(t.unreadCount)
+        : 0
+    let reconciledUnread = rawUnread
+    const cutoff = Math.max(dmReadAt[pk] ?? 0, dmClearedAt[pk] ?? 0)
+    if (validMessages.length === 0) {
+      reconciledUnread = 0
+    } else {
+      if (cutoff > 0) {
+        let newerIncomingCount = 0
+        for (const m of validMessages) {
+          if (!m.isOwn && m.createdAt > cutoff) {
+            newerIncomingCount += 1
           }
-          reconciledUnread = Math.min(reconciledUnread, newerIncomingCount)
         }
-        const tail = validMessages[validMessages.length - 1]
-        if (
-          reconciledUnread > 0 &&
-          tail?.isOwn &&
-          !validMessages.some((m) => !m.isOwn && m.createdAt > tail.createdAt)
-        ) {
-          reconciledUnread = 0
-        }
+        reconciledUnread = Math.min(reconciledUnread, newerIncomingCount)
       }
-      if (reconciledUnread !== t.unreadCount) {
-        needsRewrite = true
+      const tail = validMessages[validMessages.length - 1]
+      if (
+        reconciledUnread > 0 &&
+        tail?.isOwn &&
+        !validMessages.some((m) => !m.isOwn && m.createdAt > tail.createdAt)
+      ) {
+        reconciledUnread = 0
       }
+    }
+    if (reconciledUnread !== t.unreadCount) {
+      needsRewrite = true
+    }
 
-      if (threadScrubbed || previewWasStuck) {
-        const tail = validMessages[validMessages.length - 1]
-        return {
-          ...t,
-          peerPubkey: pk,
-          messages: validMessages,
-          unreadCount: reconciledUnread,
-          lastPreview: tail ? formatDmPreviewForStorage(tail) : '',
-          lastMessageAt: tail ? tail.createdAt : t.lastMessageAt,
-        }
-      }
-      return {
+    if (threadScrubbed || previewWasStuck) {
+      const tail = validMessages[validMessages.length - 1]
+      cleaned.push({
         ...t,
         peerPubkey: pk,
         messages: validMessages,
         unreadCount: reconciledUnread,
-      }
-    })
+        lastPreview: tail ? formatDmPreviewForStorage(tail) : '',
+        lastMessageAt: tail ? tail.createdAt : t.lastMessageAt,
+      })
+    } else {
+      cleaned.push({
+        ...t,
+        peerPubkey: pk,
+        messages: validMessages,
+        unreadCount: reconciledUnread,
+      })
+    }
+  }
+
   if (needsRewrite) {
-    saveDmThreads(cleaned)
+    saveDmThreads(cleaned, cleanOwner ?? envelopeOwner ?? undefined)
   }
   return cleaned
 }
@@ -1143,12 +1229,17 @@ const DM_THREAD_SAVE_TIERS: ReadonlyArray<readonly [number, number]> = [
   [10, 10],
 ]
 
-export function saveDmThreads(threads: DmThread[]): void {
+export function saveDmThreads(threads: DmThread[], ownerPubkey?: string): void {
+  if (isProfileVaultSwapPending()) return
   if (typeof localStorage === 'undefined') return
+  const cleanOwner = normalizeDmOwnerPubkey(ownerPubkey)
   for (const [maxThreads, maxMsgs] of DM_THREAD_SAVE_TIERS) {
     const capped = buildCappedDmThreads(threads, maxThreads, maxMsgs)
+    const payload: DmThreadsEnvelopeV2 | DmThread[] = cleanOwner
+      ? { v: 2, ownerPubkey: cleanOwner, threads: capped }
+      : capped
     try {
-      localStorage.setItem(KEYS.dmThreads, JSON.stringify(capped))
+      localStorage.setItem(KEYS.dmThreads, JSON.stringify(payload))
       return
     } catch {
       // Progressively trim on QuotaExceededError so unreadCount = 0 persistence never silently fails
@@ -1203,8 +1294,10 @@ export function scrubAllPersistedStuckPlaceholders(): number {
       }
     }
 
-    // Sweep DM threads bucket (including unopened threads & stale lastPreview)
-    const rawThreads = safeJsonParse<DmThread[]>(safeGet(KEYS.dmThreads), [])
+    // Sweep DM threads bucket (supports both v2 owner envelope and legacy array)
+    const { envelopeOwner, threads: rawThreads } = parseDmThreadsStoragePayload(
+      safeGet(KEYS.dmThreads)
+    )
     if (Array.isArray(rawThreads) && rawThreads.length > 0) {
       let dmChanged = false
       const cleanedThreads = rawThreads
@@ -1238,7 +1331,7 @@ export function scrubAllPersistedStuckPlaceholders(): number {
           return t
         })
       if (dmChanged) {
-        saveDmThreads(cleanedThreads)
+        saveDmThreads(cleanedThreads, envelopeOwner ?? undefined)
       }
     }
   } catch {
@@ -1266,6 +1359,7 @@ export function loadDmClearedAt(): Record<string, number> {
 }
 
 export function saveDmClearedAt(map: Record<string, number>): void {
+  if (isProfileVaultSwapPending()) return
   const normalized = new Map<string, number>()
   for (const [rawKey, rawVal] of Object.entries(map)) {
     const pk = rawKey.trim().toLowerCase()
@@ -1297,6 +1391,7 @@ export function loadDmReadAt(): Record<string, number> {
 }
 
 export function saveDmReadAt(map: Record<string, number>): void {
+  if (isProfileVaultSwapPending()) return
   const normalized = new Map<string, number>()
   for (const [rawKey, rawVal] of Object.entries(map)) {
     const pk = rawKey.trim().toLowerCase()
@@ -1329,6 +1424,7 @@ export function loadDmSeenWrapIds(): string[] {
 }
 
 export function saveDmSeenWrapIds(ids: Iterable<string>): void {
+  if (isProfileVaultSwapPending()) return
   const ordered = new Set<string>()
   for (const raw of ids) {
     if (typeof raw !== 'string') continue

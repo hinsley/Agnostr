@@ -44,6 +44,7 @@ import {
   saveTranscriptionConfig,
   type PersistedMemoTranscriptEntry,
 } from '../lib/storage.ts'
+import { isProfileVaultSwapPending } from '../lib/profileVault.ts'
 import type {
   WorkerInMessage,
   WorkerOutMessage,
@@ -1449,6 +1450,7 @@ export function useTranscription(
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (typeof document === 'undefined') return
+      if (isProfileVaultSwapPending()) return
       if (document.visibilityState === 'visible') {
         sweepExpiredCallTranscripts()
       } else if (document.visibilityState === 'hidden') {
@@ -1459,6 +1461,7 @@ export function useTranscription(
     }
 
     const persistUnsavedOnExit = () => {
+      if (isProfileVaultSwapPending()) return
       const callId = activeCallRef.current?.callId ?? lastCallIdRef.current
       const entries = liveCaptionsRef.current
       if (!callId || entries.length === 0) return

@@ -107,6 +107,12 @@ function isProfileScopedStorageKey(key: string): boolean {
   return key.startsWith('agnostr:') || key.startsWith('agnostr_') || key === 'ephemeral_sk'
 }
 
+let profileVaultSwapPending = false
+
+export function isProfileVaultSwapPending(): boolean {
+  return profileVaultSwapPending
+}
+
 function triggerAppReload(): void {
   if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
     window.location.reload()
@@ -838,20 +844,26 @@ export async function switchToProfile(
   }
   flushProfileSeenEventIds()
 
-  clearActiveProfileStorage()
-  if (targetBucket) {
-    restoreBucketEntriesToLocalStorage(targetBucket.entries)
-  }
+  profileVaultSwapPending = true
+  try {
+    clearActiveProfileStorage()
+    if (targetBucket) {
+      restoreBucketEntriesToLocalStorage(targetBucket.entries)
+    }
 
-  const now = Date.now()
-  if (targetIdx >= 0) {
-    const next = [...list]
-    next[targetIdx] = { ...next[targetIdx], lastUsedAt: now }
-    saveProfilesRegistry(next)
+    const now = Date.now()
+    if (targetIdx >= 0) {
+      const next = [...list]
+      next[targetIdx] = { ...next[targetIdx], lastUsedAt: now }
+      saveProfilesRegistry(next)
+    }
+    safeSet(ACTIVE_PROFILE_ID_KEY, tgtPk)
+    markProfileChecked(tgtPk)
+    triggerAppReload()
+  } catch (err) {
+    profileVaultSwapPending = false
+    throw err
   }
-  safeSet(ACTIVE_PROFILE_ID_KEY, tgtPk)
-  markProfileChecked(tgtPk)
-  triggerAppReload()
   return true
 }
 
@@ -879,9 +891,6 @@ export async function createAndSwitchProfile(
   const nick = opts?.nickname?.trim().slice(0, 24) || generateRandomNickname()
   const now = Date.now()
 
-  clearActiveProfileStorage()
-  seedFreshAutoProfileLocalStorage(deviceSeedHex, nick)
-
   const record: ProfileAccountRecord = {
     id: pubkey,
     pubkey,
@@ -892,12 +901,21 @@ export async function createAndSwitchProfile(
     lastUsedAt: now,
   }
 
-  const list = loadProfilesRegistry().filter((p) => p.id !== pubkey)
-  saveProfilesRegistry([...list, record])
-  safeSet(ACTIVE_PROFILE_ID_KEY, pubkey)
-  markProfileChecked(pubkey)
-  await snapshotCurrentProfileToVault(pubkey)
-  triggerAppReload()
+  profileVaultSwapPending = true
+  try {
+    clearActiveProfileStorage()
+    seedFreshAutoProfileLocalStorage(deviceSeedHex, nick)
+
+    const list = loadProfilesRegistry().filter((p) => p.id !== pubkey)
+    saveProfilesRegistry([...list, record])
+    safeSet(ACTIVE_PROFILE_ID_KEY, pubkey)
+    markProfileChecked(pubkey)
+    await snapshotCurrentProfileToVault(pubkey)
+    triggerAppReload()
+  } catch (err) {
+    profileVaultSwapPending = false
+    throw err
+  }
   return record
 }
 
@@ -932,12 +950,6 @@ export async function importAndSwitchProfile(
   const nick = opts?.nickname?.trim().slice(0, 24) || generateRandomNickname()
   const now = Date.now()
 
-  clearActiveProfileStorage()
-  safeSet('agnostr:v2:device_seed', parsed.secretKeyHex)
-  safeSet('agnostr:v2:local_secret', parsed.secretKeyHex)
-  safeSet('agnostr:v2:sign_mode', 'local')
-  safeSet('agnostr:v2:nickname', nick)
-
   const record: ProfileAccountRecord = {
     id: parsed.pubkey,
     pubkey: parsed.pubkey,
@@ -948,11 +960,23 @@ export async function importAndSwitchProfile(
     lastUsedAt: now,
   }
 
-  saveProfilesRegistry([...list, record])
-  safeSet(ACTIVE_PROFILE_ID_KEY, parsed.pubkey)
-  markProfileChecked(parsed.pubkey)
-  await snapshotCurrentProfileToVault(parsed.pubkey)
-  triggerAppReload()
+  profileVaultSwapPending = true
+  try {
+    clearActiveProfileStorage()
+    safeSet('agnostr:v2:device_seed', parsed.secretKeyHex)
+    safeSet('agnostr:v2:local_secret', parsed.secretKeyHex)
+    safeSet('agnostr:v2:sign_mode', 'local')
+    safeSet('agnostr:v2:nickname', nick)
+
+    saveProfilesRegistry([...list, record])
+    safeSet(ACTIVE_PROFILE_ID_KEY, parsed.pubkey)
+    markProfileChecked(parsed.pubkey)
+    await snapshotCurrentProfileToVault(parsed.pubkey)
+    triggerAppReload()
+  } catch (err) {
+    profileVaultSwapPending = false
+    throw err
+  }
   return { ok: true, profile: record }
 }
 
@@ -991,27 +1015,30 @@ export async function deleteStoredProfile(
   if (remaining.length > 0) {
     const nextProfile = [...remaining].sort((a, b) => b.lastUsedAt - a.lastUsedAt)[0]
     const nextBucket = await readBucket(nextProfile.id)
-    clearActiveProfileStorage()
-    if (nextBucket) {
-      restoreBucketEntriesToLocalStorage(nextBucket.entries)
+    profileVaultSwapPending = true
+    try {
+      clearActiveProfileStorage()
+      if (nextBucket) {
+        restoreBucketEntriesToLocalStorage(nextBucket.entries)
+      }
+      const now = Date.now()
+      const updatedRemaining = remaining.map((p) =>
+        p.id === nextProfile.id ? { ...p, lastUsedAt: now } : p
+      )
+      saveProfilesRegistry(updatedRemaining)
+      safeSet(ACTIVE_PROFILE_ID_KEY, nextProfile.id)
+      markProfileChecked(nextProfile.id)
+      triggerAppReload()
+      return { deleted: true, reloaded: true, profiles: updatedRemaining }
+    } catch (err) {
+      profileVaultSwapPending = false
+      throw err
     }
-    const now = Date.now()
-    const updatedRemaining = remaining.map((p) =>
-      p.id === nextProfile.id ? { ...p, lastUsedAt: now } : p
-    )
-    saveProfilesRegistry(updatedRemaining)
-    safeSet(ACTIVE_PROFILE_ID_KEY, nextProfile.id)
-    markProfileChecked(nextProfile.id)
-    triggerAppReload()
-    return { deleted: true, reloaded: true, profiles: updatedRemaining }
   }
 
   const { deviceSeedHex, pubkey, npub } = generateFreshSeedKeypair()
   const nick = generateRandomNickname()
   const now = Date.now()
-  clearActiveProfileStorage()
-  seedFreshAutoProfileLocalStorage(deviceSeedHex, nick)
-
   const freshRecord: ProfileAccountRecord = {
     id: pubkey,
     pubkey,
@@ -1021,11 +1048,19 @@ export async function deleteStoredProfile(
     createdAt: now,
     lastUsedAt: now,
   }
-  saveProfilesRegistry([freshRecord])
-  safeSet(ACTIVE_PROFILE_ID_KEY, pubkey)
-  markProfileChecked(pubkey)
-  await snapshotCurrentProfileToVault(pubkey)
-  triggerAppReload()
+  profileVaultSwapPending = true
+  try {
+    clearActiveProfileStorage()
+    seedFreshAutoProfileLocalStorage(deviceSeedHex, nick)
+    saveProfilesRegistry([freshRecord])
+    safeSet(ACTIVE_PROFILE_ID_KEY, pubkey)
+    markProfileChecked(pubkey)
+    await snapshotCurrentProfileToVault(pubkey)
+    triggerAppReload()
+  } catch (err) {
+    profileVaultSwapPending = false
+    throw err
+  }
   return { deleted: true, reloaded: true, profiles: [freshRecord] }
 }
 

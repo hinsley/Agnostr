@@ -8,7 +8,11 @@ import {
   type DmReactionUpdate,
 } from '../lib/dmMessageActions.ts'
 import { rememberLiveDmPush } from '../lib/pushDisplay.ts'
-import { flushProfileSeenEventIds, recordProfileSeenEventIds } from '../lib/profileVault.ts'
+import {
+  flushProfileSeenEventIds,
+  isProfileVaultSwapPending,
+  recordProfileSeenEventIds,
+} from '../lib/profileVault.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PushPokePayload } from '../types/notifications.ts'
 import type {
@@ -184,9 +188,26 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     onError,
   } = opts
 
-  const [threads, setThreads] = useState<DmThread[]>(() => loadDmThreads())
+  const getOwnerPubkey = useCallback(
+    () => identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase(),
+    [identityManager]
+  )
+  const persistThreads = useCallback(
+    (nextThreads: DmThread[]) => {
+      if (isProfileVaultSwapPending()) return
+      saveDmThreads(nextThreads, getOwnerPubkey())
+    },
+    [getOwnerPubkey]
+  )
+
+  const [threads, setThreads] = useState<DmThread[]>(() =>
+    loadDmThreads(identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase())
+  )
   const [dmClearedAt, setDmClearedAt] = useState<Record<string, number>>(() => loadDmClearedAt())
   const [dmReadAt, setDmReadAt] = useState<Record<string, number>>(() => loadDmReadAt())
+  const lastOwnerPubkeyRef = useRef<string>(
+    identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase()
+  )
   const dmClearedAtRef = useRef<Record<string, number>>(dmClearedAt)
   const dmReadAtRef = useRef<Record<string, number>>(dmReadAt)
   const threadsRef = useRef<DmThread[]>(threads)
@@ -290,6 +311,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       window.clearTimeout(seenWrapFlushTimerRef.current)
       seenWrapFlushTimerRef.current = null
     }
+    if (isProfileVaultSwapPending()) return
     saveDmSeenWrapIds(processedWrapIdsRef.current)
   }, [])
 
@@ -309,22 +331,101 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     if (schedulePersist && seenWrapFlushTimerRef.current === null && typeof window !== 'undefined') {
       seenWrapFlushTimerRef.current = window.setTimeout(() => {
         seenWrapFlushTimerRef.current = null
+        if (isProfileVaultSwapPending()) return
         saveDmSeenWrapIds(processedWrapIdsRef.current)
       }, 400)
     }
   }, [])
 
   const flushDmPersistence = useCallback(() => {
+    if (isProfileVaultSwapPending()) return
     saveDmReadAt(dmReadAtRef.current)
     saveDmClearedAt(dmClearedAtRef.current)
-    saveDmThreads(threadsRef.current)
+    saveDmThreads(threadsRef.current, getOwnerPubkey())
     persistSeenWrapIdsNow()
     flushProfileSeenEventIds()
-  }, [persistSeenWrapIdsNow])
+  }, [getOwnerPubkey, persistSeenWrapIdsNow])
 
-  // Hydrate persistent seen wrap IDs + existing loaded thread message/wire IDs synchronously before subscriptions mount
+  const removeUnconfirmedDm = useCallback((peerPubkey: string, messageId: string) => {
+    const pk = peerPubkey.trim().toLowerCase()
+    const cleanId = messageId.trim()
+    if (!pk || !cleanId) return
+    const strip = (list: DmThread[]): DmThread[] => {
+      let mutated = false
+      const next = list.map((t) => {
+        if (t.peerPubkey.toLowerCase() !== pk) return t
+        const target = t.messages.find((m) => m.id === cleanId)
+        if (!target || !target.isOwn || !isUnconfirmed(target)) return t
+        mutated = true
+        const remaining = t.messages.filter((m) => m.id !== cleanId)
+        const tail = remaining.at(-1)
+        return {
+          ...t,
+          messages: remaining,
+          lastMessageAt: tail?.createdAt ?? 0,
+          lastPreview: tail ? formatDmPreview(tail) : '',
+        }
+      })
+      if (!mutated) return list
+      return [...next].sort((a, b) => b.lastMessageAt - a.lastMessageAt)
+    }
+    const syncNext = strip(threadsRef.current)
+    if (syncNext !== threadsRef.current) {
+      threadsRef.current = syncNext
+      persistThreads(syncNext)
+    }
+    setThreads((prev) => {
+      const next = strip(prev)
+      if (next !== prev) persistThreads(next)
+      return next
+    })
+  }, [persistThreads])
+
+  const discardFailedDm = useCallback(
+    (peerPubkey: string, messageId: string) => {
+      const cleanId = messageId.trim()
+      if (!cleanId) return
+      chatRetries.discard(cleanId)
+      removeUnconfirmedDm(peerPubkey, cleanId)
+    },
+    [removeUnconfirmedDm]
+  )
+
+  // Strict owner isolation on in-place identity switches (setLocalSecret / rotateEphemeral / NIP-07)
+  // + synchronous hydration of seen wrap IDs before subscriptions mount
   useLayoutEffect(() => {
-    const persistedWrapIds = loadDmSeenWrapIds()
+    const nextOwner = getOwnerPubkey()
+    const ownerChanged = lastOwnerPubkeyRef.current !== nextOwner
+    if (ownerChanged) {
+      lastOwnerPubkeyRef.current = nextOwner
+      if (seenWrapFlushTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(seenWrapFlushTimerRef.current)
+        seenWrapFlushTimerRef.current = null
+      }
+      dmSendQueueRef.current.clearAll()
+      processedWrapIdsRef.current.clear()
+      pendingReactions.current.clear()
+      outgoingReactions.current.clear()
+      updateOptimisticReactions()
+
+      const nextThreads = loadDmThreads(nextOwner)
+      threadsRef.current = nextThreads
+      setThreads(nextThreads)
+
+      const nextClearedAt = nextThreads.length > 0 ? loadDmClearedAt() : {}
+      const nextReadAt = nextThreads.length > 0 ? loadDmReadAt() : {}
+      dmClearedAtRef.current = nextClearedAt
+      setDmClearedAt(nextClearedAt)
+      dmReadAtRef.current = nextReadAt
+      setDmReadAt(nextReadAt)
+      if (!isProfileVaultSwapPending() && nextThreads.length === 0) {
+        saveDmClearedAt({})
+        saveDmReadAt({})
+        saveDmSeenWrapIds([])
+      }
+    }
+
+    const persistedWrapIds = ownerChanged && threadsRef.current.length === 0 ? [] : loadDmSeenWrapIds()
     const seedProfileSeenIds: string[] = []
     for (const id of persistedWrapIds) {
       processedWrapIdsRef.current.add(id)
@@ -345,26 +446,30 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
     }
     if (seedProfileSeenIds.length > 0) {
-      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
-      recordProfileSeenEventIds(masterPk, seedProfileSeenIds)
+      recordProfileSeenEventIds(nextOwner, seedProfileSeenIds)
     }
-  }, [identityManager, identityVersion])
+  }, [getOwnerPubkey, identityVersion, updateOptimisticReactions])
 
-  // Flush debounced DM persistence on pagehide / unmount so reloads & profile switches never lose read/seen state
+  // Flush debounced DM persistence on pagehide / unmount so reloads never lose read/seen state,
+  // while strictly skipping writes during profile vault swaps so old-profile state never leaks
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onPageHide = () => {
+      if (isProfileVaultSwapPending()) return
       flushDmPersistence()
     }
     window.addEventListener('pagehide', onPageHide)
     return () => {
       window.removeEventListener('pagehide', onPageHide)
-      persistSeenWrapIdsNow()
+      if (!isProfileVaultSwapPending()) {
+        persistSeenWrapIdsNow()
+      }
     }
   }, [flushDmPersistence, persistSeenWrapIdsNow])
 
   const markPeerReadSync = useCallback(
     (peerPubkey: string, extraMaxSec?: number) => {
+      if (isProfileVaultSwapPending()) return
       const pk = peerPubkey.trim().toLowerCase()
       if (!pk) return
       const curIdx = threadsRef.current.findIndex((t) => t.peerPubkey.toLowerCase() === pk)
@@ -387,20 +492,20 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         const syncCopy = [...threadsRef.current]
         syncCopy[curIdx] = { ...syncCopy[curIdx], unreadCount: 0 }
         threadsRef.current = syncCopy
-        saveDmThreads(syncCopy)
+        persistThreads(syncCopy)
       }
       setThreads((prev) => {
         const idx = prev.findIndex((t) => t.peerPubkey.toLowerCase() === pk)
         if (idx === -1 || prev[idx].unreadCount === 0) return prev
         const copy = [...prev]
         copy[idx] = { ...copy[idx], unreadCount: 0 }
-        saveDmThreads(copy)
+        persistThreads(copy)
         return copy
       })
       persistSeenWrapIdsNow()
       flushProfileSeenEventIds()
     },
-    [persistSeenWrapIdsNow]
+    [persistSeenWrapIdsNow, persistThreads]
   )
 
   // Immediately clear persisted unread counts on any DM thread whose peer is muted/blocked
@@ -416,21 +521,24 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         return t
       })
       if (changed) {
-        saveDmThreads(next)
+        persistThreads(next)
         return next
       }
       return prev
     })
-  }, [blockedPubkeys])
+  }, [blockedPubkeys, persistThreads])
 
   useEffect(() => {
     onIncomingRef.current = onIncomingDm
   }, [onIncomingDm])
 
-  // Persist threads on change
+  // Persist threads on change (strictly bound to current owner & skipped during profile vault swap)
   useEffect(() => {
-    saveDmThreads(threads)
-  }, [threads])
+    if (isProfileVaultSwapPending()) return
+    const owner = getOwnerPubkey()
+    if (lastOwnerPubkeyRef.current !== owner) return
+    saveDmThreads(threads, owner)
+  }, [threads, getOwnerPubkey])
 
   // Mark active thread read whenever opened and persist synchronously so profile switches never see stale unread counts
   useEffect(() => {
@@ -719,7 +827,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           }
           const copy = [...prev]
           copy[idx] = target
-          saveDmThreads(copy)
+          persistThreads(copy)
           return copy
         }
         target = {
@@ -734,7 +842,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           lastPreview: '',
         }
         const next = [target, ...prev]
-        saveDmThreads(next)
+        persistThreads(next)
         return next
       })
       flushProfileSeenEventIds()
@@ -753,7 +861,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         }
       )
     },
-    [identityManager, presenceTracker, markPeerReadSync]
+    [identityManager, presenceTracker, markPeerReadSync, persistThreads]
   )
 
   const sendDirectMessage = useCallback(
@@ -846,13 +954,19 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
       const queueAttempt = (attempt: () => Promise<boolean>) =>
         dmSendQueueRef.current.enqueue(`dm:${pk}`, attempt, () => false)
+      let discarded = false
+      const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
+      const onDiscard = () => {
+        discarded = true
+        removeUnconfirmedDm(pk, localMsgId)
+      }
       const attempt = async (): Promise<boolean> => {
-        if (identityManager.getWipeGeneration() !== wipeGen) return false
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         try {
           setThreads((prev) => prev.map((t) => t.peerPubkey.toLowerCase() === pk ? { ...t, messages: t.messages.map((m) =>
             m.id === localMsgId ? { ...m, deliveryStatus: 'sending' } : m) } : t))
           if (!await pool.waitForChatRelay(targetRelays)) throw new Error('No connected DM relay accepted the message.')
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
             content,
             recipientPubkey: pk,
@@ -861,13 +975,13 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             messageId: localMsgId,
             action: target ? { type: 'reply', targetId: target } : undefined,
           })
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
           return await publishChatWire({
             rowId: localMsgId,
             publish: (ack) => pool.publish([...new Set([...targetRelays, ...dmRelaysRef.current])], event, undefined, ack),
-            isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+            isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
             update: (deliveryStatus) => setThreads((prev) => prev.map((t) => {
               if (t.peerPubkey.toLowerCase() !== pk) return t
@@ -887,10 +1001,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               eventId: localMsgId,
             }),
             onFailure: (reason) => onErrorRef.current?.('DM failed to publish', reason, localMsgId),
+            onDiscard,
           })
         } catch (err) {
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
-          chatRetries.hold(localMsgId, () => queueAttempt(attempt))
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          chatRetries.hold(localMsgId, () => queueAttempt(attempt), undefined, onDiscard)
           setThreads((prev) =>
             prev.map((t) => {
               if (t.peerPubkey.toLowerCase() !== pk) return t
@@ -912,7 +1027,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
       return await queueAttempt(attempt)
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
   )
 
   const sendDirectVoiceMemo = useCallback(
@@ -1041,8 +1156,16 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           return false
         })
 
+      let discarded = false
+      const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
+      const onDiscard = () => {
+        discarded = true
+        releaseOptimisticOnce()
+        removeUnconfirmedDm(pk, localMsgId)
+      }
+
       const attempt = async (): Promise<boolean> => {
-        if (identityManager.getWipeGeneration() !== wipeGen) {
+        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
           releaseOptimisticOnce()
           return false
         }
@@ -1072,7 +1195,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               typeof voiceMemoOrLoader === 'function'
                 ? await voiceMemoOrLoader()
                 : voiceMemoOrLoader
-            if (identityManager.getWipeGeneration() !== wipeGen) {
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
               releaseOptimisticOnce()
               return false
             }
@@ -1104,7 +1227,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           if (!(await pool.waitForChatRelay(targetRelays))) {
             throw new Error('No connected DM relay accepted the message.')
           }
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
             content: wireContent,
             recipientPubkey: pk,
@@ -1113,14 +1236,14 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             messageId: localMsgId,
             action: target ? { type: 'reply', targetId: target } : undefined,
           })
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
           return await publishChatWire({
             rowId: localMsgId,
             publish: (ack) =>
               pool.publish([...new Set([...targetRelays, ...dmRelaysRef.current])], event, undefined, ack),
-            isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+            isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
             update: (deliveryStatus) =>
               setThreads((prev) =>
@@ -1165,14 +1288,15 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               }),
             onFailure: (reason) =>
               onErrorRef.current?.('Encrypted voice DM failed', reason, localMsgId),
+            onDiscard,
           })
         } catch (err) {
-          if (identityManager.getWipeGeneration() !== wipeGen) {
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
             releaseOptimisticOnce()
             return false
           }
           if (inserted) {
-            chatRetries.hold(localMsgId, () => queueAttempt(attempt))
+            chatRetries.hold(localMsgId, () => queueAttempt(attempt), undefined, onDiscard)
             setThreads((prev) =>
               prev.map((t) => {
                 if (t.peerPubkey.toLowerCase() !== pk) return t
@@ -1201,7 +1325,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
       return await queueAttempt(attempt)
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
   )
 
   const sendDirectImageAttachment = useCallback(
@@ -1304,9 +1428,15 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               return [created, ...prev]
             })
 
+            let discarded = false
+            const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
+            const onDiscard = () => {
+              discarded = true
+              removeUnconfirmedDm(pk, localMsgId)
+            }
             const wireContent = encodeDmImagePayload(imageAttachment, cleanCaption)
             await pool.waitForChatRelay(targetRelays)
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
               content: wireContent,
               recipientPubkey: pk,
@@ -1315,13 +1445,13 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               messageId: localMsgId,
               action: target ? { type: 'reply', targetId: target } : undefined,
             })
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             markWrapIdSeen(event.id, true)
             recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
             return await publishChatWire({
               rowId: localMsgId,
               publish: (ack) => pool.publish([...new Set([...targetRelays, ...dmRelaysRef.current])], event, undefined, ack),
-              isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+              isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
               queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
               update: (deliveryStatus) => setThreads((prev) => prev.map((t) => {
                 if (t.peerPubkey.toLowerCase() !== pk) return t
@@ -1341,9 +1471,10 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                 eventId: localMsgId,
               }),
               onFailure: (reason) => onErrorRef.current?.('Encrypted image DM failed', reason, localMsgId),
+              onDiscard,
             })
           } catch (err) {
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
+            if (chatRetries.isDiscarded(localMsgId) || identityManager.getWipeGeneration() !== wipeGen) return false
             if (inserted) {
               setThreads((prev) =>
                 prev.map((t) => {
@@ -1367,7 +1498,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         () => false
       )
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
   )
 
   const sendTorrentMessage = useCallback(
@@ -1470,9 +1601,15 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               return [created, ...prev]
             })
 
+            let discarded = false
+            const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
+            const onDiscard = () => {
+              discarded = true
+              removeUnconfirmedDm(pk, localMsgId)
+            }
             const wireContent = encodeDmTorrentPayload(localTorrent, cleanCaption)
             await pool.waitForChatRelay(targetRelays)
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
               content: wireContent,
               recipientPubkey: pk,
@@ -1481,7 +1618,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               messageId: localMsgId,
               action: target ? { type: 'reply', targetId: target } : undefined,
             })
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             markWrapIdSeen(event.id, true)
             recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
             return await publishChatWire({
@@ -1493,7 +1630,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                   undefined,
                   ack
                 ),
-              isCurrent: () => identityManager.getWipeGeneration() === wipeGen,
+              isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
               queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
               update: (deliveryStatus) =>
                 setThreads((prev) =>
@@ -1538,9 +1675,10 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                 }),
               onFailure: (reason) =>
                 onErrorRef.current?.('Encrypted file DM failed', reason, localMsgId),
+              onDiscard,
             })
           } catch (err) {
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
+            if (chatRetries.isDiscarded(localMsgId) || identityManager.getWipeGeneration() !== wipeGen) return false
             if (inserted) {
               setThreads((prev) =>
                 prev.map((t) => {
@@ -1564,7 +1702,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         () => false
       )
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
   )
 
   const sendDmReaction = useCallback(async (peer: string, messageId: string, emoji: string) => {
@@ -1629,16 +1767,16 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       t.peerPubkey.toLowerCase() === pk ? { ...t, peerPubkey: pk, messages: [], lastPreview: '', unreadCount: 0 } : t
     )
     threadsRef.current = syncNext
-    saveDmThreads(syncNext)
+    persistThreads(syncNext)
     setThreads((prev) => {
       const next = prev.map((t) =>
         t.peerPubkey.toLowerCase() === pk ? { ...t, peerPubkey: pk, messages: [], lastPreview: '', unreadCount: 0 } : t
       )
-      saveDmThreads(next)
+      persistThreads(next)
       return next
     })
     markPeerReadSync(pk, clearSec)
-  }, [dropReactionsForPeer, markPeerReadSync])
+  }, [dropReactionsForPeer, markPeerReadSync, persistThreads])
 
   const closeThread = useCallback((peerPubkey: string) => {
     const pk = peerPubkey.trim().toLowerCase()
@@ -1660,14 +1798,14 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     saveDmClearedAt(nextClearedAt)
     const syncNext = threadsRef.current.filter((t) => t.peerPubkey.toLowerCase() !== pk)
     threadsRef.current = syncNext
-    saveDmThreads(syncNext)
+    persistThreads(syncNext)
     setThreads((prev) => {
       const next = prev.filter((t) => t.peerPubkey.toLowerCase() !== pk)
-      saveDmThreads(next)
+      persistThreads(next)
       return next
     })
     markPeerReadSync(pk, clearSec)
-  }, [dropReactionsForPeer, markPeerReadSync])
+  }, [dropReactionsForPeer, markPeerReadSync, persistThreads])
 
   const mergeSyncedDmClearedAt = useCallback((remoteClearedAt: Record<string, number>): number => {
     const nextMap: Record<string, number> = { ...dmClearedAtRef.current }
@@ -1717,13 +1855,13 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         }
       }
       if (mutated) {
-        saveDmThreads(next)
+        persistThreads(next)
         return next
       }
       return prev
     })
     return changedCount
-  }, [])
+  }, [persistThreads])
 
   const mergeSyncedDmReadAt = useCallback((remoteReadAt: Record<string, number>): number => {
     const nextMap: Record<string, number> = { ...dmReadAtRef.current }
@@ -1765,18 +1903,18 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     const syncReconciled = reconcileThreads(threadsRef.current)
     if (syncReconciled.mutated) {
       threadsRef.current = syncReconciled.next
-      saveDmThreads(syncReconciled.next)
+      persistThreads(syncReconciled.next)
     }
     setThreads((prev) => {
       const res = reconcileThreads(prev)
       if (res.mutated) {
-        saveDmThreads(res.next)
+        persistThreads(res.next)
         return res.next
       }
       return prev
     })
     return changedCount
-  }, [])
+  }, [persistThreads])
 
   const mergeSyncedDmMessages = useCallback(
     (
@@ -1955,8 +2093,10 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     setDmReadAt({})
     saveDmReadAt({})
     saveDmSeenWrapIds([])
+    threadsRef.current = []
+    persistThreads([])
     setThreads([])
-  }, [updateOptimisticReactions])
+  }, [persistThreads, updateOptimisticReactions])
 
   const sanitizedThreads = useMemo(
     () =>
@@ -1988,6 +2128,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     ensureThread,
     sendDirectMessage,
     sendDmReaction,
+    discardFailedDm,
     sendDirectVoiceMemo,
     sendDirectImageAttachment,
     sendTorrentMessage,

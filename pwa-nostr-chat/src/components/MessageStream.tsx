@@ -2611,11 +2611,29 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       onRetrySend={msg.isOwn && msg.deliveryStatus === 'failed' && chatRetries.has(msg.id)
                         ? () => void chatRetries.retry(msg.id).catch(() => engine.pushToast('error', 'Retry failed'))
                         : undefined}
+                      onDiscardFailed={
+                        msg.isOwn && msg.deliveryStatus === 'failed'
+                          ? () => {
+                              chatRetries.discard(msg.id)
+                              for (const t of engine.toasts) {
+                                if (t.retryMessageId === msg.id) engine.dismissToast(t.id)
+                              }
+                              if (isDm && dmThread) {
+                                engine.discardFailedDm(dmThread.peerPubkey, msg.id)
+                              } else if (isServer) {
+                                engine.servers.discardFailedServerMessage(msg.id)
+                              } else {
+                                engine.discardFailedChannelMessage(msg.id, engine.activeGeohash)
+                              }
+                            }
+                          : undefined
+                      }
                       resolveReactorName={resolveReactorName}
                       onDelete={
                         isServer &&
                         !msg.isSystem &&
                         !msg.isBlockedPlaceholder &&
+                        !isUnconfirmed(msg) &&
                         engine.servers.canDeleteMessages
                           ? handleDeleteServerMessage
                           : undefined
