@@ -39,18 +39,21 @@ Optionally pass `--pair-token <32-hex>` from the **Aggregate -> Set Up This Comp
 # Run in foreground
 aggregate-host run
 
-# Or install OS background login service (LaunchAgent / systemd --user / Windows Task)
+# Or install OS background login service (macOS Aggregate Host.app LaunchAgent / systemd --user / Windows Task)
 aggregate-host install-service
 
-# Check status, host npub, displays, and service state
+# Trigger macOS Screen Recording & Accessibility prompts for ~/Applications/Aggregate Host.app
+aggregate-host request-permissions
+
+# Check status, host npub, displays, permissions, and service state
 aggregate-host status
 
-# Remove background service
+# Remove background service (and ~/Applications/Aggregate Host.app on macOS)
 aggregate-host uninstall-service
 ```
 
 ## OS Permissions
 
-- **macOS**: Grant **Screen & System Audio Recording** and **Accessibility** permissions to `aggregate-host` in *System Settings -> Privacy & Security*.
+- **macOS**: `install-service` packages the daemon into `~/Applications/Aggregate Host.app` and `request-permissions` registers it with macOS privacy prompts. Enable **Aggregate Host** in *System Settings -> Privacy & Security -> Screen & System Audio Recording* (click **+** and select `~/Applications/Aggregate Host.app` if not listed yet) and in *Accessibility*, then run `aggregate-host install-service` once to restart with the new permissions.
 - **Linux**: Works directly on X11; on Wayland, approve the desktop portal prompt when connecting.
 - **Windows**: Allow peer-to-peer WebRTC traffic through Windows Defender Firewall if prompted.

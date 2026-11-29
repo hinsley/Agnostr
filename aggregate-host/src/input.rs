@@ -1,6 +1,7 @@
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::capture::DisplayBounds;
@@ -108,14 +109,29 @@ impl InputController {
     }
 }
 
+fn build_enigo_settings() -> Settings {
+    #[allow(unused_mut)]
+    let mut settings = Settings::default();
+    #[cfg(target_os = "macos")]
+    {
+        // Never let enigo spam repeated macOS Accessibility prompts on session connect/input;
+        // TCC registration is handled explicitly by `aggregate-host request-permissions`.
+        settings.open_prompt_to_get_permissions = false;
+    }
+    settings
+}
+
 fn input_worker_thread(mut bounds: DisplayBounds, rx: mpsc::Receiver<InputCommand>) {
-    let mut enigo = match Enigo::new(&Settings::default()) {
+    let settings = build_enigo_settings();
+    let mut enigo = match Enigo::new(&settings) {
         Ok(e) => Some(e),
         Err(err) => {
-            warn!(error = %err, "Unable to initialize OS input controller (check Accessibility permissions)");
+            warn!(error = %err, "Unable to initialize OS input controller (grant Accessibility to Aggregate Host in System Settings)");
             None
         }
     };
+    let mut last_init_attempt = Instant::now();
+    const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -128,8 +144,12 @@ fn input_worker_thread(mut bounds: DisplayBounds, rx: mpsc::Receiver<InputComman
                     set_clipboard_text(text);
                     continue;
                 }
-                if enigo.is_none() {
-                    enigo = Enigo::new(&Settings::default()).ok();
+                if enigo.is_none() && last_init_attempt.elapsed() >= RETRY_INTERVAL {
+                    last_init_attempt = Instant::now();
+                    let retry_settings = build_enigo_settings();
+                    if let Ok(e) = Enigo::new(&retry_settings) {
+                        enigo = Some(e);
+                    }
                 }
                 if let Some(ref mut e) = enigo {
                     apply_input_msg(e, &bounds, msg);

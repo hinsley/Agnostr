@@ -3,8 +3,13 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{resize, FilterType};
 use image::RgbaImage;
 use std::io::Cursor;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::nostr_signal::DisplayInfo;
+
+#[cfg(target_os = "macos")]
+static SCREEN_CAPTURE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct DisplayBounds {
@@ -79,6 +84,19 @@ pub fn max_width_for_bitrate(bitrate_kbps: u32) -> u32 {
 }
 
 pub fn capture_display_rgba(display_index: usize, max_width: u32) -> Result<CapturedFrame> {
+    #[cfg(target_os = "macos")]
+    {
+        let (screen_ok, _) = crate::service::check_os_permissions();
+        if !screen_ok {
+            if !SCREEN_CAPTURE_REQUESTED.swap(true, Ordering::Relaxed) {
+                let _ = crate::service::request_screen_capture_permission();
+            }
+            return Err(anyhow!(
+                "Screen Recording permission not yet granted to Aggregate Host (System Settings -> Privacy & Security -> Screen & System Audio Recording)"
+            ));
+        }
+    }
+
     let monitors = xcap::Monitor::all().map_err(|e| anyhow!("Display enumeration failed: {e}"))?;
     if monitors.is_empty() {
         return Err(anyhow!("No active displays detected"));

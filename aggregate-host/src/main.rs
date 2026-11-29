@@ -70,6 +70,17 @@ enum Commands {
     /// Stop and remove the background OS login service
     UninstallService,
 
+    /// Trigger OS screen recording & accessibility permission prompts (macOS Aggregate Host.app)
+    RequestPermissions {
+        /// Do not automatically open System Settings if permissions are still pending
+        #[arg(long)]
+        no_open: bool,
+
+        /// Internal flag when re-launched inside Aggregate Host.app via LaunchServices
+        #[arg(long, hide = true)]
+        in_bundle: bool,
+    },
+
     /// Print configured host identity, owner pubkey, displays, and service status
     Status,
 }
@@ -293,10 +304,60 @@ async fn main() -> Result<()> {
             println!("{msg}");
             Ok(())
         }
+        Commands::RequestPermissions { no_open, in_bundle } => {
+            #[cfg(target_os = "macos")]
+            {
+                if !in_bundle && !service::is_running_inside_macos_bundle() {
+                    service::relaunch_request_permissions_in_bundle(no_open)?;
+                    let bundle = service::macos_app_bundle_path()?;
+                    println!("Triggered macOS permission registration via {}.", bundle.display());
+                    println!("  1. Enable 'Aggregate Host' in Screen & System Audio Recording");
+                    println!("     (or click '+' and choose {}).", bundle.display());
+                    println!("  2. Enable 'Aggregate Host' in Accessibility.");
+                    println!("  3. Run `aggregate-host install-service` once after toggling Screen Recording ON so macOS applies the permission.");
+                    return Ok(());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = in_bundle;
+
+            let (screen_ok, ax_ok) = service::request_os_permissions(!no_open)?;
+            println!(
+                "Screen Recording: {}",
+                if screen_ok { "Granted" } else { "Not granted" }
+            );
+            println!(
+                "Accessibility:    {}",
+                if ax_ok { "Granted" } else { "Not granted" }
+            );
+            if !screen_ok || !ax_ok {
+                service::print_os_permission_hint();
+            }
+            Ok(())
+        }
         Commands::Status => {
             println!("Aggregate Host v{VERSION}");
             println!("  Config path: {}", cfg_path.display());
             println!("  Service:     {}", service::service_status());
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(bundle) = service::macos_app_bundle_path() {
+                    println!(
+                        "  App Bundle:  {} ({})",
+                        bundle.display(),
+                        if bundle.exists() { "present" } else { "not installed" }
+                    );
+                }
+                let (screen_ok, ax_ok) = service::check_os_permissions();
+                println!(
+                    "  Screen Rec:  {}",
+                    if screen_ok { "Granted" } else { "Not granted" }
+                );
+                println!(
+                    "  Accessibil.: {}",
+                    if ax_ok { "Granted" } else { "Not granted" }
+                );
+            }
             match HostConfig::load(&cfg_path) {
                 Ok(cfg) => {
                     println!("  Device Name: {}", cfg.device_name);

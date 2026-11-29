@@ -148,19 +148,29 @@ if [[ -n "$OWNER" ]]; then
 
   echo "==> Installing background startup service..."
   "$INSTALLED_BIN" install-service || echo "Note: run '${INSTALLED_BIN} run' manually to start immediately."
+
+  if [[ "$OS_RAW" == "Darwin" ]]; then
+    echo "==> Registering Aggregate Host.app in macOS Screen Recording & Accessibility..."
+    "$INSTALLED_BIN" request-permissions || true
+  fi
 else
   echo ""
   echo "Installation complete! Finish setup by running:"
   echo "  ${INSTALLED_BIN} setup --owner <your-npub>"
   echo "  ${INSTALLED_BIN} install-service"
+  if [[ "$OS_RAW" == "Darwin" ]]; then
+    echo "  ${INSTALLED_BIN} request-permissions"
+  fi
 fi
 
 echo ""
 if [[ "$OS_RAW" == "Darwin" ]]; then
-  echo "Next steps on macOS:"
-  echo "  1. Open System Settings -> Privacy & Security -> Screen & System Audio Recording -> allow aggregate-host"
-  echo "  2. Open System Settings -> Privacy & Security -> Accessibility -> allow aggregate-host"
-  echo "  3. Return to the Aggregate tab in Agnostr — your computer will appear online automatically."
+  echo "Next steps on macOS (Aggregate Host.app -> ~/Applications/Aggregate Host.app):"
+  echo "  1. Open System Settings -> Privacy & Security -> Screen & System Audio Recording -> enable Aggregate Host"
+  echo "     (If not listed yet, click '+' and select ~/Applications/Aggregate Host.app)"
+  echo "  2. Open System Settings -> Privacy & Security -> Accessibility -> enable Aggregate Host"
+  echo "  3. After toggling Screen Recording ON, run '${INSTALLED_BIN} install-service' once so the background service restarts with the new permissions."
+  echo "  4. Return to the Aggregate tab in Agnostr — your computer will appear online automatically."
 else
   echo "Next steps on Linux:"
   echo "  - On X11, capture and remote input work immediately."

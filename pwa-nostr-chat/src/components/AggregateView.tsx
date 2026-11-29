@@ -323,20 +323,73 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
     engine.pushToast('success', `Downloaded ${commands.scriptFilename}`)
   }
 
-  const permissionsSteps =
+  const permissionsSteps: ReadonlyArray<{ key: string; content: React.ReactNode }> =
     selectedOs === 'macos'
       ? [
-          'Open System Settings → Privacy & Security → Screen Recording and enable aggregate-host (or your terminal).',
-          'Open Privacy & Security → Accessibility and enable aggregate-host so mouse & keyboard input works.',
+          {
+            key: 'macos-register',
+            content: (
+              <>
+                The installer automatically prompts macOS to register{' '}
+                <strong>Aggregate Host</strong> (
+                <code className="ag-inline-code">~/Applications/Aggregate Host.app</code>).
+              </>
+            ),
+          },
+          {
+            key: 'macos-screen-recording',
+            content: (
+              <>
+                Open{' '}
+                <strong>
+                  System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording
+                </strong>{' '}
+                and enable <strong>Aggregate Host</strong> (if not listed yet, click{' '}
+                <strong>+</strong> and choose{' '}
+                <code className="ag-inline-code">~/Applications/Aggregate Host.app</code>).
+              </>
+            ),
+          },
+          {
+            key: 'macos-accessibility',
+            content: (
+              <>
+                Open <strong>Privacy &amp; Security → Accessibility</strong> and enable{' '}
+                <strong>Aggregate Host</strong>, then run{' '}
+                <code className="ag-inline-code">aggregate-host install-service</code> once to
+                restart with the new permissions.
+              </>
+            ),
+          },
         ]
       : selectedOs === 'linux'
         ? [
-            'On Wayland, approve the desktop screen-sharing portal dialog when connecting; X11 sessions work automatically.',
-            'Confirm the background user service is active via: systemctl --user status aggregate-host',
+            {
+              key: 'linux-portal',
+              content:
+                'On Wayland, approve the desktop screen-sharing portal dialog when connecting; X11 sessions work automatically.',
+            },
+            {
+              key: 'linux-service',
+              content: (
+                <>
+                  Confirm the background user service is active via:{' '}
+                  <code className="ag-inline-code">systemctl --user status aggregate-host</code>
+                </>
+              ),
+            },
           ]
         : [
-            'Accept the Windows Firewall prompt (Private Networks) if asked so direct P2P WebRTC can connect.',
-            'Run from a standard user session so screen capture and input control attach to your active desktop.',
+            {
+              key: 'windows-firewall',
+              content:
+                'Accept the Windows Firewall prompt (Private Networks) if asked so direct P2P WebRTC can connect.',
+            },
+            {
+              key: 'windows-session',
+              content:
+                'Run from a standard user session so screen capture and input control attach to your active desktop.',
+            },
           ]
 
   const modalEl = (
@@ -595,7 +648,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                 </div>
                 <ol className="ag-agg-perms-list">
                   {permissionsSteps.map((step) => (
-                    <li key={step}>{step}</li>
+                    <li key={step.key}>{step.content}</li>
                   ))}
                 </ol>
               </section>
