@@ -1012,6 +1012,14 @@
   flex-shrink: 0;
 }
 
+.ag-agg-end-session-btn {
+  flex-shrink: 0;
+}
+
+.ag-agg-device-footer .ag-agg-end-session-btn {
+  height: 32px;
+}
+
 .ag-agg-remove-confirm {
   display: flex;
   align-items: center;
@@ -2164,6 +2172,18 @@
   height: 14px;
   border-radius: 999px;
   border: 2px solid var(--accent);
+}
+
+/* Host OS Mouse Cursor Overlay in View-Only / Second-Monitor Mode */
+.ag-agg-host-cursor {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  line-height: 0;
+  z-index: 7;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.55));
+  will-change: left, top, transform;
 }
 
 .ag-agg-reset-zoom-pill {

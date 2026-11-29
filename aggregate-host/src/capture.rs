@@ -178,6 +178,8 @@ mod macos_cg {
         fn CGImageGetDataProvider(image: *mut c_void) -> *mut c_void;
         fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
         fn CGImageRelease(image: *mut c_void);
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -265,6 +267,129 @@ mod macos_cg {
             RgbaImage::from_raw(width as u32, height as u32, rgba)
         }
     }
+
+    /// Queries the live global macOS mouse cursor coordinates in CoreGraphics logical points.
+    pub fn query_cursor_position() -> Option<(f64, f64)> {
+        // SAFETY: CGEventCreate(NULL) allocates a new event carrying the current global pointer
+        // location; CGEventGetLocation reads it and CFRelease frees the event immediately.
+        unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let pt = CGEventGetLocation(ev);
+            CFRelease(ev.cast());
+            if pt.x.is_finite() && pt.y.is_finite() {
+                Some((pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_cursor {
+    use std::sync::{Mutex, OnceLock};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+
+    struct CachedX11 {
+        conn: RustConnection,
+        root: u32,
+    }
+
+    static X11_CURSOR_CONN: OnceLock<Mutex<Option<CachedX11>>> = OnceLock::new();
+
+    fn connect_x11() -> Option<CachedX11> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        Some(CachedX11 { conn, root })
+    }
+
+    pub fn query_cursor_position() -> Option<(f64, f64)> {
+        let lock = X11_CURSOR_CONN.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = connect_x11();
+        }
+        if let Some(ref cached) = *guard {
+            if let Ok(cookie) = cached.conn.query_pointer(cached.root) {
+                if let Ok(reply) = cookie.reply() {
+                    return Some((f64::from(reply.root_x), f64::from(reply.root_y)));
+                }
+            }
+            *guard = None;
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_cursor {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+    }
+
+    pub fn query_cursor_position() -> Option<(f64, f64)> {
+        let mut pt = Point { x: 0, y: 0 };
+        // SAFETY: `pt` is a valid writable Win32 POINT struct passed to GetCursorPos.
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok != 0 {
+            Some((f64::from(pt.x), f64::from(pt.y)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalizes an absolute OS pointer coordinate into `(x_norm, y_norm, visible)` relative to
+/// `bounds`, clamping `x_norm` and `y_norm` to `0.0..=1.0`.
+pub fn normalize_cursor_for_bounds(
+    abs_x: f64,
+    abs_y: f64,
+    bounds: &DisplayBounds,
+) -> Option<(f64, f64, bool)> {
+    if !abs_x.is_finite()
+        || !abs_y.is_finite()
+        || bounds.info.width == 0
+        || bounds.info.height == 0
+    {
+        return None;
+    }
+    let bx = f64::from(bounds.x);
+    let by = f64::from(bounds.y);
+    let bw = f64::from(bounds.info.width);
+    let bh = f64::from(bounds.info.height);
+    let visible = abs_x >= bx && abs_x < bx + bw && abs_y >= by && abs_y < by + bh;
+    let nx = ((abs_x - bx) / bw).clamp(0.0, 1.0);
+    let ny = ((abs_y - by) / bh).clamp(0.0, 1.0);
+    Some((nx, ny, visible))
+}
+
+/// Queries the host OS hardware mouse cursor position normalized `0.0..=1.0` within `bounds`.
+/// Returns `(x_norm, y_norm, visible)` where `visible` is `false` when the cursor lies outside
+/// `bounds`.
+pub fn query_host_cursor_normalized(bounds: &DisplayBounds) -> Option<(f64, f64, bool)> {
+    #[cfg(target_os = "macos")]
+    let pos = macos_cg::query_cursor_position();
+    #[cfg(target_os = "linux")]
+    let pos = linux_cursor::query_cursor_position();
+    #[cfg(target_os = "windows")]
+    let pos = windows_cursor::query_cursor_position();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let pos: Option<(f64, f64)> = None;
+
+    let (abs_x, abs_y) = pos?;
+    normalize_cursor_for_bounds(abs_x, abs_y, bounds)
 }
 
 pub fn list_displays() -> Vec<DisplayBounds> {
@@ -349,7 +474,10 @@ pub fn max_width_for_bitrate(bitrate_kbps: u32) -> u32 {
     }
 }
 
-pub fn capture_display_rgba(display_index: usize, max_width: u32) -> Result<CapturedFrame> {
+pub fn capture_display_rgba_with_bounds(
+    display_index: usize,
+    max_width: u32,
+) -> Result<(CapturedFrame, DisplayBounds)> {
     #[cfg(target_os = "macos")]
     {
         let (screen_ok, _) = crate::service::check_os_permissions();
@@ -366,7 +494,8 @@ pub fn capture_display_rgba(display_index: usize, max_width: u32) -> Result<Capt
         return Err(anyhow!("No active displays detected"));
     }
     let idx = display_index.min(sorted.len() - 1);
-    let target_native_id = sorted[idx].native_id;
+    let active_bounds = sorted[idx].clone();
+    let target_native_id = active_bounds.native_id;
 
     #[cfg(target_os = "macos")]
     let cg_img: Option<RgbaImage> = macos_cg::capture_active_space_display(target_native_id);
@@ -404,11 +533,14 @@ pub fn capture_display_rgba(display_index: usize, max_width: u32) -> Result<Capt
     };
 
     let (w, h) = final_img.dimensions();
-    Ok(CapturedFrame {
-        width: w,
-        height: h,
-        rgba: final_img.into_raw(),
-    })
+    Ok((
+        CapturedFrame {
+            width: w,
+            height: h,
+            rgba: final_img.into_raw(),
+        },
+        active_bounds,
+    ))
 }
 
 /// Encodes an RGBA frame as RGB JPEG bytes for the E2EE DataChannel fallback stream.
@@ -634,5 +766,62 @@ mod tests {
                 90, 80, 70, 255, 120, 110, 100, 255,
             ]
         );
+    }
+
+    #[test]
+    fn normalize_cursor_for_bounds_handles_primary_extended_and_outside() {
+        let primary = DisplayBounds {
+            info: DisplayInfo {
+                id: 0,
+                name: "Primary".to_string(),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+                is_virtual: None,
+            },
+            x: 0,
+            y: 0,
+            native_id: 1,
+        };
+        let extended_right = DisplayBounds {
+            info: DisplayInfo {
+                id: 1,
+                name: "Agnostr Virtual 1".to_string(),
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+                is_virtual: Some(true),
+            },
+            x: 1920,
+            y: 0,
+            native_id: 2,
+        };
+
+        // Inside primary display center
+        let (x1, y1, v1) = normalize_cursor_for_bounds(960.0, 540.0, &primary).unwrap();
+        assert!((x1 - 0.5).abs() < 1e-6);
+        assert!((y1 - 0.5).abs() < 1e-6);
+        assert!(v1);
+
+        // Inside right-hand extended virtual display
+        let (x2, y2, v2) = normalize_cursor_for_bounds(2560.0, 360.0, &extended_right).unwrap();
+        assert!((x2 - 0.25).abs() < 1e-6);
+        assert!((y2 - 0.25).abs() < 1e-6);
+        assert!(v2);
+
+        // Cursor on primary is outside the right-hand extended virtual display -> visible: false, clamped
+        let (x3, y3, v3) = normalize_cursor_for_bounds(500.0, 500.0, &extended_right).unwrap();
+        assert_eq!(x3, 0.0);
+        assert!((y3 - (500.0 / 1440.0)).abs() < 1e-6);
+        assert!(!v3);
+
+        // Cursor past right/bottom edge of primary -> visible: false, clamped to 1.0
+        let (x4, y4, v4) = normalize_cursor_for_bounds(1920.0, 1200.0, &primary).unwrap();
+        assert_eq!(x4, 1.0);
+        assert_eq!(y4, 1.0);
+        assert!(!v4);
+
+        // Non-finite input returns None cleanly
+        assert_eq!(normalize_cursor_for_bounds(f64::NAN, 100.0, &primary), None);
     }
 }

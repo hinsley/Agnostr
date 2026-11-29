@@ -100,6 +100,13 @@ export interface AggregateSessionStats {
   e2eeCipher: string
 }
 
+export interface AggregateHostCursor {
+  x: number
+  y: number
+  visible: boolean
+  updatedAt: number
+}
+
 export interface AggregateActiveSession {
   sessionId: string
   hostPubkey: string
@@ -110,6 +117,7 @@ export interface AggregateActiveSession {
   localViewOnly?: boolean
   supportsVirtualDisplay?: boolean
   virtualDisplayBusy?: boolean
+  hostCursor?: AggregateHostCursor | null
   screenRecordingMissing?: boolean
   accessibilityMissing?: boolean
   phase: AggregateConnectionPhase
@@ -239,6 +247,7 @@ export interface AggregateEngine {
   dismissIncomingGuestInvite: () => void
   startAndroidHost: (deviceName?: string) => Promise<{ ok: boolean; error?: string }>
   stopAndroidHost: () => Promise<void>
+  disconnectAndroidHostSession: () => void
   openAndroidAccessibilitySettings: () => Promise<void>
   refreshAndroidHostStatus: () => Promise<void>
   updateHost: (hostPubkey: string) => Promise<{
@@ -256,6 +265,7 @@ export interface AggregateEngine {
     opts?: { viewOnly?: boolean; createVirtualDisplay?: AggregateVirtualDisplaySpec }
   ) => Promise<void>
   disconnectSession: (reason?: string) => void
+  endHostSession: (hostPubkey: string) => Promise<void>
   selectDisplay: (index: number) => void
   setSessionViewOnly: (viewOnly: boolean) => void
   createVirtualDisplay: (spec: AggregateVirtualDisplaySpec) => void

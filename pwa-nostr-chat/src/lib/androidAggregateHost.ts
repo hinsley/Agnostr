@@ -309,6 +309,10 @@ export class AndroidAggregateHostRuntime {
     }
   }
 
+  disconnectActiveSession(reason = 'host-local-disconnect'): void {
+    this.teardownActiveSession(true, reason)
+  }
+
   async start(): Promise<void> {
     this.stopped = false
     const relays = this.getRelays()
@@ -570,10 +574,12 @@ export class AndroidAggregateHostRuntime {
 
     if (payload.type === 'disconnect') {
       const sess = this.activeSession
-      if (!sess || sess.closed || sess.sessionId !== payload.sessionId) return
+      if (!sess || sess.closed) return
+      const isWildcard = isOwner && payload.sessionId === '*'
+      if (!isWildcard && sess.sessionId !== payload.sessionId) return
       // Peer or owner may terminate an active session
       if (sess.peerPubkey !== senderPubkey && !isOwner) return
-      const notifyPeer = isOwner && sess.peerPubkey !== senderPubkey
+      const notifyPeer = isWildcard || (isOwner && sess.peerPubkey !== senderPubkey)
       this.teardownActiveSession(notifyPeer, payload.reason || 'Disconnected by owner')
     }
   }
@@ -836,7 +842,15 @@ export class AndroidAggregateHostRuntime {
       void AgnostrAggregateHost.updateCaptureConfig(cfg).catch(() => {})
       return
     }
-    if (msg.t === 'pong' || msg.t === 'frame' || msg.t === 'displays') {
+    if (
+      msg.t === 'pong' ||
+      msg.t === 'frame' ||
+      msg.t === 'displays' ||
+      msg.t === 'cursor' ||
+      msg.t === 'vdisp-create' ||
+      msg.t === 'vdisp-remove' ||
+      msg.t === 'vdisp-error'
+    ) {
       return
     }
     // Enforce view-only restriction on guest sessions

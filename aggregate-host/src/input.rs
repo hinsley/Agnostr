@@ -89,6 +89,9 @@ pub enum ControlMsg {
     Ping { ts: u64 },
     #[serde(rename = "pong")]
     Pong { ts: u64 },
+    /// Host hardware mouse cursor position normalized `0..1` within active display bounds (host -> viewer)
+    #[serde(rename = "cursor")]
+    Cursor { x: f64, y: f64, visible: bool },
     #[serde(rename = "frame")]
     Frame {
         w: u32,
@@ -1699,5 +1702,25 @@ mod tests {
         assert_eq!(dom_special_to_x11_keysym("NumpadAdd", "+"), Some((XK_KP_ADD, Some('+' as u32))));
         // Regular printable letter must return None so it routes via type_char / press_chord_char
         assert_eq!(dom_special_to_x11_keysym("KeyA", "a"), None);
+    }
+
+    #[test]
+    fn control_msg_cursor_wire_json_round_trip() {
+        let msg = ControlMsg::Cursor {
+            x: 0.425,
+            y: 0.75,
+            visible: true,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(json, r#"{"t":"cursor","x":0.425,"y":0.75,"visible":true}"#);
+        let parsed: ControlMsg = serde_json::from_str(&json).unwrap();
+        match parsed {
+            ControlMsg::Cursor { x, y, visible } => {
+                assert!((x - 0.425).abs() < 1e-9);
+                assert!((y - 0.75).abs() < 1e-9);
+                assert!(visible);
+            }
+            other => panic!("Expected ControlMsg::Cursor, got {other:?}"),
+        }
     }
 }

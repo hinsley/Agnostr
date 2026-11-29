@@ -2719,6 +2719,33 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 </svg>
               </div>
             )}
+
+            {/* Actual Host OS Mouse Cursor Overlay in View-Only / Second-Monitor Mode */}
+            {session.phase === 'connected' && isViewOnly && session.hostCursor?.visible && (
+              <div
+                className="ag-agg-host-cursor"
+                data-testid="host-cursor"
+                style={{
+                  left: `${(clamp(session.hostCursor.x, 0, 1) * 100).toFixed(3)}%`,
+                  top: `${(clamp(session.hostCursor.y, 0, 1) * 100).toFixed(3)}%`,
+                  transformOrigin: '3px 2px',
+                  transform: `translate(-3px, -2px) scale(${(
+                    1 / Math.max(1, zoomState.scale)
+                  ).toFixed(4)})`,
+                }}
+                aria-hidden="true"
+              >
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                  <path
+                    d="M3 2L16.5 9.8L10.3 11.4L7.7 17.3L3 2Z"
+                    fill="#0b0e14"
+                    stroke="#ffffff"
+                    strokeWidth="1.7"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            )}
           </div>
         </div>
 
@@ -3950,6 +3977,21 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                       : 'Start Hosting This Phone'}
                   </span>
                 </button>
+
+                {aggregate.androidHost.activeClientCount > 0 && (
+                  <button
+                    type="button"
+                    className="ag-agg-btn danger ag-agg-end-session-btn"
+                    onClick={() => {
+                      onPlaySound?.('click')
+                      aggregate.disconnectAndroidHostSession()
+                    }}
+                    title="Disconnect the active remote viewer from this Android device"
+                  >
+                    <Power size={14} aria-hidden="true" />
+                    <span>End Active Session</span>
+                  </button>
+                )}
               </div>
 
               <div className="ag-agg-android-perms">
@@ -4513,6 +4555,22 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                   : 'Offline'}
                             </span>
                           </button>
+
+                          {host.online && host.busy && (
+                            <button
+                              type="button"
+                              className="ag-agg-btn danger sm ag-agg-end-session-btn"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                void aggregate.endHostSession(host.hostPubkey)
+                              }}
+                              title={`End the active remote session on ${displayName}`}
+                              aria-label={`End active session on ${displayName}`}
+                            >
+                              <Power size={13} aria-hidden="true" />
+                              <span>End Session</span>
+                            </button>
+                          )}
 
                           {host.online && !host.isLocalMachine && host.supportsVirtualDisplay && (
                             <button

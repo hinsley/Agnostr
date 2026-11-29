@@ -16,7 +16,7 @@ import type {
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
 
 /** Latest aggregate-host daemon version bundled with this client */
-export const LATEST_AGGREGATE_HOST_VERSION = '0.2.5'
+export const LATEST_AGGREGATE_HOST_VERSION = '0.2.6'
 
 /** Capability advertised by aggregate-host v0.2.0+ when encrypted remote self-update is supported */
 export const AGGREGATE_REMOTE_UPDATE_CAPABILITY = 'remote-update'
@@ -259,6 +259,7 @@ export type AggregateControlMessage =
   | { t: 'vdisp-create'; width: number; height: number; name?: string; hiDpi?: boolean }
   | { t: 'vdisp-remove'; index?: number }
   | { t: 'vdisp-error'; message: string }
+  | { t: 'cursor'; x: number; y: number; visible: boolean }
   | { t: 'q'; fps: number; bitrateKbps: number }
   | { t: 'ping' | 'pong'; ts: number }
   | { t: 'frame'; w: number; h: number; mime: 'image/jpeg'; b64: string; ts: number }
@@ -941,6 +942,15 @@ function parseControlMessage(raw: unknown): AggregateControlMessage | null {
     case 'vdisp-error': {
       if (typeof r.message !== 'string' || !r.message.trim()) return null
       return { t: 'vdisp-error', message: r.message.trim().slice(0, 240) }
+    }
+    case 'cursor': {
+      if (typeof r.x !== 'number' || typeof r.y !== 'number') return null
+      return {
+        t: 'cursor',
+        x: clamp01(r.x),
+        y: clamp01(r.y),
+        visible: Boolean(r.visible),
+      }
     }
     case 'q':
       if (typeof r.fps !== 'number' || typeof r.bitrateKbps !== 'number') return null

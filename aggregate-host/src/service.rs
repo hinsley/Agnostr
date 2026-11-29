@@ -18,7 +18,10 @@ const MACOS_APP_BUNDLE_NAME: &str = "Aggregate Host.app";
 const MACOS_BUNDLE_EXEC_NAME: &str = "aggregate-host";
 
 #[cfg(any(target_os = "macos", test))]
-const MACOS_LOCAL_SIGNER_CN: &str = "Agnostr Aggregate Host Local Signer";
+const MACOS_LOCAL_SIGNER_CN: &str = "Agnostr";
+
+#[cfg(target_os = "macos")]
+const MACOS_LOCAL_SIGNER_SUBJ: &str = "/CN=Agnostr/O=Agnostr";
 
 #[cfg(target_os = "macos")]
 const MACOS_CODESIGN_IDENTITY_ENV: &str = "AGGREGATE_CODESIGN_IDENTITY";
@@ -148,6 +151,8 @@ pub struct DaemonPermissionStatus {
     pub pid: u32,
     pub screen_recording: bool,
     pub accessibility: bool,
+    #[serde(default)]
+    pub active_session: bool,
     pub updated_at: i64,
 }
 
@@ -158,7 +163,14 @@ fn daemon_status_path(config_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("daemon-status.json"))
 }
 
-pub fn write_daemon_permission_status(config_path: &Path) {
+pub fn disconnect_request_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join("disconnect.req"))
+        .unwrap_or_else(|| PathBuf::from("disconnect.req"))
+}
+
+pub fn write_daemon_status(config_path: &Path, active_session: bool) {
     let (screen_recording, accessibility) = check_os_permissions();
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -168,6 +180,7 @@ pub fn write_daemon_permission_status(config_path: &Path) {
         pid: std::process::id(),
         screen_recording,
         accessibility,
+        active_session,
         updated_at,
     };
     let path = daemon_status_path(config_path);
@@ -179,6 +192,50 @@ pub fn write_daemon_permission_status(config_path: &Path) {
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+    }
+}
+
+#[cfg(test)]
+pub fn write_daemon_permission_status(config_path: &Path) {
+    write_daemon_status(config_path, false);
+}
+
+/// Writes `disconnect.req` beside `config.toml` and, if a live daemon PID is recorded in
+/// `daemon-status.json`, sends `SIGUSR1` on Unix so the daemon terminates any active remote
+/// session immediately. Returns `Ok(Some(pid))` if a live daemon was detected.
+pub fn trigger_local_disconnect(config_path: &Path) -> Result<Option<u32>> {
+    let req_path = disconnect_request_path(config_path);
+    if let Some(parent) = req_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::fs::write(&req_path, format!("{ts}\n"))
+        .with_context(|| format!("Failed to write disconnect trigger {}", req_path.display()))?;
+
+    if let Some(live) = read_live_daemon_permission_status(config_path) {
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-USR1", &live.pid.to_string()])
+                .status();
+        }
+        return Ok(Some(live.pid));
+    }
+    Ok(None)
+}
+
+/// Consumes and deletes a pending local `disconnect.req` trigger file if present.
+pub fn consume_local_disconnect_request(config_path: &Path) -> bool {
+    let req_path = disconnect_request_path(config_path);
+    if req_path.exists() {
+        let _ = std::fs::remove_file(&req_path);
+        true
+    } else {
+        false
     }
 }
 
@@ -443,30 +500,17 @@ fn parse_security_find_identity_entries(stdout: &str) -> Vec<(String, String)> {
     entries
 }
 
-/// Parses `security find-identity` output and returns the preferred 40-hex uppercase SHA-1
-/// certificate fingerprint in strict priority order:
-/// 1. `"Developer ID Application:"`
-/// 2. `"Apple Development:"`
-/// 3. `"Agnostr Aggregate Host Local Signer"`
+/// Parses `security find-identity` output and returns the 40-hex uppercase SHA-1 of the
+/// dedicated local `"Agnostr"` code signing identity.
+/// Personal Apple certificates (`Developer ID Application:` / `Apple Development:`) are
+/// intentionally NEVER auto-selected so personal names never appear in macOS Login Items or
+/// system notifications (users may still opt in explicitly via `AGGREGATE_CODESIGN_IDENTITY`).
 #[cfg(any(target_os = "macos", test))]
 fn parse_security_find_identity(stdout: &str) -> Option<String> {
-    let entries = parse_security_find_identity_entries(stdout);
-    let mut best: Option<(u8, String)> = None;
-    for (sha1, name) in entries {
-        let priority = if name.starts_with("Developer ID Application:") {
-            0
-        } else if name.starts_with("Apple Development:") {
-            1
-        } else if name == MACOS_LOCAL_SIGNER_CN {
-            2
-        } else {
-            continue;
-        };
-        if best.as_ref().map(|(p, _)| priority < *p).unwrap_or(true) {
-            best = Some((priority, sha1));
-        }
-    }
-    best.map(|(_, sha1)| sha1)
+    parse_security_find_identity_entries(stdout)
+        .into_iter()
+        .find(|(_, name)| name == MACOS_LOCAL_SIGNER_CN)
+        .map(|(sha1, _)| sha1)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -489,10 +533,89 @@ fn parse_security_find_certificate_sha1s(stdout: &str) -> Vec<String> {
     hashes
 }
 
+/// Parses `security find-certificate -a -Z -c "<cn>"` output and returns SHA-1 hashes whose
+/// certificate block matches `expected_cn` exactly (avoiding substring collisions with older
+/// cert names when attributes are present).
+#[cfg(any(target_os = "macos", test))]
+fn parse_security_find_certificate_sha1s_exact_cn(stdout: &str, expected_cn: &str) -> Vec<String> {
+    let mut hashes: Vec<String> = Vec::new();
+    let mut current_sha1: Option<String> = None;
+    let mut saw_label = false;
+    let mut matched_label = false;
+
+    let flush = |sha1_opt: &mut Option<String>,
+                 saw_lbl: &mut bool,
+                 matched_lbl: &mut bool,
+                 out: &mut Vec<String>| {
+        if let Some(sha1) = sha1_opt.take() {
+            if (!*saw_lbl || *matched_lbl) && !out.iter().any(|h| h == &sha1) {
+                out.push(sha1);
+            }
+        }
+        *saw_lbl = false;
+        *matched_lbl = false;
+    };
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some((prefix, value)) = line.split_once(':') {
+            if prefix.trim().eq_ignore_ascii_case("SHA-256 hash") && current_sha1.is_some() {
+                flush(&mut current_sha1, &mut saw_label, &mut matched_label, &mut hashes);
+                continue;
+            }
+            if prefix.trim().eq_ignore_ascii_case("SHA-1 hash") {
+                if current_sha1.is_some() {
+                    flush(&mut current_sha1, &mut saw_label, &mut matched_label, &mut hashes);
+                }
+                current_sha1 = normalize_sha1_hex(value);
+                continue;
+            }
+        }
+        if let Some(after_eq) = line
+            .strip_prefix("\"labl\"<blob>=")
+            .or_else(|| line.strip_prefix("\"alis\"<blob>="))
+        {
+            let trimmed_val = after_eq.trim();
+            if let Some(inner) = trimmed_val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                saw_label = true;
+                if inner == expected_cn {
+                    matched_label = true;
+                }
+            }
+        }
+    }
+    flush(&mut current_sha1, &mut saw_label, &mut matched_label, &mut hashes);
+    hashes
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn build_stable_designated_requirement(sha1_hex: &str) -> String {
     let sha1_lower = sha1_hex.trim().to_ascii_lowercase();
     format!("=designated => identifier \"{MACOS_LABEL}\" and certificate leaf = H\"{sha1_lower}\"")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_stable_designated_requirement_leaf_sha1(codesign_dr_output: &str) -> Option<String> {
+    let expected_ident = format!("identifier \"{MACOS_LABEL}\"");
+    for line in codesign_dr_output.lines().map(str::trim) {
+        if !line.starts_with("designated =>")
+            || !line.contains(&expected_ident)
+            || !line.contains("certificate leaf")
+            || line.to_ascii_lowercase().contains("cdhash")
+        {
+            continue;
+        }
+        if let Some((_, after_leaf)) = line.split_once("certificate leaf") {
+            if let Some((_, after_h)) = after_leaf.split_once("H\"") {
+                if let Some((hex_part, _)) = after_h.split_once('"') {
+                    if let Some(sha1) = normalize_sha1_hex(hex_part) {
+                        return Some(sha1);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -506,6 +629,26 @@ fn designated_requirement_is_stable(codesign_dr_output: &str) -> bool {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn designated_requirement_matches_expected_leaf(
+    codesign_dr_output: &str,
+    expected_sha1: Option<&str>,
+) -> bool {
+    if !designated_requirement_is_stable(codesign_dr_output) {
+        return false;
+    }
+    match expected_sha1 {
+        Some(expected) => {
+            let Some(expected_norm) = normalize_sha1_hex(expected) else {
+                return false;
+            };
+            extract_stable_designated_requirement_leaf_sha1(codesign_dr_output).as_deref()
+                == Some(expected_norm.as_str())
+        }
+        None => true,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn run_security_stdout(args: &[&str]) -> Option<String> {
     let out = Command::new("security").args(args).output().ok()?;
@@ -515,20 +658,14 @@ fn run_security_stdout(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Checks whether `sha1` corresponds to an existing local `"Agnostr"` certificate in the user's
+/// Keychain (never matching personal Apple Developer certificates).
 #[cfg(target_os = "macos")]
-fn keychain_contains_identity_sha1(sha1: &str) -> bool {
-    if let Some(stdout) = run_security_stdout(&["find-identity", "-v", "-p", "codesigning"]) {
-        if parse_security_find_identity_entries(&stdout)
-            .iter()
-            .any(|(id, _)| id == sha1)
-        {
-            return true;
-        }
-    }
+fn keychain_contains_local_agnostr_sha1(sha1: &str) -> bool {
     if let Some(stdout) = run_security_stdout(&["find-identity", "-p", "codesigning"]) {
         if parse_security_find_identity_entries(&stdout)
             .iter()
-            .any(|(id, _)| id == sha1)
+            .any(|(id, name)| id == sha1 && name == MACOS_LOCAL_SIGNER_CN)
         {
             return true;
         }
@@ -536,7 +673,7 @@ fn keychain_contains_identity_sha1(sha1: &str) -> bool {
     if let Some(stdout) =
         run_security_stdout(&["find-certificate", "-a", "-Z", "-c", MACOS_LOCAL_SIGNER_CN])
     {
-        if parse_security_find_certificate_sha1s(&stdout)
+        if parse_security_find_certificate_sha1s_exact_cn(&stdout, MACOS_LOCAL_SIGNER_CN)
             .iter()
             .any(|id| id == sha1)
         {
@@ -544,6 +681,31 @@ fn keychain_contains_identity_sha1(sha1: &str) -> bool {
         }
     }
     false
+}
+
+/// Read-only lookup for an existing local `"Agnostr"` signing identity (pinned file first,
+/// then Login Keychain) without ever creating or modifying Keychain items.
+#[cfg(target_os = "macos")]
+fn find_existing_local_agnostr_codesign_identity() -> Option<String> {
+    if let Some(pin_path) = codesign_identity_pin_path() {
+        if let Ok(raw) = std::fs::read_to_string(&pin_path) {
+            if let Some(pinned_sha1) = normalize_sha1_hex(&raw) {
+                if keychain_contains_local_agnostr_sha1(&pinned_sha1) {
+                    return Some(pinned_sha1);
+                }
+            }
+        }
+    }
+    run_security_stdout(&["find-identity", "-p", "codesigning"])
+        .and_then(|out| parse_security_find_identity(&out))
+        .or_else(|| {
+            run_security_stdout(&["find-certificate", "-a", "-Z", "-c", MACOS_LOCAL_SIGNER_CN])
+                .and_then(|out| {
+                    parse_security_find_certificate_sha1s_exact_cn(&out, MACOS_LOCAL_SIGNER_CN)
+                        .into_iter()
+                        .next()
+                })
+        })
 }
 
 #[cfg(target_os = "macos")]
@@ -661,6 +823,7 @@ fn create_and_import_local_macos_codesign_identity() -> Result<String> {
          \n\
          [dn]\n\
          CN = {MACOS_LOCAL_SIGNER_CN}\n\
+         O = {MACOS_LOCAL_SIGNER_CN}\n\
          \n\
          [v3_codesign]\n\
          basicConstraints = CA:FALSE\n\
@@ -679,6 +842,8 @@ fn create_and_import_local_macos_codesign_identity() -> Result<String> {
             "-nodes",
             "-days",
             "7300",
+            "-subj",
+            MACOS_LOCAL_SIGNER_SUBJ,
             "-keyout",
         ])
         .arg(&key_path)
@@ -769,8 +934,9 @@ fn create_and_import_local_macos_codesign_identity() -> Result<String> {
     Ok(sha1)
 }
 
-/// Resolves or creates a persistent macOS code signing identity (40-hex uppercase SHA-1) so
-/// `Aggregate Host.app` retains a stable certificate-pinned Designated Requirement across updates.
+/// Resolves or creates a persistent local `"Agnostr"` macOS code signing identity (40-hex
+/// uppercase SHA-1) so `Aggregate Host.app` retains a stable certificate-pinned Designated
+/// Requirement across updates without ever auto-selecting personal Apple Developer certificates.
 #[cfg(target_os = "macos")]
 fn resolve_or_create_macos_codesign_identity() -> Option<String> {
     // 1. Explicit environment override (`AGGREGATE_CODESIGN_IDENTITY`).
@@ -794,54 +960,37 @@ fn resolve_or_create_macos_codesign_identity() -> Option<String> {
         }
     }
 
-    // 2. Pinned identity file (`~/Library/Application Support/agnostr/aggregate-host/codesign-identity.txt`).
+    // 2. Pinned identity file (`~/Library/Application Support/agnostr/aggregate-host/codesign-identity.txt`):
+    //    ONLY reuse if it matches a dedicated local `"Agnostr"` certificate in Keychain (migrating
+    //    Macs previously pinned to personal Apple Developer certs cleanly to `"Agnostr"` once).
     if let Some(pin_path) = codesign_identity_pin_path() {
         if let Ok(raw) = std::fs::read_to_string(&pin_path) {
             if let Some(pinned_sha1) = normalize_sha1_hex(&raw) {
-                if keychain_contains_identity_sha1(&pinned_sha1) {
+                if keychain_contains_local_agnostr_sha1(&pinned_sha1) {
                     return Some(pinned_sha1);
                 }
-                tracing::warn!(
+                tracing::info!(
                     sha1 = %pinned_sha1,
-                    "Previously pinned macOS code signing identity is no longer in Keychain; selecting a replacement"
+                    "Previously pinned macOS code signing identity is not an \"{MACOS_LOCAL_SIGNER_CN}\" local certificate; migrating to dedicated local \"{MACOS_LOCAL_SIGNER_CN}\" signer"
                 );
             }
         }
     }
 
-    // 3. Existing valid code signing identity (Developer ID -> Apple Development -> Local Signer),
-    //    or existing local signer in the user's keychain.
-    let existing = run_security_stdout(&["find-identity", "-v", "-p", "codesigning"])
-        .and_then(|out| parse_security_find_identity(&out))
-        .or_else(|| {
-            run_security_stdout(&["find-identity", "-p", "codesigning"]).and_then(|out| {
-                parse_security_find_identity_entries(&out)
-                    .into_iter()
-                    .find(|(_, name)| name == MACOS_LOCAL_SIGNER_CN)
-                    .map(|(sha1, _)| sha1)
-            })
-        })
-        .or_else(|| {
-            run_security_stdout(&["find-certificate", "-a", "-Z", "-c", MACOS_LOCAL_SIGNER_CN])
-                .and_then(|out| {
-                    parse_security_find_certificate_sha1s(&out)
-                        .into_iter()
-                        .next()
-                })
-        });
-
-    if let Some(sha1) = existing {
+    // 3. Existing local `"Agnostr"` certificate in Login Keychain (NEVER auto-pick personal
+    //    Developer ID / Apple Development certificates).
+    if let Some(sha1) = find_existing_local_agnostr_codesign_identity() {
         save_pinned_codesign_identity(&sha1);
         return Some(sha1);
     }
 
-    // 4. Auto-create a persistent 20-year local self-signed code signing certificate once.
+    // 4. Auto-create a persistent 20-year local `/CN=Agnostr/O=Agnostr` code signing certificate once.
     match create_and_import_local_macos_codesign_identity() {
         Ok(sha1) => {
             save_pinned_codesign_identity(&sha1);
             tracing::info!(
                 sha1 = %sha1,
-                "Created persistent 20-year local macOS code signing identity ({MACOS_LOCAL_SIGNER_CN})"
+                "Created persistent 20-year local macOS code signing identity ({MACOS_LOCAL_SIGNER_SUBJ})"
             );
             Some(sha1)
         }
@@ -881,11 +1030,29 @@ fn codesign_bundle_designated_requirement(bundle_root: &Path) -> Option<String> 
 }
 
 #[cfg(target_os = "macos")]
-fn codesign_bundle_has_stable_requirement(bundle_root: &Path) -> bool {
-    codesign_bundle_designated_requirement(bundle_root)
-        .as_deref()
-        .map(designated_requirement_is_stable)
+fn has_explicit_codesign_identity_env() -> bool {
+    std::env::var(MACOS_CODESIGN_IDENTITY_ENV)
+        .ok()
+        .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
+}
+
+/// Returns true only when `bundle_root` has an active, stable `certificate leaf` Designated
+/// Requirement (zero `cdhash`) AND — when `AGGREGATE_CODESIGN_IDENTITY` is not explicitly set —
+/// its pinned leaf SHA-1 matches the user's local `"Agnostr"` certificate so legacy
+/// personal-cert or ad-hoc bundles auto-upgrade cleanly on install/update.
+#[cfg(target_os = "macos")]
+fn codesign_bundle_has_stable_requirement(bundle_root: &Path) -> bool {
+    let Some(dr) = codesign_bundle_designated_requirement(bundle_root) else {
+        return false;
+    };
+    if has_explicit_codesign_identity_env() {
+        return designated_requirement_is_stable(&dr);
+    }
+    let Some(expected_agnostr_sha1) = find_existing_local_agnostr_codesign_identity() else {
+        return false;
+    };
+    designated_requirement_matches_expected_leaf(&dr, Some(&expected_agnostr_sha1))
 }
 
 /// Read-only summary of `~/Applications/Aggregate Host.app`'s macOS code signature stability,
@@ -903,7 +1070,16 @@ pub fn macos_bundle_signing_summary() -> Option<String> {
         );
     }
     if codesign_bundle_has_stable_requirement(&bundle_root) {
-        Some("Stable (certificate-pinned, persists across updates)".to_string())
+        Some("Stable (Agnostr certificate-pinned, persists across updates)".to_string())
+    } else if codesign_bundle_designated_requirement(&bundle_root)
+        .as_deref()
+        .map(designated_requirement_is_stable)
+        .unwrap_or(false)
+    {
+        Some(
+            "Stable (non-Agnostr cert — run `aggregate-host install-service` to migrate to local Agnostr cert)"
+                .to_string(),
+        )
     } else {
         Some(
             "Ad-hoc (cdhash — run `aggregate-host install-service` to upgrade to stable signing)"
@@ -922,6 +1098,7 @@ fn sign_macos_app_bundle(bundle_root: &Path, identity_sha1: Option<&str>) -> boo
                 "--deep",
                 "--sign",
                 sha1,
+                "--timestamp=none",
                 "--identifier",
                 MACOS_LABEL,
                 "--requirements",
@@ -1496,50 +1673,49 @@ mod tests {
         write_daemon_permission_status(&cfg);
         let live = read_live_daemon_permission_status(&cfg).expect("current pid should be alive");
         assert_eq!(live.pid, std::process::id());
+        assert!(!live.active_session);
+
+        write_daemon_status(&cfg, true);
+        let live_busy =
+            read_live_daemon_permission_status(&cfg).expect("current pid should be alive");
+        assert!(live_busy.active_session);
+
+        // Verify local disconnect request file creation and atomic consumption
+        assert!(!consume_local_disconnect_request(&cfg));
+        let req_path = disconnect_request_path(&cfg);
+        std::fs::write(&req_path, "12345\n").unwrap();
+        assert!(consume_local_disconnect_request(&cfg));
+        assert!(!consume_local_disconnect_request(&cfg));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn parse_security_find_identity_prefers_dev_id_then_apple_dev_then_local_signer() {
+    fn parse_security_find_identity_selects_only_local_agnostr_and_never_personal_apple_certs() {
         let dev_id = "1111111111111111111111111111111111111111";
         let apple_dev = "2222222222222222222222222222222222222222";
-        let local_signer = "3333333333333333333333333333333333333333";
-        let expired_dev = "4444444444444444444444444444444444444444";
+        let agnostr_local = "3333333333333333333333333333333333333333";
+        let expired_agnostr = "4444444444444444444444444444444444444444";
 
-        let all_three = format!(
-            "  1) {local_signer} \"{MACOS_LOCAL_SIGNER_CN}\"\n\
+        // Even when Developer ID and Apple Development are present, only `"Agnostr"` is selected.
+        let mixed = format!(
+            "  1) {dev_id} \"Developer ID Application: Alice Inc (TEAM123456)\"\n\
                2) {apple_dev} \"Apple Development: alice@example.com (TEAM123456)\"\n\
-               3) {dev_id} \"Developer ID Application: Alice Inc (TEAM123456)\"\n\
-               4) {expired_dev} \"Developer ID Application: Old (OLD123)\" (CSSMERR_TP_CERT_EXPIRED)\n\
-                  3 valid identities found\n"
+               3) {expired_agnostr} \"{MACOS_LOCAL_SIGNER_CN}\" (CSSMERR_TP_CERT_EXPIRED)\n\
+               4) {agnostr_local} \"{MACOS_LOCAL_SIGNER_CN}\" (CSSMERR_TP_NOT_TRUSTED)\n\
+                  2 valid identities found\n"
         );
         assert_eq!(
-            parse_security_find_identity(&all_three).as_deref(),
-            Some(dev_id)
+            parse_security_find_identity(&mixed).as_deref(),
+            Some(agnostr_local)
         );
 
-        let apple_and_local = format!(
-            "  1) {local_signer} \"{MACOS_LOCAL_SIGNER_CN}\" (CSSMERR_TP_NOT_TRUSTED)\n\
+        // Personal Apple certs alone MUST return None (never auto-selected!).
+        let personal_only = format!(
+            "  1) {dev_id} \"Developer ID Application: Alice Inc (TEAM123456)\"\n\
                2) {apple_dev} \"Apple Development: alice@example.com (TEAM123456)\"\n\
-               3) {expired_dev} \"Developer ID Application: Old (OLD123)\" (CSSMERR_TP_CERT_REVOKED)\n"
+               3) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Agnostr Aggregate Host Local Signer\"\n"
         );
-        assert_eq!(
-            parse_security_find_identity(&apple_and_local).as_deref(),
-            Some(apple_dev)
-        );
-
-        let local_only = format!(
-            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Unrelated Cert\"\n\
-               2) {local_signer} \"{MACOS_LOCAL_SIGNER_CN}\" (CSSMERR_TP_NOT_TRUSTED)\n"
-        );
-        assert_eq!(
-            parse_security_find_identity(&local_only).as_deref(),
-            Some(local_signer)
-        );
-
-        let unrelated_only =
-            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Some Random Cert\"\n";
-        assert_eq!(parse_security_find_identity(unrelated_only), None);
+        assert_eq!(parse_security_find_identity(&personal_only), None);
     }
 
     #[test]
@@ -1556,9 +1732,21 @@ mod tests {
 
     #[test]
     fn designated_requirement_is_stable_detects_cdhash_vs_certificate_leaf() {
+        let agnostr_sha1 = "3333333333333333333333333333333333333333";
+        let personal_sha1 = "5560718C3FBB4E006230AE63C5257579AC1402DF";
+
         let stable_output = "Executable=/Users/test/Applications/Aggregate Host.app/Contents/MacOS/aggregate-host\n\
             designated => identifier \"com.agnostr.aggregate-host\" and certificate leaf = H\"5560718c3fbb4e006230ae63c5257579ac1402df\"\n";
         assert!(designated_requirement_is_stable(stable_output));
+        assert!(designated_requirement_matches_expected_leaf(
+            stable_output,
+            Some(personal_sha1)
+        ));
+        // Bundle signed with personal Apple cert does NOT match expected Agnostr cert -> auto-migrates!
+        assert!(!designated_requirement_matches_expected_leaf(
+            stable_output,
+            Some(agnostr_sha1)
+        ));
 
         let adhoc_implicit = "Executable=/Users/test/Applications/Aggregate Host.app/Contents/MacOS/aggregate-host\n\
             # designated => cdhash H\"a0870ef66cac0d88aa94517d261ba1c299bda8ab\"\n";
@@ -1584,11 +1772,24 @@ mod tests {
         );
 
         let cert_out = "\
+SHA-256 hash: 1111111111111111111111111111111111111111111111111111111111111111\n\
+SHA-1 hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+attributes:\n\
+    \"labl\"<blob>=\"Agnostr Aggregate Host Local Signer\"\n\
 SHA-256 hash: A0CB956295B4B1032204F5CCDA31185CD29802CE65E9CA9706805241150E3C5E\n\
 SHA-1 hash: 7ab29dfcfde3d616cdaad70c52957817a1b3235f\n\
-keychain: \"/Users/test/Library/Keychains/login.keychain-db\"\n";
+keychain: \"/Users/test/Library/Keychains/login.keychain-db\"\n\
+attributes:\n\
+    \"labl\"<blob>=\"Agnostr\"\n";
         assert_eq!(
             parse_security_find_certificate_sha1s(cert_out),
+            vec![
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                "7AB29DFCFDE3D616CDAAD70C52957817A1B3235F".to_string(),
+            ]
+        );
+        assert_eq!(
+            parse_security_find_certificate_sha1s_exact_cn(cert_out, "Agnostr"),
             vec!["7AB29DFCFDE3D616CDAAD70C52957817A1B3235F".to_string()]
         );
     }

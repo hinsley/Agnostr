@@ -34,8 +34,8 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use crate::capture::{
-    capture_display_rgba, encode_frame_jpeg, list_display_infos_tagged, list_displays_tagged,
-    max_width_for_bitrate,
+    capture_display_rgba_with_bounds, encode_frame_jpeg, list_display_infos_tagged,
+    list_displays_tagged, max_width_for_bitrate, query_host_cursor_normalized,
 };
 #[cfg(feature = "h264")]
 use crate::capture::H264VideoEncoder;
@@ -218,6 +218,7 @@ impl ActiveRtcSession {
         let max_bitrate_kbps = Arc::new(AtomicU32::new(params.max_bitrate_kbps.clamp(300, 12_000)));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
+        let pointer_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
         let tx_seq = Arc::new(AtomicU64::new(1));
         let input = InputController::spawn(initial_bounds.clone());
         let local_host_ips: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -426,6 +427,7 @@ impl ActiveRtcSession {
             let bitrate_ref = Arc::clone(&max_bitrate_kbps);
             let kf_ref = Arc::clone(&force_keyframe);
             let control_slot = Arc::clone(&control_dc);
+            let pointer_slot = Arc::clone(&pointer_dc);
             let tx_seq_ref = Arc::clone(&tx_seq);
             let vdisp_dc = Arc::clone(&virtual_displays);
             let displays_changed_dc = displays_changed_tx.clone();
@@ -439,6 +441,7 @@ impl ActiveRtcSession {
                 let bitrate_msg = Arc::clone(&bitrate_ref);
                 let kf_msg = Arc::clone(&kf_ref);
                 let control_slot_inner = Arc::clone(&control_slot);
+                let pointer_slot_inner = Arc::clone(&pointer_slot);
                 let tx_seq_msg = Arc::clone(&tx_seq_ref);
                 let vdisp_msg = Arc::clone(&vdisp_dc);
                 let displays_changed_msg = displays_changed_dc.clone();
@@ -506,6 +509,9 @@ impl ActiveRtcSession {
                                 })
                             }));
                         }
+                    } else {
+                        let mut slot = pointer_slot_inner.lock().await;
+                        *slot = Some(Arc::clone(&dc));
                     }
 
                     let last_seq = Arc::new(AtomicU64::new(0));
@@ -815,6 +821,7 @@ impl ActiveRtcSession {
             session_id: params.session_id.clone(),
             video_track,
             control_dc,
+            pointer_dc,
             cipher,
             tx_seq,
             active_display,
@@ -882,6 +889,7 @@ struct CaptureLoopArgs {
     session_id: String,
     video_track: Option<Arc<TrackLocalStaticSample>>,
     control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    pointer_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     cipher: Arc<SessionCipher>,
     tx_seq: Arc<AtomicU64>,
     active_display: Arc<AtomicUsize>,
@@ -899,6 +907,8 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
     let mut last_keyframe_at: Option<Instant> = None;
     let mut h264_disabled = args.video_track.is_none();
     let mut consecutive_capture_errors = 0u32;
+    let mut last_cursor_sent: Option<(f64, f64, bool, Instant)> = None;
+    let mut last_cursor_display_idx: usize = usize::MAX;
 
     loop {
         if *args.shutdown_rx.borrow() {
@@ -922,13 +932,17 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
             max_width_for_bitrate(bitrate_kbps)
         };
 
-        let capture_res =
-            tokio::task::spawn_blocking(move || capture_display_rgba(display_idx, max_w)).await;
+        let capture_res = tokio::task::spawn_blocking(move || {
+            let (frame, active_bounds) = capture_display_rgba_with_bounds(display_idx, max_w)?;
+            let cursor = query_host_cursor_normalized(&active_bounds);
+            Ok::<_, anyhow::Error>((frame, cursor))
+        })
+        .await;
 
-        let frame = match capture_res {
-            Ok(Ok(f)) => {
+        let (frame, cursor_opt) = match capture_res {
+            Ok(Ok(pair)) => {
                 consecutive_capture_errors = 0;
-                f
+                pair
             }
             Ok(Err(err)) => {
                 consecutive_capture_errors = consecutive_capture_errors.saturating_add(1);
@@ -942,6 +956,53 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
             }
             Err(_) => break,
         };
+
+        // Stream host hardware mouse cursor coordinates over the encrypted pointer channel
+        // (falling back to control channel) whenever position/visibility changes or every ~1s.
+        if let Some((raw_x, raw_y, visible)) = cursor_opt {
+            let qx = (raw_x * 10_000.0).round() / 10_000.0;
+            let qy = (raw_y * 10_000.0).round() / 10_000.0;
+            let should_send = match last_cursor_sent {
+                None => true,
+                Some((prev_x, prev_y, prev_vis, sent_at)) => {
+                    display_idx != last_cursor_display_idx
+                        || visible != prev_vis
+                        || (visible
+                            && ((qx - prev_x).abs() >= 0.001 || (qy - prev_y).abs() >= 0.001))
+                        || (visible && sent_at.elapsed() >= Duration::from_secs(1))
+                }
+            };
+            if should_send {
+                let target_dc = {
+                    let ptr = args.pointer_dc.lock().await.clone();
+                    match ptr {
+                        Some(dc)
+                            if dc.ready_state()
+                                == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open =>
+                        {
+                            Some(dc)
+                        }
+                        _ => {
+                            let ctrl = args.control_dc.lock().await.clone();
+                            ctrl.filter(|dc| {
+                                dc.ready_state()
+                                    == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                            })
+                        }
+                    }
+                };
+                if let Some(dc) = target_dc {
+                    let cursor_msg = ControlMsg::Cursor {
+                        x: qx,
+                        y: qy,
+                        visible,
+                    };
+                    send_encrypted_control_msg(&dc, &args.cipher, &args.tx_seq, &cursor_msg).await;
+                    last_cursor_sent = Some((qx, qy, visible, Instant::now()));
+                    last_cursor_display_idx = display_idx;
+                }
+            }
+        }
 
         let frame_duration = Duration::from_millis((1000 / fps.max(1)) as u64);
 
@@ -1369,6 +1430,11 @@ mod tests {
         }));
         assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::VdispRemove {
             index: Some(1),
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Cursor {
+            x: 0.5,
+            y: 0.5,
+            visible: true,
         }));
     }
 }

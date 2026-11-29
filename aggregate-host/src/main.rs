@@ -204,6 +204,9 @@ enum Commands {
     /// Print configured host identity, owner pubkey, displays, and service status
     Status,
 
+    /// Immediately terminate any active remote control or view-only session on this host
+    Disconnect,
+
     /// Download or build the latest verified Aggregate Host release, update the service, and restart
     Update {
         /// Optional target version to compare against before updating
@@ -282,8 +285,72 @@ fn publish_presence(
     }
 }
 
+fn should_accept_disconnect_signal(
+    active_session_id: &str,
+    active_peer_pubkey: &str,
+    requested_session_id: &str,
+    sender_pubkey: &str,
+    is_owner: bool,
+) -> bool {
+    let authorized = is_owner || sender_pubkey.eq_ignore_ascii_case(active_peer_pubkey);
+    if !authorized {
+        return false;
+    }
+    let req_trimmed = requested_session_id.trim();
+    (is_owner && req_trimmed == "*") || active_session_id == req_trimmed
+}
+
+#[cfg(unix)]
+async fn recv_sigusr1(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn recv_sigusr1(_sig: &mut Option<()>) {
+    std::future::pending::<()>().await;
+}
+
+async fn terminate_active_session_locally(
+    active_session: &mut Option<ActiveRtcSession>,
+    pool: &NostrSignalPool,
+    cfg: &HostConfig,
+    cfg_path: &std::path::Path,
+    virtual_displays: &Arc<StdMutex<VirtualDisplayManager>>,
+    reason: &str,
+) {
+    if let Some(sess) = active_session.take() {
+        info!(
+            session_id = %sess.session_id,
+            peer = %sess.peer_pubkey,
+            reason,
+            "Ending active remote session locally on host"
+        );
+        let payload = SignalPayload::Disconnect {
+            v: 1,
+            session_id: sess.session_id.clone(),
+            reason: Some(reason.to_string()),
+            ts: now_unix_ms(),
+        };
+        if sess.peer_pubkey.eq_ignore_ascii_case(&cfg.owner_pubkey) {
+            let _ = pool.publish_payload(&payload, vec![]);
+        } else {
+            let _ = pool.publish_payload_to(&sess.peer_pubkey, &payload, vec![]);
+        }
+        sess.notify_guest_ended_once("ended");
+        sess.close().await;
+    }
+    service::write_daemon_status(cfg_path, false);
+    publish_presence(pool, cfg, false, virtual_displays);
+}
+
 async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
-    service::write_daemon_permission_status(cfg_path);
+    let _ = service::consume_local_disconnect_request(cfg_path);
+    service::write_daemon_status(cfg_path, false);
     let conversation_key = nip44_conversation_key(&cfg.host_secret_key, &cfg.owner_pubkey)?;
     info!(
         device = %cfg.device_name,
@@ -313,6 +380,16 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
     let mut presence_tick = tokio::time::interval(Duration::from_secs(25));
     presence_tick.tick().await;
 
+    let mut disconnect_poll = tokio::time::interval(Duration::from_millis(250));
+    disconnect_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    disconnect_poll.tick().await;
+
+    #[cfg(unix)]
+    let mut sigusr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+        .ok();
+    #[cfg(not(unix))]
+    let mut sigusr1: Option<()> = None;
+
     let mut active_session: Option<ActiveRtcSession> = None;
     let mut guest_invites = GuestInviteStore::default();
 
@@ -322,11 +399,35 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                 info!("Received shutdown signal, closing Aggregate host");
                 break;
             }
+            _ = recv_sigusr1(&mut sigusr1) => {
+                let _ = service::consume_local_disconnect_request(cfg_path);
+                terminate_active_session_locally(
+                    &mut active_session,
+                    &pool,
+                    &cfg,
+                    cfg_path,
+                    &virtual_displays,
+                    "host-local-disconnect",
+                )
+                .await;
+            }
+            _ = disconnect_poll.tick() => {
+                if service::consume_local_disconnect_request(cfg_path) {
+                    terminate_active_session_locally(
+                        &mut active_session,
+                        &pool,
+                        &cfg,
+                        cfg_path,
+                        &virtual_displays,
+                        "host-local-disconnect",
+                    )
+                    .await;
+                }
+            }
             Some(()) = displays_changed_rx.recv() => {
                 publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
             }
             _ = presence_tick.tick() => {
-                service::write_daemon_permission_status(cfg_path);
                 guest_invites.prune_expired(now_unix_ms());
                 if let Some(ref sess) = active_session {
                     if !sess.is_alive() {
@@ -335,6 +436,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         active_session = None;
                     }
                 }
+                service::write_daemon_status(cfg_path, active_session.is_some());
                 publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
             }
             incoming = inbound_rx.recv() => {
@@ -410,6 +512,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                         );
                                         prev_guest.notify_guest_ended_once("ended");
                                         prev_guest.close().await;
+                                        service::write_daemon_status(cfg_path, false);
                                         publish_presence(&pool, &cfg, false, &virtual_displays);
                                     }
                                 }
@@ -472,6 +575,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                 sess.close().await;
                                 active_session = None;
                                 terminated_active = true;
+                                service::write_daemon_status(cfg_path, false);
                                 publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
@@ -504,7 +608,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         create_virtual_display,
                         ..
                     } => {
-                        service::write_daemon_permission_status(cfg_path);
+                        service::write_daemon_status(cfg_path, active_session.is_some());
                         let (view_only, claimed_invite_id) = if inbound.is_owner {
                             info!(
                                 session_id = %session_id,
@@ -666,6 +770,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                     );
                                 }
                                 active_session = Some(sess);
+                                service::write_daemon_status(cfg_path, true);
                                 publish_presence(&pool, &cfg, true, &virtual_displays);
                             }
                             Err(err) => {
@@ -693,6 +798,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                         vec![],
                                     );
                                 }
+                                service::write_daemon_status(cfg_path, false);
                                 publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
@@ -707,35 +813,58 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         }
                     }
                     SignalPayload::Disconnect { session_id, reason, .. } => {
+                        let is_wildcard = inbound.is_owner && session_id.trim() == "*";
                         if let Some(ref sess) = active_session {
-                            let authorized = inbound.is_owner
-                                || inbound.sender_pubkey.eq_ignore_ascii_case(&sess.peer_pubkey);
-                            if sess.session_id == session_id && authorized {
+                            if should_accept_disconnect_signal(
+                                &sess.session_id,
+                                &sess.peer_pubkey,
+                                &session_id,
+                                &inbound.sender_pubkey,
+                                inbound.is_owner,
+                            ) {
                                 info!(
-                                    session_id = %session_id,
+                                    session_id = %sess.session_id,
+                                    requested_session_id = %session_id,
                                     by_owner = inbound.is_owner,
+                                    wildcard = is_wildcard,
                                     reason = ?reason,
                                     "Disconnected active session"
                                 );
-                                if inbound.is_owner
-                                    && !sess.peer_pubkey.eq_ignore_ascii_case(&cfg.owner_pubkey)
-                                {
-                                    let _ = pool.publish_payload_to(
-                                        &sess.peer_pubkey,
-                                        &SignalPayload::Disconnect {
-                                            v: 1,
-                                            session_id: sess.session_id.clone(),
-                                            reason: reason.or_else(|| Some("owner-disconnect".to_string())),
-                                            ts: now_unix_ms(),
-                                        },
-                                        vec![],
-                                    );
+                                let forward_to_peer = inbound.is_owner
+                                    && (is_wildcard
+                                        || !sess.peer_pubkey.eq_ignore_ascii_case(&cfg.owner_pubkey));
+                                if forward_to_peer {
+                                    let disconnect_payload = SignalPayload::Disconnect {
+                                        v: 1,
+                                        session_id: sess.session_id.clone(),
+                                        reason: reason.or_else(|| {
+                                            Some(if is_wildcard {
+                                                "owner-ended-locally".to_string()
+                                            } else {
+                                                "owner-disconnect".to_string()
+                                            })
+                                        }),
+                                        ts: now_unix_ms(),
+                                    };
+                                    if sess.peer_pubkey.eq_ignore_ascii_case(&cfg.owner_pubkey) {
+                                        let _ = pool.publish_payload(&disconnect_payload, vec![]);
+                                    } else {
+                                        let _ = pool.publish_payload_to(
+                                            &sess.peer_pubkey,
+                                            &disconnect_payload,
+                                            vec![],
+                                        );
+                                    }
                                 }
                                 sess.notify_guest_ended_once("ended");
                                 sess.close().await;
                                 active_session = None;
+                                service::write_daemon_status(cfg_path, false);
                                 publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
+                        } else if is_wildcard {
+                            service::write_daemon_status(cfg_path, false);
+                            publish_presence(&pool, &cfg, false, &virtual_displays);
                         }
                     }
                     SignalPayload::UpdateHost {
@@ -820,6 +949,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
         sess.notify_guest_ended_once("ended");
         sess.close().await;
     }
+    service::write_daemon_status(cfg_path, false);
     virtual_displays
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -922,6 +1052,21 @@ async fn main() -> Result<()> {
             println!("Aggregate Host v{VERSION}");
             println!("  Config path: {}", cfg_path.display());
             println!("  Service:     {}", service::service_status());
+            let live_daemon = service::read_live_daemon_permission_status(&cfg_path);
+            if let Some(ref live) = live_daemon {
+                println!(
+                    "  Session:     {} (daemon pid {})",
+                    if live.active_session {
+                        "Active remote session"
+                    } else {
+                        "Idle (no active remote session)"
+                    },
+                    live.pid
+                );
+            } else {
+                println!("  Session:     No running daemon detected");
+            }
+            println!("  Tip:         Run 'aggregate-host disconnect' anytime to end an active remote session locally.");
             #[cfg(target_os = "macos")]
             {
                 if let Ok(bundle) = service::macos_app_bundle_path() {
@@ -934,7 +1079,7 @@ async fn main() -> Result<()> {
                 if let Some(signing) = service::macos_bundle_signing_summary() {
                     println!("  Signing:     {signing}");
                 }
-                if let Some(live) = service::read_live_daemon_permission_status(&cfg_path) {
+                if let Some(ref live) = live_daemon {
                     println!(
                         "  Screen Rec:  {} (daemon pid {})",
                         if live.screen_recording { "Granted" } else { "Not granted" },
@@ -979,6 +1124,22 @@ async fn main() -> Result<()> {
                 }
                 Err(_) => {
                     println!("  Status:      Not configured yet (run `aggregate-host setup --owner <npub>`)");
+                }
+            }
+            Ok(())
+        }
+        Commands::Disconnect => {
+            match service::trigger_local_disconnect(&cfg_path)? {
+                Some(pid) => {
+                    println!(
+                        "Sent local disconnect request to aggregate-host daemon (pid {pid}). Any active remote session will end immediately."
+                    );
+                }
+                None => {
+                    println!(
+                        "Wrote local disconnect request ({}). No running aggregate-host daemon was detected via daemon-status.json.",
+                        service::disconnect_request_path(&cfg_path).display()
+                    );
                 }
             }
             Ok(())
@@ -1116,5 +1277,36 @@ mod tests {
         assert!(claimed2.view_only);
         assert_eq!(claimed2.invite_id, invite_id2);
         assert!(store.pending.is_empty());
+    }
+
+    #[test]
+    fn disconnect_signal_accepts_owner_wildcard_and_blocks_non_owner_wildcard() {
+        let active_sid = "sess-123";
+        let guest_pk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let owner_pk = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let stranger_pk = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        // Owner wildcard terminates any active session (control, view-only, or guest)
+        assert!(should_accept_disconnect_signal(
+            active_sid, guest_pk, "*", owner_pk, true
+        ));
+        assert!(should_accept_disconnect_signal(
+            active_sid, owner_pk, " * ", owner_pk, true
+        ));
+        // Non-owner / guest CANNOT use wildcard
+        assert!(!should_accept_disconnect_signal(
+            active_sid, guest_pk, "*", guest_pk, false
+        ));
+        // Active guest peer CAN disconnect its own exact session
+        assert!(should_accept_disconnect_signal(
+            active_sid, guest_pk, active_sid, guest_pk, false
+        ));
+        // Wrong session id or unauthorized stranger is rejected
+        assert!(!should_accept_disconnect_signal(
+            active_sid, guest_pk, "other-sess", guest_pk, false
+        ));
+        assert!(!should_accept_disconnect_signal(
+            active_sid, guest_pk, active_sid, stranger_pk, false
+        ));
     }
 }

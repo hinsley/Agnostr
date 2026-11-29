@@ -714,6 +714,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
                   displays: msg.displays,
                   activeDisplayIndex: safeIdx,
                   virtualDisplayBusy: false,
+                  ...(prev.activeDisplayIndex !== safeIdx ? { hostCursor: null } : {}),
                 }
               : prev
           )
@@ -727,6 +728,20 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             livePresenceRef.current = next
             return next
           })
+          break
+        }
+        case 'cursor': {
+          const nextCursor = {
+            x: clamp01(msg.x),
+            y: clamp01(msg.y),
+            visible: Boolean(msg.visible),
+            updatedAt: Date.now(),
+          }
+          setActiveSession((prev) =>
+            prev && prev.sessionId === rt.sessionId
+              ? { ...prev, hostCursor: nextCursor }
+              : prev
+          )
           break
         }
         case 'vdisp-error': {
@@ -1408,6 +1423,48 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       }
     },
     [teardownRtc]
+  )
+
+  const endHostSession = useCallback(
+    async (hostPubkey: string): Promise<void> => {
+      if (!isHex64(hostPubkey)) return
+      const pk = hostPubkey.trim().toLowerCase()
+
+      if (androidHostRuntimeRef.current?.hostPubkey === pk) {
+        androidHostRuntimeRef.current.disconnectActiveSession('host-local-disconnect')
+      }
+
+      if (activeSessionRef.current?.hostPubkey === pk) {
+        teardownRtc(false)
+        setActiveSession(null)
+        if (!incomingGuestInviteRef.current) {
+          setExtraGuestRelays([])
+        }
+      }
+
+      setLivePresenceByPk((prev) => {
+        const existing = prev[pk]
+        if (!existing || !existing.busy) return prev
+        const next = { ...prev, [pk]: { ...existing, busy: false } }
+        livePresenceRef.current = next
+        return next
+      })
+
+      await signAndPublishSignal(pk, {
+        v: 1,
+        type: 'disconnect',
+        sessionId: '*',
+        reason: 'owner-ended-locally',
+        ts: Date.now(),
+      })
+
+      pushToastRef.current?.(
+        'info',
+        'Disconnect sent to host',
+        'Ended any active remote session on that device.'
+      )
+    },
+    [signAndPublishSignal, teardownRtc]
   )
 
   const startRemoteSession = useCallback(
@@ -2511,6 +2568,17 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     }))
   }, [])
 
+  const disconnectAndroidHostSession = useCallback((): void => {
+    const runtime = androidHostRuntimeRef.current
+    if (!runtime) return
+    runtime.disconnectActiveSession('host-local-disconnect')
+    pushToastRef.current?.(
+      'info',
+      'Ended active remote session',
+      'Disconnected the active viewer from this Android device.'
+    )
+  }, [])
+
   const openAndroidAccessibilitySettings = useCallback(async (): Promise<void> => {
     if (!isAndroidAggregateHostSupported()) return
     try {
@@ -2911,7 +2979,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         return
       }
 
-      if (payload.type === 'disconnect' && payload.sessionId === rt.sessionId) {
+      if (
+        payload.type === 'disconnect' &&
+        (payload.sessionId === rt.sessionId || payload.sessionId === '*')
+      ) {
         if (payload.reason === 'self-connect') {
           setHostIsLocalMachine(senderPubkey, true)
           teardownRtc(false)
@@ -2943,10 +3014,14 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         if (!incomingGuestInviteRef.current) {
           setExtraGuestRelays([])
         }
+        const endedLocally =
+          payload.reason === 'host-local-disconnect' || payload.reason === 'owner-ended-locally'
         pushToastRef.current?.(
           'info',
           'Remote session ended',
-          payload.reason || 'The remote host closed the connection.'
+          endedLocally
+            ? 'Ended locally on the host device.'
+            : payload.reason || 'The remote host closed the connection.'
         )
       }
     },
@@ -2968,7 +3043,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const selectDisplay = useCallback(
     (index: number) => {
       const safeIdx = Math.max(0, Math.min(15, Math.trunc(index)))
-      setActiveSession((prev) => (prev ? { ...prev, activeDisplayIndex: safeIdx } : prev))
+      setActiveSession((prev) =>
+        prev ? { ...prev, activeDisplayIndex: safeIdx, hostCursor: null } : prev
+      )
       sendEncryptedMessage({ t: 'ds', index: safeIdx }, 'control')
       const curSession = activeSessionRef.current
       const activeHostPk = curSession?.hostPubkey
@@ -3833,6 +3910,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       dismissIncomingGuestInvite,
       startAndroidHost,
       stopAndroidHost,
+      disconnectAndroidHostSession,
       openAndroidAccessibilitySettings,
       refreshAndroidHostStatus,
       setHostIsLocalMachine,
@@ -3842,6 +3920,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       getManualUpdateCommand,
       connectToHost,
       disconnectSession,
+      endHostSession,
       selectDisplay,
       setSessionViewOnly,
       createVirtualDisplay,
@@ -3893,6 +3972,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       dismissIncomingGuestInvite,
       startAndroidHost,
       stopAndroidHost,
+      disconnectAndroidHostSession,
       openAndroidAccessibilitySettings,
       refreshAndroidHostStatus,
       setHostIsLocalMachine,
@@ -3902,6 +3982,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       getManualUpdateCommand,
       connectToHost,
       disconnectSession,
+      endHostSession,
       selectDisplay,
       setSessionViewOnly,
       createVirtualDisplay,
