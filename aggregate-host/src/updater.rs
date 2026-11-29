@@ -434,15 +434,15 @@ async fn try_download_verified_release(
     } else {
         #[cfg(windows)]
         {
+            let ps_archive = archive_path.display().to_string().replace('\'', "''");
+            let ps_extract = extract_dir.display().to_string().replace('\'', "''");
             let ps_out = TokioCommand::new("powershell")
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
                     &format!(
-                        "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                        archive_path.display(),
-                        extract_dir.display()
+                        "Expand-Archive -Path '{ps_archive}' -DestinationPath '{ps_extract}' -Force"
                     ),
                 ])
                 .stdin(Stdio::null())
@@ -654,11 +654,28 @@ fn spawn_detached_service_script(
 }
 
 #[cfg(windows)]
-fn spawn_detached_service_restart(bin: &Path, config_path: &Path) -> Result<()> {
+fn spawn_detached_service_restart(
+    bin: &Path,
+    config_path: &Path,
+    include_install: bool,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    // On Windows, `install-service` updates the Startup `.vbs`, terminates the old daemon,
+    // and launches the updated hidden daemon in one zero-admin step.
+    let subcmd = if include_install {
+        "install-service"
+    } else {
+        "restart-service"
+    };
     std::process::Command::new(bin)
         .env("PATH", enriched_path_env())
-        .args(["restart-service", "--config"])
+        .args([subcmd, "--config"])
         .arg(config_path)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -750,7 +767,9 @@ where
 
     #[cfg(target_os = "macos")]
     let defer_install_into_restart = is_daemon && crate::service::is_running_inside_macos_bundle();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let defer_install_into_restart = is_daemon;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let defer_install_into_restart = false;
 
     if !defer_install_into_restart {
@@ -772,9 +791,10 @@ where
         }
         #[cfg(windows)]
         {
-            spawn_detached_service_restart(&installed_bin, config_path)?;
+            spawn_detached_service_restart(&installed_bin, config_path, defer_install_into_restart)?;
         }
     } else {
+        #[cfg(not(windows))]
         run_service_subcommand(&installed_bin, "restart-service", config_path).await?;
     }
 

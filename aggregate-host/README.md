@@ -56,7 +56,7 @@ Optionally pass `--pair-token <32-hex>` from the **Aggregate -> Set Up This Comp
 # Run in foreground
 aggregate-host run
 
-# Or install OS background login service (macOS Aggregate Host.app LaunchAgent / systemd --user / Windows Task)
+# Or install OS background login service (macOS Aggregate Host.app LaunchAgent / systemd --user / Windows Startup hidden launcher)
 aggregate-host install-service
 
 # Trigger macOS Screen Recording & Accessibility prompts for ~/Applications/Aggregate Host.app
@@ -99,4 +99,4 @@ Starting in `v0.2.0`, `aggregate-host` advertises the `remote-update` capability
 
 - **macOS**: `install-service` packages the daemon into `~/Applications/Aggregate Host.app` and signs it with a **stable certificate-pinned Designated Requirement** (pinning `identifier "com.agnostr.aggregate-host"` and the leaf certificate hash, with zero `cdhash`) so Screen Recording and Accessibility permissions persist across `aggregate-host` updates without resetting. By default it uses a dedicated local 20-year `/CN=Agnostr/O=Agnostr` code-signing certificate in your Login Keychain (pinned at `~/Library/Application Support/agnostr/aggregate-host/codesign-identity.txt`) and never auto-picks personal Apple Developer certificates so personal names never appear in macOS Login Items or system notifications (override anytime with `AGGREGATE_CODESIGN_IDENTITY=<40-hex-SHA1-or-name>`, or `AGGREGATE_CODESIGN_IDENTITY=-` for ad-hoc). Run `aggregate-host status` to inspect bundle signing status and active session state, and `aggregate-host request-permissions` to register macOS privacy prompts. Enable **Aggregate Host** in *System Settings -> Privacy & Security -> Screen & System Audio Recording* (click **+** and select `~/Applications/Aggregate Host.app` if not listed yet) and in *Accessibility*, then run `aggregate-host restart-service` once to restart with the new permissions.
 - **Linux**: Works directly on X11; on Wayland, approve the desktop portal prompt when connecting.
-- **Windows**: Allow peer-to-peer WebRTC traffic through Windows Defender Firewall if prompted.
+- **Windows**: `install-service` installs a zero-admin hidden Startup folder launcher (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\AgnostrAggregateHost.vbs`) and starts the daemon detached with no console window—no Administrator rights or Rust toolchain required when using the prebuilt Windows installer (`install-agnostr-aggregate.cmd` or PowerShell 1-liner). Allow peer-to-peer WebRTC traffic through Windows Defender Firewall if prompted.

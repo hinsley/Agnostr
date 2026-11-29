@@ -35,6 +35,15 @@ const LINUX_UNIT: &str = "aggregate-host.service";
 #[cfg(target_os = "windows")]
 const WINDOWS_TASK: &str = "AgnostrAggregateHost";
 
+#[cfg(target_os = "windows")]
+const WINDOWS_STARTUP_VBS_NAME: &str = "AgnostrAggregateHost.vbs";
+
+#[cfg(target_os = "windows")]
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+const WINDOWS_DETACHED_PROCESS: u32 = 0x0000_0008;
+
 pub fn current_exe_path() -> Result<PathBuf> {
     std::env::current_exe().context("Unable to determine current aggregate-host executable path")
 }
@@ -253,11 +262,14 @@ fn is_pid_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn is_pid_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+
     if pid == 0 {
         return false;
     }
     Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .creation_flags(WINDOWS_CREATE_NO_WINDOW)
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
@@ -1541,58 +1553,190 @@ pub fn service_status() -> String {
     }
 }
 
+/// Builds a hidden zero-Admin Windows Startup folder VBScript launcher that starts
+/// `aggregate-host.exe run --config <config_path>` silently on login with zero console window.
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_startup_vbs(exe: &str, config: &str) -> String {
+    let escape_vbs = |raw: &str| -> String {
+        raw.chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect::<String>()
+            .replace('"', "\"\"")
+    };
+    let safe_exe = escape_vbs(exe);
+    let safe_cfg = escape_vbs(config);
+    format!(
+        "CreateObject(\"WScript.Shell\").Run \"\"\"{safe_exe}\"\" run --config \"\"{safe_cfg}\"\"\", 0, False\r\n"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_config_path_from_windows_vbs(vbs: &str) -> Option<PathBuf> {
+    let marker = "run --config \"\"";
+    let (_, after_marker) = vbs.split_once(marker)?;
+    let (raw_cfg, _) = after_marker.split_once("\"\"\", 0, False")?;
+    let unescaped = raw_cfg.replace("\"\"", "\"");
+    let trimmed = unescaped.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_hidden_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+fn windows_startup_vbs_path() -> Result<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .ok_or_else(|| anyhow!("Unable to resolve Windows %APPDATA% directory"))?;
+    Ok(appdata
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+        .join(WINDOWS_STARTUP_VBS_NAME))
+}
+
+#[cfg(target_os = "windows")]
+fn stop_other_windows_daemons() {
+    let my_pid = std::process::id();
+    let _ = windows_hidden_command("taskkill")
+        .args([
+            "/F",
+            "/FI",
+            &format!("PID ne {my_pid}"),
+            "/IM",
+            "aggregate-host.exe",
+        ])
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_legacy_windows_task() {
+    let _ = windows_hidden_command("schtasks")
+        .args(["/End", "/TN", WINDOWS_TASK])
+        .output();
+    let _ = windows_hidden_command("schtasks")
+        .args(["/Delete", "/F", "/TN", WINDOWS_TASK])
+        .output();
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_background_daemon(exe: &Path, config_path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    Command::new(exe)
+        .args(["run", "--config"])
+        .arg(config_path)
+        .creation_flags(WINDOWS_CREATE_NO_WINDOW | WINDOWS_DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "Failed to start hidden Windows background daemon {}",
+                exe.display()
+            )
+        })?;
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub fn install_service(config_path: &Path) -> Result<String> {
     let exe = current_exe_path()?;
-    let cmd = format!("\"{}\" run --config \"{}\"", exe.display(), config_path.display());
-    let status = Command::new("schtasks")
-        .args(["/Create", "/F", "/SC", "ONLOGON", "/TN", WINDOWS_TASK, "/TR", &cmd])
-        .status()
-        .context("Failed to execute schtasks")?;
-    if !status.success() {
-        return Err(anyhow!("schtasks /Create failed with status {status}"));
+    let vbs_path = windows_startup_vbs_path()?;
+    if let Some(parent) = vbs_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed to create Windows Startup directory {}",
+                parent.display()
+            )
+        })?;
     }
-    let _ = Command::new("schtasks")
-        .args(["/Run", "/TN", WINDOWS_TASK])
-        .status();
-    Ok(format!("Registered Windows logon task {WINDOWS_TASK}"))
+
+    let vbs = build_windows_startup_vbs(
+        &exe.display().to_string(),
+        &config_path.display().to_string(),
+    );
+    let tmp_path = vbs_path.with_extension("vbs.tmp");
+    std::fs::write(&tmp_path, &vbs)
+        .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &vbs_path)
+        .with_context(|| format!("Failed to install startup launcher {}", vbs_path.display()))?;
+
+    cleanup_legacy_windows_task();
+    stop_other_windows_daemons();
+    spawn_windows_background_daemon(&exe, config_path)?;
+
+    Ok(format!(
+        "Installed zero-admin Windows Startup launcher ({}) and started background daemon",
+        vbs_path.display()
+    ))
 }
 
 #[cfg(target_os = "windows")]
 pub fn uninstall_service() -> Result<String> {
-    let _ = Command::new("schtasks")
-        .args(["/End", "/TN", WINDOWS_TASK])
-        .status();
-    let _ = Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", WINDOWS_TASK])
-        .status();
-    Ok(format!("Removed Windows logon task {WINDOWS_TASK}"))
+    cleanup_legacy_windows_task();
+    stop_other_windows_daemons();
+    let vbs_path = windows_startup_vbs_path()?;
+    if vbs_path.exists() {
+        std::fs::remove_file(&vbs_path).with_context(|| {
+            format!("Failed to remove Windows Startup launcher {}", vbs_path.display())
+        })?;
+    }
+    Ok(format!(
+        "Removed Windows Startup launcher ({}) and stopped background daemon",
+        vbs_path.display()
+    ))
 }
 
 #[cfg(target_os = "windows")]
 pub fn restart_service() -> Result<String> {
-    let _ = Command::new("schtasks")
-        .args(["/End", "/TN", WINDOWS_TASK])
-        .status();
-    let status = Command::new("schtasks")
-        .args(["/Run", "/TN", WINDOWS_TASK])
-        .status()
-        .context("Failed to execute schtasks /Run")?;
-    if !status.success() {
-        return Err(anyhow!("schtasks /Run {WINDOWS_TASK} failed with status {status}"));
-    }
-    Ok(format!("Restarted Windows task {WINDOWS_TASK}"))
+    let exe = current_exe_path()?;
+    let config_path = windows_startup_vbs_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|vbs| extract_config_path_from_windows_vbs(&vbs))
+        .or_else(|| crate::config::default_config_path().ok())
+        .ok_or_else(|| anyhow!("Unable to resolve aggregate-host config path"))?;
+
+    stop_other_windows_daemons();
+    spawn_windows_background_daemon(&exe, &config_path)?;
+    Ok(format!(
+        "Restarted hidden Windows background daemon ({})",
+        exe.display()
+    ))
 }
 
 #[cfg(target_os = "windows")]
 pub fn service_status() -> String {
-    let ok = Command::new("schtasks")
+    if windows_startup_vbs_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+    {
+        return "Installed (Windows Startup)".to_string();
+    }
+    let legacy_ok = windows_hidden_command("schtasks")
         .args(["/Query", "/TN", WINDOWS_TASK])
-        .status()
-        .map(|s| s.success())
+        .output()
+        .map(|o| o.status.success())
         .unwrap_or(false);
-    if ok {
-        format!("Registered task ({WINDOWS_TASK})")
+    if legacy_ok {
+        "Installed (Windows Startup)".to_string()
     } else {
         "Not installed".to_string()
     }
@@ -1791,6 +1935,32 @@ attributes:\n\
         assert_eq!(
             parse_security_find_certificate_sha1s_exact_cn(cert_out, "Agnostr"),
             vec!["7AB29DFCFDE3D616CDAAD70C52957817A1B3235F".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_startup_vbs_formats_and_escapes_paths_cleanly() {
+        let exe = r#"C:\Users\Jane Doe\AppData\Local\Agnostr\aggregate-host\aggregate-host.exe"#;
+        let cfg = r#"C:\Users\Jane Doe\AppData\Roaming\agnostr\aggregate-host\config.toml"#;
+        let vbs = build_windows_startup_vbs(exe, cfg);
+        assert_eq!(
+            vbs,
+            "CreateObject(\"WScript.Shell\").Run \"\"\"C:\\Users\\Jane Doe\\AppData\\Local\\Agnostr\\aggregate-host\\aggregate-host.exe\"\" run --config \"\"C:\\Users\\Jane Doe\\AppData\\Roaming\\agnostr\\aggregate-host\\config.toml\"\"\", 0, False\r\n"
+        );
+        assert_eq!(
+            extract_config_path_from_windows_vbs(&vbs),
+            Some(PathBuf::from(cfg))
+        );
+
+        // Quotes and injected newlines must be escaped / stripped cleanly
+        let quoted_exe = "C:\\Program \"Files\"\r\n\\aggregate-host.exe";
+        let quoted_cfg = "C:\\Users\\A\"B\n\\config.toml";
+        let escaped = build_windows_startup_vbs(quoted_exe, quoted_cfg);
+        assert_eq!(escaped.lines().count(), 1);
+        assert!(escaped.contains("\"\"\"C:\\Program \"\"Files\"\"\\aggregate-host.exe\"\""));
+        assert_eq!(
+            extract_config_path_from_windows_vbs(&escaped),
+            Some(PathBuf::from("C:\\Users\\A\"B\\config.toml"))
         );
     }
 }

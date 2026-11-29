@@ -587,14 +587,19 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
           ]
         : [
             {
-              key: 'windows-firewall',
+              key: 'windows-no-admin',
               content:
-                'Accept the Windows Firewall prompt (Private Networks) if asked so direct P2P WebRTC can connect.',
+                'No Administrator privileges or Rust toolchain needed — downloads the prebuilt Windows executable directly.',
             },
             {
               key: 'windows-session',
               content:
-                'Run from a standard user session so screen capture and input control attach to your active desktop.',
+                'Starts automatically in your standard user Startup folder (hidden, no console window) so screen capture and input control attach to your active desktop.',
+            },
+            {
+              key: 'windows-firewall',
+              content:
+                'Accept the Windows Firewall prompt (Private Networks) if asked so direct P2P WebRTC can connect.',
             },
           ]
 
@@ -762,62 +767,133 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
 
           {commands && (
             <>
-              {/* Option 1: Fastest 1-Command Terminal Install */}
-              <section className="ag-agg-install-card">
-                <div className="ag-agg-install-head">
-                  <div className="ag-agg-install-title-row">
-                    <Terminal size={14} aria-hidden="true" />
-                    <h3>Option 1: 1-Command Terminal Install</h3>
-                    <span className="ag-agg-tag-pill">Fastest</span>
-                  </div>
-                  <div className="ag-agg-install-btns">
-                    <button
-                      type="button"
-                      className="ag-agg-btn primary sm"
-                      onClick={() => void handleCopy('oneliner', commands.oneLiner)}
-                    >
-                      {copiedId === 'oneliner' ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy Command'}</span>
-                    </button>
-                    {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+              {selectedOs === 'windows' ? (
+                <>
+                  {/* Option 1 (Windows): Download & Double-Click .cmd Installer */}
+                  <section className="ag-agg-install-card">
+                    <div className="ag-agg-install-head">
+                      <div className="ag-agg-install-title-row">
+                        <Download size={14} aria-hidden="true" />
+                        <h3>Option 1: Download &amp; Double-Click Installer</h3>
+                        <span className="ag-agg-tag-pill">Easiest</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ag-agg-btn primary sm"
+                        onClick={handleDownloadScript}
+                      >
+                        <Download size={13} aria-hidden="true" />
+                        <span>Download {commands.scriptFilename}</span>
+                      </button>
+                    </div>
+                    <p className="ag-agg-install-hint">
+                      Just download and double-click{' '}
+                      <code className="ag-inline-code">{commands.scriptFilename}</code> —
+                      pre-configured with your Nostr public key, pairing token, and relays. No
+                      Administrator rights or PowerShell policy changes needed.
+                    </p>
+                  </section>
+
+                  {/* Option 2 (Windows): 1-Line PowerShell Install */}
+                  <section className="ag-agg-install-card">
+                    <div className="ag-agg-install-head">
+                      <div className="ag-agg-install-title-row">
+                        <Terminal size={14} aria-hidden="true" />
+                        <h3>Option 2: 1-Line PowerShell Install</h3>
+                      </div>
+                      <div className="ag-agg-install-btns">
+                        <button
+                          type="button"
+                          className="ag-agg-btn sm"
+                          onClick={() => void handleCopy('oneliner', commands.oneLiner)}
+                        >
+                          {copiedId === 'oneliner' ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy PowerShell'}</span>
+                        </button>
+                        {typeof navigator !== 'undefined' &&
+                          typeof navigator.share === 'function' && (
+                            <button
+                              type="button"
+                              className="ag-agg-btn sm"
+                              onClick={() => void handleShareCommand()}
+                              aria-label="Share PowerShell install command"
+                            >
+                              <Share2 size={13} />
+                              <span>Share</span>
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                    <pre className="ag-agg-code mono">
+                      <code>{commands.oneLiner}</code>
+                    </pre>
+                    <p className="ag-agg-install-hint">
+                      Paste into Windows PowerShell (no Administrator rights required) to install
+                      the prebuilt Windows executable directly.
+                    </p>
+                  </section>
+                </>
+              ) : (
+                <>
+                  {/* Option 1: Fastest 1-Command Terminal Install */}
+                  <section className="ag-agg-install-card">
+                    <div className="ag-agg-install-head">
+                      <div className="ag-agg-install-title-row">
+                        <Terminal size={14} aria-hidden="true" />
+                        <h3>Option 1: 1-Command Terminal Install</h3>
+                        <span className="ag-agg-tag-pill">Fastest</span>
+                      </div>
+                      <div className="ag-agg-install-btns">
+                        <button
+                          type="button"
+                          className="ag-agg-btn primary sm"
+                          onClick={() => void handleCopy('oneliner', commands.oneLiner)}
+                        >
+                          {copiedId === 'oneliner' ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy Command'}</span>
+                        </button>
+                        {typeof navigator !== 'undefined' &&
+                          typeof navigator.share === 'function' && (
+                            <button
+                              type="button"
+                              className="ag-agg-btn sm"
+                              onClick={() => void handleShareCommand()}
+                              aria-label="Share install command"
+                            >
+                              <Share2 size={13} />
+                              <span>Share</span>
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                    <pre className="ag-agg-code mono">
+                      <code>{commands.oneLiner}</code>
+                    </pre>
+                  </section>
+
+                  {/* Option 2: Download One-Click Installer */}
+                  <section className="ag-agg-install-card">
+                    <div className="ag-agg-install-head">
+                      <div className="ag-agg-install-title-row">
+                        <Download size={14} aria-hidden="true" />
+                        <h3>Option 2: Download One-Click Installer</h3>
+                      </div>
                       <button
                         type="button"
                         className="ag-agg-btn sm"
-                        onClick={() => void handleShareCommand()}
-                        aria-label="Share install command"
+                        onClick={handleDownloadScript}
                       >
-                        <Share2 size={13} />
-                        <span>Share</span>
+                        <Download size={13} aria-hidden="true" />
+                        <span>Download {commands.scriptFilename}</span>
                       </button>
-                    )}
-                  </div>
-                </div>
-                <pre className="ag-agg-code mono">
-                  <code>{commands.oneLiner}</code>
-                </pre>
-              </section>
-
-              {/* Option 2: Download One-Click Installer */}
-              <section className="ag-agg-install-card">
-                <div className="ag-agg-install-head">
-                  <div className="ag-agg-install-title-row">
-                    <Download size={14} aria-hidden="true" />
-                    <h3>Option 2: Download One-Click Installer</h3>
-                  </div>
-                  <button
-                    type="button"
-                    className="ag-agg-btn sm"
-                    onClick={handleDownloadScript}
-                  >
-                    <Download size={13} aria-hidden="true" />
-                    <span>Download {commands.scriptFilename}</span>
-                  </button>
-                </div>
-                <p className="ag-agg-install-hint">
-                  Pre-configured with your Nostr public key, pairing token, and relays. Double-click
-                  or run it on the target computer.
-                </p>
-              </section>
+                    </div>
+                    <p className="ag-agg-install-hint">
+                      Pre-configured with your Nostr public key, pairing token, and relays.
+                      Double-click or run it on the target computer.
+                    </p>
+                  </section>
+                </>
+              )}
 
               {/* Option 3: Build from Source (Rust Power Users) */}
               <section className="ag-agg-install-card is-collapsible">

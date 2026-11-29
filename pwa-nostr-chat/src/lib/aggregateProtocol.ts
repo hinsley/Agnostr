@@ -16,7 +16,7 @@ import type {
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
 
 /** Latest aggregate-host daemon version bundled with this client */
-export const LATEST_AGGREGATE_HOST_VERSION = '0.2.8'
+export const LATEST_AGGREGATE_HOST_VERSION = '0.2.9'
 
 /** Capability advertised by aggregate-host v0.2.0+ when encrypted remote self-update is supported */
 export const AGGREGATE_REMOTE_UPDATE_CAPABILITY = 'remote-update'
@@ -2370,6 +2370,17 @@ function escapePowerShellSingleQuoted(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
+function escapeCmdSetValue(value: string): string {
+  let out = ''
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f || ch === '"') continue
+    out += ch === '%' ? '%%' : ch
+  }
+  return out
+}
+
 export function buildInstallCommands(params: {
   os: 'macos' | 'linux' | 'windows'
   myNpub: string
@@ -2405,20 +2416,25 @@ export function buildInstallCommands(params: {
       .map((r) => ` --relay ${escapePowerShellSingleQuoted(r)}`)
       .join('')
 
-    const oneLiner = `$env:AGGREGATE_OWNER=${qOwner}; $env:AGGREGATE_PAIR_TOKEN=${qToken}; $env:AGGREGATE_NAME=${qName}; ${extraRelayEnv}irm https://agnostr.com/aggregate/install.ps1 | iex`
+    const oneLiner = `[Net.ServicePointManager]::SecurityProtocol='Tls12'; $env:AGGREGATE_OWNER=${qOwner}; $env:AGGREGATE_PAIR_TOKEN=${qToken}; $env:AGGREGATE_NAME=${qName}; ${extraRelayEnv}irm https://agnostr.com/aggregate/install.ps1 | iex`
+
+    const cmdOwner = escapeCmdSetValue(safeNpub)
+    const cmdToken = escapeCmdSetValue(safeToken)
+    const cmdName = escapeCmdSetValue(safeName)
+    const cmdRelays = escapeCmdSetValue(cleanRelays.join(','))
 
     const scriptContent = [
-      '# Agnostr Aggregate Host Installer (Windows PowerShell)',
-      '$ErrorActionPreference = "Stop"',
-      `$env:AGGREGATE_OWNER = ${qOwner}`,
-      `$env:AGGREGATE_PAIR_TOKEN = ${qToken}`,
-      `$env:AGGREGATE_NAME = ${qName}`,
-      ...(extraRelays.length > 0
-        ? [`$env:AGGREGATE_RELAYS = ${escapePowerShellSingleQuoted(cleanRelays.join(','))}`]
-        : []),
-      'irm https://agnostr.com/aggregate/install.ps1 | iex',
-      'Write-Host ""',
-      'Read-Host "Press Enter to close"',
+      '@echo off',
+      'setlocal',
+      'chcp 65001 >nul 2>&1',
+      'title Agnostr Aggregate Host Installer',
+      `set "AGGREGATE_OWNER=${cmdOwner}"`,
+      `set "AGGREGATE_PAIR_TOKEN=${cmdToken}"`,
+      `set "AGGREGATE_NAME=${cmdName}"`,
+      ...(extraRelays.length > 0 ? [`set "AGGREGATE_RELAYS=${cmdRelays}"`] : []),
+      'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://agnostr.com/aggregate/install.ps1 | iex"',
+      'echo.',
+      'pause',
       '',
     ].join('\r\n')
 
@@ -2426,7 +2442,7 @@ export function buildInstallCommands(params: {
 
     return {
       oneLiner,
-      scriptFilename: 'install-agnostr-aggregate.ps1',
+      scriptFilename: 'install-agnostr-aggregate.cmd',
       scriptContent,
       sourceBuildCmd,
     }
@@ -2477,7 +2493,7 @@ export function buildInstallCommands(params: {
  */
 export function buildManualUpdateCommand(os: AggregateOs): string {
   if (os === 'windows') {
-    return 'cargo install --git https://github.com/hinsley/Agnostr --locked --force aggregate-host; aggregate-host install-service; aggregate-host restart-service'
+    return "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm https://agnostr.com/aggregate/install.ps1 | iex"
   }
   return 'cargo install --git https://github.com/hinsley/Agnostr --locked --force aggregate-host && aggregate-host install-service && aggregate-host restart-service'
 }

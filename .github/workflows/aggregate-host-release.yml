@@ -21,7 +21,7 @@ jobs:
             target: aarch64-apple-darwin
             archive: tar.gz
             bin: aggregate-host
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             archive: tar.gz
             bin: aggregate-host
@@ -65,6 +65,13 @@ jobs:
       - name: Install macOS build tools
         if: startsWith(matrix.os, 'macos-')
         run: brew install nasm
+
+      - name: Install Windows build tools
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

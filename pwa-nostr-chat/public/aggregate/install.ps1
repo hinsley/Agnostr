@@ -18,6 +18,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = "hinsley/Agnostr"
 $BinName = "aggregate-host.exe"
@@ -39,29 +40,48 @@ New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
   $ZipPath = Join-Path $TempDir "aggregate-host.zip"
+  $DownloadError = $null
   try {
-    Invoke-WebRequest -Uri $AssetUrl -OutFile $ZipPath -UseBasicParsing -ErrorAction Stop
-    Write-Host "==> Downloaded prebuilt release archive." -ForegroundColor Green
-    Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
-    $Found = Get-ChildItem -Path $TempDir -Recurse -Filter $BinName | Select-Object -First 1
-    if ($Found) {
-      $Dest = Join-Path $InstallDir $BinName
-      Copy-Item -Path $Found.FullName -Destination $Dest -Force
-      $InstalledBin = $Dest
+    $PrevProgressPreference = $ProgressPreference
+    try {
+      $ProgressPreference = "SilentlyContinue"
+      Invoke-WebRequest -Uri $AssetUrl -OutFile $ZipPath -UseBasicParsing -ErrorAction Stop
+      Write-Host "==> Downloaded prebuilt release archive." -ForegroundColor Green
+      Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
+    } finally {
+      $ProgressPreference = $PrevProgressPreference
     }
+    $Found = Get-ChildItem -Path $TempDir -Recurse -Filter $BinName | Select-Object -First 1
+    if (-not $Found) {
+      throw "Downloaded release archive did not contain $BinName."
+    }
+    $Dest = Join-Path $InstallDir $BinName
+    Stop-Process -Name "aggregate-host" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 350
+    Copy-Item -Path $Found.FullName -Destination $Dest -Force
+    $InstalledBin = $Dest
   } catch {
-    Write-Host "==> Prebuilt binary not yet published for $Target; falling back to Cargo source build..." -ForegroundColor Yellow
+    $DownloadError = $_.Exception.Message
   }
 
   if (-not $InstalledBin) {
     $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
     if (-not $CargoCmd) {
-      Write-Error @"
-Rust / Cargo is required to build aggregate-host from source.
-Install Rust from https://rustup.rs (winget install Rustlang.Rustup), restart PowerShell, and re-run this script.
-"@
-      exit 1
+      Write-Host ""
+      Write-Host "Could not download the prebuilt Agnostr Aggregate Host for Windows." -ForegroundColor Red
+      if ($DownloadError) {
+        Write-Host "  Reason: $DownloadError" -ForegroundColor Yellow
+      }
+      Write-Host "  URL:    $AssetUrl" -ForegroundColor DarkGray
+      Write-Host ""
+      Write-Host "Please check your internet connection, firewall, or proxy settings and try again." -ForegroundColor White
+      Write-Host "You can also download the latest Windows release manually from:" -ForegroundColor White
+      Write-Host "  https://github.com/$Repo/releases/latest" -ForegroundColor Cyan
+      throw "Failed to download prebuilt $BinName."
     }
+    Write-Host "==> Prebuilt download unavailable ($DownloadError); falling back to Cargo source build..." -ForegroundColor Yellow
+    Stop-Process -Name "aggregate-host" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 350
     & cargo install --git "https://github.com/$Repo" --locked aggregate-host
     if ($LASTEXITCODE -ne 0) {
       throw "cargo install failed with exit code $LASTEXITCODE"
@@ -80,6 +100,47 @@ Install Rust from https://rustup.rs (winget install Rustlang.Rustup), restart Po
 
 if (-not $InstalledBin) {
   throw "Unable to locate installed aggregate-host binary."
+}
+
+$NormalizedInstallDir = $InstallDir.TrimEnd('\')
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$UserPathEntries = @()
+if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
+  $UserPathEntries = @($UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+$InUserPath = $false
+foreach ($Entry in $UserPathEntries) {
+  if ($Entry.Trim().TrimEnd('\').Equals($NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $InUserPath = $true
+    break
+  }
+}
+if (-not $InUserPath) {
+  $NewUserPath = if ($UserPathEntries.Count -gt 0) {
+    ($UserPathEntries + $InstallDir) -join ';'
+  } else {
+    $InstallDir
+  }
+  [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+}
+
+$SessionPathEntries = @()
+if (-not [string]::IsNullOrWhiteSpace($env:PATH)) {
+  $SessionPathEntries = @($env:PATH -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+$InSessionPath = $false
+foreach ($Entry in $SessionPathEntries) {
+  if ($Entry.Trim().TrimEnd('\').Equals($NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $InSessionPath = $true
+    break
+  }
+}
+if (-not $InSessionPath) {
+  $env:PATH = if ($SessionPathEntries.Count -gt 0) {
+    "$InstallDir;$env:PATH"
+  } else {
+    $InstallDir
+  }
 }
 
 Write-Host "==> Installed binary at: $InstalledBin" -ForegroundColor Green
@@ -104,13 +165,29 @@ if (-not [string]::IsNullOrWhiteSpace($Owner)) {
     throw "aggregate-host setup failed."
   }
 
-  Write-Host "==> Registering background logon task..." -ForegroundColor Cyan
+  Write-Host "==> Registering background login startup..." -ForegroundColor Cyan
   & $InstalledBin install-service
+  if ($LASTEXITCODE -ne 0) {
+    throw "aggregate-host install-service failed with exit code $LASTEXITCODE"
+  }
 } else {
-  Write-Host ""
-  Write-Host "Installation complete! Finish setup by running:" -ForegroundColor Green
-  Write-Host "  `"$InstalledBin`" setup --owner <your-npub>"
-  Write-Host "  `"$InstalledBin`" install-service"
+  $ExistingConfig = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+    Join-Path $env:APPDATA "agnostr\aggregate-host\config.toml"
+  } else {
+    $null
+  }
+  if ($ExistingConfig -and (Test-Path $ExistingConfig)) {
+    Write-Host "==> Existing config detected; updating and restarting background service..." -ForegroundColor Cyan
+    & $InstalledBin install-service
+    if ($LASTEXITCODE -ne 0) {
+      throw "aggregate-host install-service failed with exit code $LASTEXITCODE"
+    }
+  } else {
+    Write-Host ""
+    Write-Host "Installation complete! Finish setup by running:" -ForegroundColor Green
+    Write-Host "  aggregate-host setup --owner <your-npub>"
+    Write-Host "  aggregate-host install-service"
+  }
 }
 
 Write-Host ""
