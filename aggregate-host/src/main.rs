@@ -1067,6 +1067,14 @@ async fn main() -> Result<()> {
                 println!("  Session:     No running daemon detected");
             }
             println!("  Tip:         Run 'aggregate-host disconnect' anytime to end an active remote session locally.");
+            println!(
+                "  Virtual Mon: {}",
+                if virtual_display::is_supported() {
+                    "Supported (up to 2 extended displays)"
+                } else {
+                    "Not available on this display session"
+                }
+            );
             #[cfg(target_os = "macos")]
             {
                 if let Ok(bundle) = service::macos_app_bundle_path() {

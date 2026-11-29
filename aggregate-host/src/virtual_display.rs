@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use tracing::info;
 
 pub const MAX_VIRTUAL_DISPLAYS: usize = 2;
+#[cfg(any(target_os = "linux", test))]
+pub const VIRTUAL_REGION_ID_BASE: u32 = 0xA605_0000;
 const MIN_WIDTH: u32 = 640;
 const MAX_WIDTH: u32 = 3840;
 const MIN_HEIGHT: u32 = 480;
@@ -45,16 +47,51 @@ pub fn sanitize_virtual_display_spec(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDisplayRegion {
+    pub native_id: u32,
+    pub name: String,
+    pub monitor_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VirtualDisplaySnapshot {
     pub native_ids: HashSet<u32>,
     pub names: HashSet<String>,
+    pub regions: Vec<VirtualDisplayRegion>,
 }
 
 impl VirtualDisplaySnapshot {
     pub fn matches(&self, native_id: u32, name: &str) -> bool {
         (native_id != 0 && self.native_ids.contains(&native_id))
             || self.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            || self.regions.iter().any(|r| {
+                (native_id != 0 && r.native_id == native_id)
+                    || r.name.eq_ignore_ascii_case(name)
+                    || r.monitor_name.eq_ignore_ascii_case(name)
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn find_region(
+        &self,
+        native_id: u32,
+        name: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Option<&VirtualDisplayRegion> {
+        self.regions.iter().find(|r| {
+            (native_id != 0 && r.native_id == native_id)
+                || r.name.eq_ignore_ascii_case(name)
+                || r.monitor_name.eq_ignore_ascii_case(name)
+                || (r.x == x && r.y == y && r.width == width && r.height == height)
+        })
     }
 }
 
@@ -427,7 +464,8 @@ mod macos_vdisp {
     }
 }
 
-/// Pure X11 xrandr & VESA CVT modeline helpers (compiled and unit-tested on all platforms).
+/// Pure X11 xrandr, RandR 1.5 virtual monitor, VESA CVT, and Wayland headless output helpers
+/// (compiled and unit-tested on all platforms).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod xrandr_helpers {
     #[derive(Debug, Clone, PartialEq)]
@@ -436,12 +474,124 @@ pub(crate) mod xrandr_helpers {
         pub args: Vec<String>,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct XrandrScreenBounds {
+        pub current_w: u32,
+        pub current_h: u32,
+        pub max_w: u32,
+        pub max_h: u32,
+    }
+
+    fn parse_xrandr_dim_pair(segment: &str) -> Option<(u32, u32)> {
+        let (left, right) = segment.split_once('x')?;
+        let w = left
+            .split_whitespace()
+            .last()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        let h = right
+            .split_whitespace()
+            .next()?
+            .trim()
+            .trim_end_matches(',')
+            .parse::<u32>()
+            .ok()?;
+        if w > 0 && h > 0 {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+
+    /// Parses `"Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384"`
+    /// into `(current_w, current_h, max_w, max_h)`.
+    pub fn parse_xrandr_screen_bounds(xrandr_query: &str) -> Option<XrandrScreenBounds> {
+        for line in xrandr_query.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("Screen ") {
+                continue;
+            }
+            let mut current: Option<(u32, u32)> = None;
+            let mut maximum: Option<(u32, u32)> = None;
+            for part in trimmed.split(',') {
+                let seg = part.trim();
+                if let Some(rest) = seg.strip_prefix("current") {
+                    current = parse_xrandr_dim_pair(rest);
+                } else if let Some(rest) = seg.strip_prefix("maximum") {
+                    maximum = parse_xrandr_dim_pair(rest);
+                }
+            }
+            if let (Some((current_w, current_h)), Some((max_w, max_h))) = (current, maximum) {
+                return Some(XrandrScreenBounds {
+                    current_w,
+                    current_h,
+                    max_w,
+                    max_h,
+                });
+            }
+        }
+        None
+    }
+
+    fn parse_xrandr_geometry_token(token: &str) -> Option<(u32, u32, i32, i32)> {
+        let (wh, rest) = token.split_once('+')?;
+        let (w_str, h_str) = wh.split_once('x')?;
+        let (x_str, y_str) = rest.split_once('+')?;
+        let w = w_str.parse::<u32>().ok()?;
+        let h = h_str.parse::<u32>().ok()?;
+        let x = x_str.parse::<i32>().ok()?;
+        let y = y_str.parse::<i32>().ok()?;
+        if w > 0 && h > 0 {
+            Some((w, h, x, y))
+        } else {
+            None
+        }
+    }
+
+    /// Computes `(max_right_edge, max_bottom_edge)` across all active `connected ... WxH+X+Y`
+    /// outputs reported by `xrandr --query`.
+    pub fn parse_xrandr_active_outputs_bbox(xrandr_query: &str) -> Option<(u32, u32)> {
+        let mut max_right = 0u32;
+        let mut max_bottom = 0u32;
+        let mut found = false;
+
+        for line in xrandr_query.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(_name) = parts.next() else { continue };
+            let Some(state) = parts.next() else { continue };
+            if state != "connected" {
+                continue;
+            }
+            for tok in parts {
+                if tok.starts_with('(') {
+                    break;
+                }
+                if let Some((w, h, x, y)) = parse_xrandr_geometry_token(tok) {
+                    let right = (x.max(0) as u32).saturating_add(w);
+                    let bottom = (y.max(0) as u32).saturating_add(h);
+                    max_right = max_right.max(right);
+                    max_bottom = max_bottom.max(bottom);
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if found && max_right > 0 && max_bottom > 0 {
+            Some((max_right, max_bottom))
+        } else {
+            None
+        }
+    }
+
+    /// Matches disconnected virtual CRTC outputs case-insensitively (`VIRTUAL1`, `Virtual-1`, etc.).
     pub fn find_disconnected_virtual_output(xrandr_query: &str) -> Option<String> {
         for line in xrandr_query.lines() {
             let mut parts = line.split_whitespace();
             let Some(name) = parts.next() else { continue };
             let Some(state) = parts.next() else { continue };
-            if name.starts_with("VIRTUAL") && state == "disconnected" {
+            if name.to_ascii_uppercase().starts_with("VIRTUAL") && state == "disconnected" {
                 return Some(name.to_string());
             }
         }
@@ -464,6 +614,41 @@ pub(crate) mod xrandr_helpers {
             }
         }
         first_connected
+    }
+
+    /// Formats `xrandr --setmonitor <name> <w>/<w_mm>x<h>/<h_mm>+<x>+<y> none` arguments
+    /// using ~140 DPI physical dimensions.
+    pub fn build_xrandr_setmonitor_args(
+        monitor_name: &str,
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+    ) -> Vec<String> {
+        let w_mm = (((width as f64) / 140.0) * 25.4).round().max(50.0) as u32;
+        let h_mm = (((height as f64) / 140.0) * 25.4).round().max(50.0) as u32;
+        vec![
+            "--setmonitor".to_string(),
+            monitor_name.to_string(),
+            format!("{width}/{w_mm}x{height}/{h_mm}+{x}+{y}"),
+            "none".to_string(),
+        ]
+    }
+
+    /// Extracts `HEADLESS-*` output names from Sway (`swaymsg -t get_outputs`) or Hyprland
+    /// (`hyprctl monitors -j`) JSON array output.
+    pub fn extract_headless_output_names_from_json(json_stdout: &str) -> Vec<String> {
+        let Ok(serde_json::Value::Array(items)) =
+            serde_json::from_str::<serde_json::Value>(json_stdout)
+        else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| item.get("name").and_then(|v| v.as_str()))
+            .filter(|name| name.to_ascii_uppercase().starts_with("HEADLESS-"))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Parses output from `cvt <w> <h> <hz>` into `(mode_name, xrandr --newmode args)`.
@@ -561,34 +746,219 @@ pub(crate) mod xrandr_helpers {
 mod linux_vdisp {
     use anyhow::{anyhow, Context, Result};
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use super::xrandr_helpers::{
+        build_xrandr_setmonitor_args, extract_headless_output_names_from_json,
         find_disconnected_virtual_output, find_primary_connected_output, generate_cvt_modeline,
-        parse_cvt_output,
+        parse_cvt_output, parse_xrandr_active_outputs_bbox, parse_xrandr_screen_bounds,
     };
-    use super::SanitizedVirtualDisplaySpec;
+    use super::{
+        SanitizedVirtualDisplaySpec, VirtualDisplayRegion, VirtualDisplaySnapshot,
+        VIRTUAL_REGION_ID_BASE,
+    };
 
-    pub struct LinuxVirtualDisplay {
-        pub output_name: String,
-        pub mode_name: String,
-        pub name: String,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WaylandCompositor {
+        Sway,
+        Hyprland,
+    }
+
+    pub enum LinuxVirtualDisplay {
+        XrandrCrtcOutput {
+            output_name: String,
+            mode_name: String,
+            name: String,
+        },
+        XrandrVirtualMonitor {
+            region: VirtualDisplayRegion,
+            orig_fb_w: u32,
+            orig_fb_h: u32,
+        },
+        WaylandHeadless {
+            compositor: WaylandCompositor,
+            output_name: String,
+            name: String,
+        },
+    }
+
+    impl LinuxVirtualDisplay {
+        pub fn native_id(&self) -> u32 {
+            match self {
+                Self::XrandrVirtualMonitor { region, .. } => region.native_id,
+                Self::XrandrCrtcOutput { .. } | Self::WaylandHeadless { .. } => 0,
+            }
+        }
+
+        pub fn display_name(&self) -> &str {
+            match self {
+                Self::XrandrVirtualMonitor { region, .. } => &region.name,
+                Self::XrandrCrtcOutput { output_name, .. }
+                | Self::WaylandHeadless { output_name, .. } => output_name,
+            }
+        }
+
+        pub fn output_name(&self) -> String {
+            match self {
+                Self::XrandrVirtualMonitor { region, .. } => region.monitor_name.clone(),
+                Self::XrandrCrtcOutput { output_name, .. }
+                | Self::WaylandHeadless { output_name, .. } => output_name.clone(),
+            }
+        }
+
+        pub fn orig_fb(&self) -> Option<(u32, u32)> {
+            match self {
+                Self::XrandrVirtualMonitor {
+                    orig_fb_w,
+                    orig_fb_h,
+                    ..
+                } => Some((*orig_fb_w, *orig_fb_h)),
+                _ => None,
+            }
+        }
+
+        pub fn matches_name(&self, query: &str) -> bool {
+            match self {
+                Self::XrandrCrtcOutput {
+                    output_name, name, ..
+                }
+                | Self::WaylandHeadless {
+                    output_name, name, ..
+                } => output_name.eq_ignore_ascii_case(query) || name.eq_ignore_ascii_case(query),
+                Self::XrandrVirtualMonitor { region, .. } => {
+                    region.name.eq_ignore_ascii_case(query)
+                        || region.monitor_name.eq_ignore_ascii_case(query)
+                }
+            }
+        }
+
+        pub fn collect_snapshot(&self, snap: &mut VirtualDisplaySnapshot) {
+            match self {
+                Self::XrandrCrtcOutput {
+                    output_name, name, ..
+                }
+                | Self::WaylandHeadless {
+                    output_name, name, ..
+                } => {
+                    snap.names.insert(output_name.clone());
+                    snap.names.insert(name.clone());
+                }
+                Self::XrandrVirtualMonitor { region, .. } => {
+                    if region.native_id != 0 {
+                        snap.native_ids.insert(region.native_id);
+                    }
+                    snap.names.insert(region.name.clone());
+                    snap.names.insert(region.monitor_name.clone());
+                    snap.regions.push(region.clone());
+                }
+            }
+        }
     }
 
     impl Drop for LinuxVirtualDisplay {
         fn drop(&mut self) {
-            let _ = Command::new("xrandr")
-                .args(["--output", &self.output_name, "--off"])
-                .output();
-            let _ = Command::new("xrandr")
-                .args(["--delmode", &self.output_name, &self.mode_name])
-                .output();
-            let _ = Command::new("xrandr")
-                .args(["--rmmode", &self.mode_name])
-                .output();
+            match self {
+                Self::XrandrCrtcOutput {
+                    output_name,
+                    mode_name,
+                    ..
+                } => {
+                    let _ = Command::new("xrandr")
+                        .args(["--output", output_name, "--off"])
+                        .output();
+                    let _ = Command::new("xrandr")
+                        .args(["--delmode", output_name, mode_name])
+                        .output();
+                    let _ = Command::new("xrandr")
+                        .args(["--rmmode", mode_name])
+                        .output();
+                }
+                Self::XrandrVirtualMonitor { region, .. } => {
+                    let _ = Command::new("xrandr")
+                        .args(["--delmonitor", &region.monitor_name])
+                        .output();
+                }
+                Self::WaylandHeadless {
+                    compositor,
+                    output_name,
+                    ..
+                } => match compositor {
+                    WaylandCompositor::Sway => {
+                        let _ = Command::new("swaymsg")
+                            .args(["output", output_name, "unplug"])
+                            .output();
+                    }
+                    WaylandCompositor::Hyprland => {
+                        let _ = Command::new("hyprctl")
+                            .args(["output", "remove", output_name])
+                            .output();
+                    }
+                },
+            }
         }
     }
 
+    fn env_non_empty(key: &str) -> bool {
+        std::env::var(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    fn is_wayland_session() -> bool {
+        let has_wayland = env_non_empty("WAYLAND_DISPLAY");
+        let session_type = std::env::var("XDG_SESSION_TYPE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        has_wayland && session_type != "x11"
+    }
+
+    fn detect_wayland_compositor() -> Option<WaylandCompositor> {
+        if env_non_empty("SWAYSOCK") {
+            let ok = Command::new("swaymsg")
+                .args(["-t", "get_version"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                return Some(WaylandCompositor::Sway);
+            }
+        }
+        if env_non_empty("HYPRLAND_INSTANCE_SIGNATURE") {
+            let ok = Command::new("hyprctl")
+                .arg("version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                return Some(WaylandCompositor::Hyprland);
+            }
+        }
+        None
+    }
+
+    fn xrandr_supports_virtual_monitors(query_text: &str) -> bool {
+        let list_ok = Command::new("xrandr")
+            .arg("--listmonitors")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !list_ok {
+            return false;
+        }
+        let Some(bounds) = parse_xrandr_screen_bounds(query_text) else {
+            return false;
+        };
+        let right_edge = parse_xrandr_active_outputs_bbox(query_text)
+            .map(|(r, _)| r)
+            .unwrap_or(bounds.current_w);
+        bounds.max_w >= right_edge.saturating_add(640) && bounds.max_h >= 480
+    }
+
     pub fn is_supported() -> bool {
+        if is_wayland_session() {
+            return detect_wayland_compositor().is_some();
+        }
         let Ok(out) = Command::new("xrandr").arg("--query").output() else {
             return false;
         };
@@ -596,36 +966,32 @@ mod linux_vdisp {
             return false;
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        find_disconnected_virtual_output(&text).is_some()
+        // Tier 1: disconnected VIRTUAL* / Virtual-* output (vkms / evdi / Intel VirtualHeads)
+        if find_disconnected_virtual_output(&text).is_some() {
+            return true;
+        }
+        // Tier 2: Stock Xubuntu / Ubuntu X11 via RandR 1.5 virtual monitors
+        xrandr_supports_virtual_monitors(&text)
     }
 
-    pub fn create_display(
+    fn create_xrandr_crtc_output(
+        query_text: &str,
+        output_name: String,
         spec: &SanitizedVirtualDisplaySpec,
         slot: u32,
     ) -> Result<LinuxVirtualDisplay> {
-        let query_out = Command::new("xrandr")
-            .arg("--query")
-            .output()
-            .context("Failed to execute xrandr --query")?;
-        if !query_out.status.success() {
-            return Err(anyhow!("xrandr --query failed"));
-        }
-        let query_text = String::from_utf8_lossy(&query_out.stdout);
-        let output_name = find_disconnected_virtual_output(&query_text).ok_or_else(|| {
-            anyhow!(
-                "No disconnected VIRTUAL* X11 output found (configure xf86-video-intel VirtualHeads or dummy driver)"
-            )
-        })?;
-        let primary_output = find_primary_connected_output(&query_text);
-
-        let mode_name = format!("AGG_{}x{}_{slot}", spec.width, spec.height);
+        let primary_output = find_primary_connected_output(query_text);
+        let requested_mode = format!("AGG_{}x{}_{slot}", spec.width, spec.height);
         let modeline = Command::new("cvt")
             .args([spec.width.to_string(), spec.height.to_string(), "60".to_string()])
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .and_then(|o| parse_cvt_output(&String::from_utf8_lossy(&o.stdout), &mode_name))
-            .unwrap_or_else(|| generate_cvt_modeline(spec.width, spec.height, 60.0, &mode_name));
+            .and_then(|o| parse_cvt_output(&String::from_utf8_lossy(&o.stdout), &requested_mode))
+            .unwrap_or_else(|| {
+                generate_cvt_modeline(spec.width, spec.height, 60.0, &requested_mode)
+            });
+        let mode_name = modeline.mode_name;
 
         // Clean any stale mode with the same name before creating
         let _ = Command::new("xrandr")
@@ -679,13 +1045,257 @@ mod linux_vdisp {
         }
 
         // Brief settle so xcap sees the newly enabled XRandR screen
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(250));
 
-        Ok(LinuxVirtualDisplay {
+        Ok(LinuxVirtualDisplay::XrandrCrtcOutput {
             output_name,
             mode_name,
             name: spec.name.clone(),
         })
+    }
+
+    fn create_xrandr_virtual_monitor(
+        query_text: &str,
+        spec: &SanitizedVirtualDisplaySpec,
+        slot: u32,
+        existing_regions: &[VirtualDisplayRegion],
+    ) -> Result<LinuxVirtualDisplay> {
+        let screen_bounds = parse_xrandr_screen_bounds(query_text)
+            .ok_or_else(|| anyhow!("Unable to parse X11 screen framebuffer bounds from xrandr"))?;
+        let (phys_right, phys_bottom) = parse_xrandr_active_outputs_bbox(query_text)
+            .unwrap_or((screen_bounds.current_w, screen_bounds.current_h));
+
+        let mut right_edge = phys_right;
+        let mut bottom_edge = phys_bottom;
+        for region in existing_regions {
+            let r_right = (region.x.max(0) as u32).saturating_add(region.width);
+            let r_bottom = (region.y.max(0) as u32).saturating_add(region.height);
+            right_edge = right_edge.max(r_right);
+            bottom_edge = bottom_edge.max(r_bottom);
+        }
+
+        let vx = right_edge;
+        let vy = 0u32;
+        let vw = spec.width;
+        let vh = spec.height;
+        let new_fb_w = vx.saturating_add(vw);
+        let new_fb_h = bottom_edge.max(vh);
+
+        if new_fb_w > screen_bounds.max_w || new_fb_h > screen_bounds.max_h {
+            return Err(anyhow!(
+                "Requested virtual display ({vw}x{vh} -> framebuffer {new_fb_w}x{new_fb_h}) exceeds X11 GPU maximum framebuffer {}x{}",
+                screen_bounds.max_w,
+                screen_bounds.max_h
+            ));
+        }
+
+        let monitor_name = format!("Aggregate-{}", slot.saturating_add(1));
+        let _ = Command::new("xrandr")
+            .args(["--delmonitor", &monitor_name])
+            .output();
+
+        let fb_arg = format!("{new_fb_w}x{new_fb_h}");
+        let fb_out = Command::new("xrandr")
+            .args(["--fb", &fb_arg])
+            .output()
+            .context("Failed to execute xrandr --fb")?;
+        if !fb_out.status.success() {
+            return Err(anyhow!(
+                "xrandr --fb {fb_arg} failed: {}",
+                String::from_utf8_lossy(&fb_out.stderr).trim()
+            ));
+        }
+
+        let setmon_args =
+            build_xrandr_setmonitor_args(&monitor_name, vw, vh, vx as i32, vy as i32);
+        let setmon_out = Command::new("xrandr")
+            .args(&setmon_args)
+            .output()
+            .context("Failed to execute xrandr --setmonitor")?;
+        if !setmon_out.status.success() {
+            let revert_fb = format!("{}x{}", screen_bounds.current_w, screen_bounds.current_h);
+            let _ = Command::new("xrandr").args(["--fb", &revert_fb]).output();
+            return Err(anyhow!(
+                "xrandr --setmonitor failed: {}",
+                String::from_utf8_lossy(&setmon_out.stderr).trim()
+            ));
+        }
+
+        // Brief settle so the X11 WM / desktop panel registers the new RandR 1.5 monitor
+        std::thread::sleep(Duration::from_millis(150));
+
+        let region = VirtualDisplayRegion {
+            native_id: VIRTUAL_REGION_ID_BASE.wrapping_add(slot.saturating_add(1)),
+            name: spec.name.clone(),
+            monitor_name,
+            x: vx as i32,
+            y: vy as i32,
+            width: vw,
+            height: vh,
+        };
+
+        Ok(LinuxVirtualDisplay::XrandrVirtualMonitor {
+            region,
+            orig_fb_w: screen_bounds.current_w,
+            orig_fb_h: screen_bounds.current_h,
+        })
+    }
+
+    pub fn reconcile_xrandr_framebuffer(
+        remaining_regions: &[VirtualDisplayRegion],
+        orig_fb: Option<(u32, u32)>,
+    ) {
+        let query_text = Command::new("xrandr")
+            .arg("--query")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+
+        let (mut target_w, mut target_h) = parse_xrandr_active_outputs_bbox(&query_text)
+            .or(orig_fb)
+            .unwrap_or((0, 0));
+
+        for r in remaining_regions {
+            let rr = (r.x.max(0) as u32).saturating_add(r.width);
+            let rb = (r.y.max(0) as u32).saturating_add(r.height);
+            target_w = target_w.max(rr);
+            target_h = target_h.max(rb);
+        }
+
+        if target_w > 0 && target_h > 0 {
+            let fb_arg = format!("{target_w}x{target_h}");
+            let _ = Command::new("xrandr").args(["--fb", &fb_arg]).output();
+        }
+    }
+
+    fn query_wayland_headless_outputs(compositor: WaylandCompositor) -> Vec<String> {
+        let out = match compositor {
+            WaylandCompositor::Sway => Command::new("swaymsg").args(["-t", "get_outputs"]).output(),
+            WaylandCompositor::Hyprland => {
+                Command::new("hyprctl").args(["monitors", "-j"]).output()
+            }
+        };
+        let Ok(out) = out else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        extract_headless_output_names_from_json(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn create_wayland_headless(
+        compositor: WaylandCompositor,
+        spec: &SanitizedVirtualDisplaySpec,
+    ) -> Result<LinuxVirtualDisplay> {
+        let before = query_wayland_headless_outputs(compositor);
+
+        let create_out = match compositor {
+            WaylandCompositor::Sway => Command::new("swaymsg")
+                .arg("create_output")
+                .output()
+                .context("Failed to execute swaymsg create_output")?,
+            WaylandCompositor::Hyprland => Command::new("hyprctl")
+                .args(["output", "create", "headless"])
+                .output()
+                .context("Failed to execute hyprctl output create headless")?,
+        };
+        if !create_out.status.success() {
+            return Err(anyhow!(
+                "Failed to create Wayland headless output: {}",
+                String::from_utf8_lossy(&create_out.stderr).trim()
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut created_output: Option<String> = None;
+        while Instant::now() < deadline {
+            let after = query_wayland_headless_outputs(compositor);
+            if let Some(new_name) = after.into_iter().find(|n| !before.contains(n)) {
+                created_output = Some(new_name);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let output_name = created_output.ok_or_else(|| {
+            anyhow!("Compositor did not report a new HEADLESS-* output after creation")
+        })?;
+
+        let cfg_res = match compositor {
+            WaylandCompositor::Sway => Command::new("swaymsg")
+                .args([
+                    "output",
+                    &output_name,
+                    "resolution",
+                    &format!("{}x{}@60Hz", spec.width, spec.height),
+                ])
+                .output(),
+            WaylandCompositor::Hyprland => Command::new("hyprctl")
+                .args([
+                    "keyword",
+                    "monitor",
+                    &format!("{output_name},{}x{}@60,auto,1", spec.width, spec.height),
+                ])
+                .output(),
+        };
+        if let Ok(out) = cfg_res {
+            if !out.status.success() {
+                tracing::warn!(
+                    output = %output_name,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "Wayland headless resolution command returned non-zero status"
+                );
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(200));
+
+        Ok(LinuxVirtualDisplay::WaylandHeadless {
+            compositor,
+            output_name,
+            name: spec.name.clone(),
+        })
+    }
+
+    pub fn create_display(
+        spec: &SanitizedVirtualDisplaySpec,
+        slot: u32,
+        existing_regions: &[VirtualDisplayRegion],
+    ) -> Result<LinuxVirtualDisplay> {
+        // Tier 3: Sway / Hyprland Wayland headless output
+        if is_wayland_session() {
+            let compositor = detect_wayland_compositor().ok_or_else(|| {
+                anyhow!(
+                    "Extended virtual displays on Wayland require Sway (swaymsg) or Hyprland (hyprctl); on GNOME/KDE/XFCE use an X11 session"
+                )
+            })?;
+            return create_wayland_headless(compositor, spec);
+        }
+
+        let query_out = Command::new("xrandr")
+            .arg("--query")
+            .output()
+            .context("Failed to execute xrandr --query")?;
+        if !query_out.status.success() {
+            return Err(anyhow!("xrandr --query failed"));
+        }
+        let query_text = String::from_utf8_lossy(&query_out.stdout);
+
+        // Tier 1: Dedicated disconnected VIRTUAL* / Virtual-* output (vkms / evdi / Intel VirtualHeads)
+        if let Some(output_name) = find_disconnected_virtual_output(&query_text) {
+            return create_xrandr_crtc_output(&query_text, output_name, spec, slot);
+        }
+
+        // Tier 2: Stock Xubuntu / Ubuntu X11 via RandR 1.5 virtual monitor (zero drivers / root)
+        if xrandr_supports_virtual_monitors(&query_text) {
+            return create_xrandr_virtual_monitor(&query_text, spec, slot, existing_regions);
+        }
+
+        Err(anyhow!(
+            "No virtual display backend available (requires X11 RandR 1.5 / VIRTUAL* output, or Sway/Hyprland Wayland)"
+        ))
     }
 }
 
@@ -718,7 +1328,7 @@ impl ManagedVirtualDisplay {
             #[cfg(target_os = "macos")]
             Self::Mac(ref m) => m.display_id,
             #[cfg(target_os = "linux")]
-            Self::Linux(_) => 0,
+            Self::Linux(ref l) => l.native_id(),
         }
     }
 
@@ -728,9 +1338,7 @@ impl ManagedVirtualDisplay {
             #[cfg(target_os = "macos")]
             Self::Mac(ref m) => m.name.eq_ignore_ascii_case(query),
             #[cfg(target_os = "linux")]
-            Self::Linux(ref l) => {
-                l.output_name.eq_ignore_ascii_case(query) || l.name.eq_ignore_ascii_case(query)
-            }
+            Self::Linux(ref l) => l.matches_name(query),
         }
     }
 
@@ -745,10 +1353,7 @@ impl ManagedVirtualDisplay {
                 snap.names.insert(m.name.clone());
             }
             #[cfg(target_os = "linux")]
-            Self::Linux(ref l) => {
-                snap.names.insert(l.output_name.clone());
-                snap.names.insert(l.name.clone());
-            }
+            Self::Linux(ref l) => l.collect_snapshot(snap),
         }
     }
 }
@@ -758,9 +1363,22 @@ impl ManagedVirtualDisplay {
 pub struct VirtualDisplayManager {
     displays: Vec<ManagedVirtualDisplay>,
     next_slot: u32,
+    #[cfg(target_os = "linux")]
+    randr_orig_fb: Option<(u32, u32)>,
 }
 
 impl VirtualDisplayManager {
+    #[cfg(target_os = "linux")]
+    fn reconcile_after_remove(&mut self) {
+        if self.randr_orig_fb.is_some() {
+            let snap = self.snapshot();
+            linux_vdisp::reconcile_xrandr_framebuffer(&snap.regions, self.randr_orig_fb);
+            if snap.regions.is_empty() {
+                self.randr_orig_fb = None;
+            }
+        }
+    }
+
     pub fn create(
         &mut self,
         width: u32,
@@ -807,20 +1425,25 @@ impl VirtualDisplayManager {
 
         #[cfg(target_os = "linux")]
         {
-            let created = linux_vdisp::create_display(&spec, slot)?;
+            let existing_regions = self.snapshot().regions;
+            let created = linux_vdisp::create_display(&spec, slot, &existing_regions)?;
+            if self.randr_orig_fb.is_none() {
+                self.randr_orig_fb = created.orig_fb();
+            }
             let handle = VirtualDisplayHandle {
-                native_id: 0,
-                name: created.output_name.clone(),
+                native_id: created.native_id(),
+                name: created.display_name().to_string(),
                 width: spec.width,
                 height: spec.height,
-                output_name: Some(created.output_name.clone()),
+                output_name: Some(created.output_name()),
             };
             info!(
-                output = %created.output_name,
-                mode = %created.mode_name,
+                native_id = handle.native_id,
+                output = ?handle.output_name,
+                name = %handle.name,
                 width = spec.width,
                 height = spec.height,
-                "Created Linux X11 xrandr virtual extended monitor"
+                "Created Linux virtual extended monitor"
             );
             self.displays.push(ManagedVirtualDisplay::Linux(created));
             Ok(handle)
@@ -841,6 +1464,9 @@ impl VirtualDisplayManager {
         }
         if let Some(pos) = self.displays.iter().position(|d| d.native_id() == native_id) {
             let _removed = self.displays.remove(pos);
+            drop(_removed);
+            #[cfg(target_os = "linux")]
+            self.reconcile_after_remove();
             info!(native_id, "Removed virtual extended display by native ID");
             return true;
         }
@@ -853,6 +1479,9 @@ impl VirtualDisplayManager {
         }
         if let Some(pos) = self.displays.iter().position(|d| d.matches_name(name)) {
             let _removed = self.displays.remove(pos);
+            drop(_removed);
+            #[cfg(target_os = "linux")]
+            self.reconcile_after_remove();
             info!(name, "Removed virtual extended display by name");
             return true;
         }
@@ -881,6 +1510,8 @@ impl VirtualDisplayManager {
         if !self.displays.is_empty() {
             info!(count = self.displays.len(), "Cleaning up all virtual extended displays");
             self.displays.clear();
+            #[cfg(target_os = "linux")]
+            self.reconcile_after_remove();
         }
     }
 }
@@ -894,8 +1525,10 @@ impl Drop for VirtualDisplayManager {
 #[cfg(test)]
 mod tests {
     use super::xrandr_helpers::{
+        build_xrandr_setmonitor_args, extract_headless_output_names_from_json,
         find_disconnected_virtual_output, find_primary_connected_output, generate_cvt_modeline,
-        parse_cvt_output,
+        parse_cvt_output, parse_xrandr_active_outputs_bbox, parse_xrandr_screen_bounds,
+        XrandrScreenBounds,
     };
     use super::*;
 
@@ -937,9 +1570,69 @@ VIRTUAL2 disconnected (normal left inverted right x axis y axis)
             find_primary_connected_output(sample),
             Some("DP-1".to_string())
         );
+
+        // Case-insensitive Virtual-1 / vkms / evdi output detection
+        let vkms_sample = "\
+Screen 0: minimum 8 x 8, current 1920 x 1080, maximum 32767 x 32767
+eDP-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis)
+Virtual-1 disconnected (normal left inverted right x axis y axis)
+";
+        assert_eq!(
+            find_disconnected_virtual_output(vkms_sample),
+            Some("Virtual-1".to_string())
+        );
         assert_eq!(
             find_disconnected_virtual_output("eDP-1 connected primary 1920x1080+0+0\n"),
             None
+        );
+    }
+
+    #[test]
+    fn parse_xrandr_screen_bounds_and_active_outputs_bbox_handles_multi_monitor() {
+        let sample = "\
+Screen 0: minimum 320 x 200, current 3840 x 1440, maximum 16384 x 16384
+eDP-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 344mm x 194mm
+   1920x1080     60.00*+
+HDMI-1 connected 1920x1440+1920+0 (normal left inverted right x axis y axis) 597mm x 336mm
+DP-2 connected (normal left inverted right x axis y axis)
+DP-3 disconnected (normal left inverted right x axis y axis)
+";
+        let bounds = parse_xrandr_screen_bounds(sample).expect("screen bounds should parse");
+        assert_eq!(
+            bounds,
+            XrandrScreenBounds {
+                current_w: 3840,
+                current_h: 1440,
+                max_w: 16384,
+                max_h: 16384,
+            }
+        );
+
+        let bbox = parse_xrandr_active_outputs_bbox(sample).expect("active bbox should parse");
+        assert_eq!(bbox, (3840, 1440));
+    }
+
+    #[test]
+    fn randr_setmonitor_args_and_wayland_headless_json_parsing() {
+        let args = build_xrandr_setmonitor_args("Aggregate-1", 1920, 1080, 1920, 0);
+        assert_eq!(
+            args,
+            vec![
+                "--setmonitor",
+                "Aggregate-1",
+                "1920/348x1080/196+1920+0",
+                "none",
+            ]
+        );
+
+        let sway_json = r#"[
+            {"name": "eDP-1", "active": true},
+            {"name": "HEADLESS-1", "active": true},
+            {"name": "headless-2", "active": true}
+        ]"#;
+        assert_eq!(
+            extract_headless_output_names_from_json(sway_json),
+            vec!["HEADLESS-1".to_string(), "headless-2".to_string()]
         );
     }
 
@@ -950,12 +1643,14 @@ VIRTUAL2 disconnected (normal left inverted right x axis y axis)
 Modeline \"1920x1080_60.00\"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -hsync +vsync
 ";
         let parsed = parse_cvt_output(cvt_out, "AGG_1920x1080_0").expect("should parse cvt");
+        assert_eq!(parsed.mode_name, "AGG_1920x1080_0");
         assert_eq!(parsed.args[0], "AGG_1920x1080_0");
         assert_eq!(parsed.args[1], "173.00");
         assert_eq!(parsed.args[2], "1920");
         assert_eq!(parsed.args[6], "1080");
 
         let generated = generate_cvt_modeline(1920, 1080, 60.0, "AGG_1920x1080_0");
+        assert_eq!(generated.mode_name, "AGG_1920x1080_0");
         assert_eq!(generated.args.len(), 12);
         assert_eq!(generated.args[0], "AGG_1920x1080_0");
         assert_eq!(generated.args[2], "1920");
@@ -972,8 +1667,19 @@ Modeline \"1920x1080_60.00\"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -
         let mut snap = VirtualDisplaySnapshot::default();
         snap.native_ids.insert(4242);
         snap.names.insert("Aggregate Display".to_string());
+        snap.regions.push(VirtualDisplayRegion {
+            native_id: VIRTUAL_REGION_ID_BASE + 1,
+            name: "2nd Screen".to_string(),
+            monitor_name: "Aggregate-1".to_string(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
         assert!(snap.matches(4242, "Other Name"));
         assert!(snap.matches(0, "aggregate display"));
+        assert!(snap.matches(VIRTUAL_REGION_ID_BASE + 1, "Unknown"));
+        assert!(snap.matches(0, "aggregate-1"));
         assert!(!snap.matches(0, "Built-in Retina Display"));
         assert!(!snap.matches(1234, "Built-in Retina Display"));
     }

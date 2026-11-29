@@ -314,15 +314,19 @@ mod linux_cursor {
         if guard.is_none() {
             *guard = connect_x11();
         }
-        if let Some(ref cached) = *guard {
-            if let Ok(cookie) = cached.conn.query_pointer(cached.root) {
-                if let Ok(reply) = cookie.reply() {
-                    return Some((f64::from(reply.root_x), f64::from(reply.root_y)));
-                }
-            }
+        let pos = match guard.as_ref() {
+            Some(cached) => cached
+                .conn
+                .query_pointer(cached.root)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| (f64::from(reply.root_x), f64::from(reply.root_y))),
+            None => return None,
+        };
+        if pos.is_none() {
             *guard = None;
         }
-        None
+        pos
     }
 }
 
@@ -392,49 +396,321 @@ pub fn query_host_cursor_normalized(bounds: &DisplayBounds) -> Option<(f64, f64,
     normalize_cursor_for_bounds(abs_x, abs_y, bounds)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn convert_x11_zpixmap_to_rgba(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    bits_per_pixel: u8,
+    scanline_pad: u8,
+    msb_first: bool,
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || !matches!(bits_per_pixel, 24 | 32) {
+        return None;
+    }
+    let bpp_bytes = (bits_per_pixel / 8) as usize;
+    let pad_bytes = (scanline_pad / 8).max(1) as usize;
+    let raw_row_unpadded = width.checked_mul(bpp_bytes)?;
+    let row_stride = raw_row_unpadded
+        .checked_add(pad_bytes - 1)?
+        / pad_bytes
+        * pad_bytes;
+    let min_len = row_stride.checked_mul(height)?;
+    if raw.len() < min_len {
+        return None;
+    }
+
+    let r_mask = if red_mask != 0 { red_mask } else { 0x00FF_0000 };
+    let g_mask = if green_mask != 0 { green_mask } else { 0x0000_FF00 };
+    let b_mask = if blue_mask != 0 { blue_mask } else { 0x0000_00FF };
+    let r_shift = r_mask.trailing_zeros();
+    let g_shift = g_mask.trailing_zeros();
+    let b_shift = b_mask.trailing_zeros();
+
+    let out_row_bytes = width.checked_mul(4)?;
+    let mut out = vec![0u8; out_row_bytes.checked_mul(height)?];
+
+    // Fast path for standard 32bpp LSB-first BGRX Xorg framebuffers (99%+ of X11 setups).
+    if bpp_bytes == 4
+        && !msb_first
+        && r_mask == 0x00FF_0000
+        && g_mask == 0x0000_FF00
+        && b_mask == 0x0000_00FF
+    {
+        for y in 0..height {
+            let src_row = &raw[y * row_stride..y * row_stride + out_row_bytes];
+            let dst_row = &mut out[y * out_row_bytes..(y + 1) * out_row_bytes];
+            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+        return Some(out);
+    }
+
+    for y in 0..height {
+        let src_row = &raw[y * row_stride..y * row_stride + raw_row_unpadded];
+        let dst_row = &mut out[y * out_row_bytes..(y + 1) * out_row_bytes];
+        for (x, dst) in dst_row.chunks_exact_mut(4).enumerate() {
+            let off = x * bpp_bytes;
+            let px: u32 = match (bpp_bytes, msb_first) {
+                (4, false) => u32::from_le_bytes([
+                    src_row[off],
+                    src_row[off + 1],
+                    src_row[off + 2],
+                    src_row[off + 3],
+                ]),
+                (4, true) => u32::from_be_bytes([
+                    src_row[off],
+                    src_row[off + 1],
+                    src_row[off + 2],
+                    src_row[off + 3],
+                ]),
+                (3, false) => u32::from_le_bytes([
+                    src_row[off],
+                    src_row[off + 1],
+                    src_row[off + 2],
+                    0,
+                ]),
+                (3, true) => u32::from_be_bytes([
+                    0,
+                    src_row[off],
+                    src_row[off + 1],
+                    src_row[off + 2],
+                ]),
+                _ => unreachable!(),
+            };
+            dst[0] = ((px & r_mask) >> r_shift) as u8;
+            dst[1] = ((px & g_mask) >> g_shift) as u8;
+            dst[2] = ((px & b_mask) >> b_shift) as u8;
+            dst[3] = 255;
+        }
+    }
+
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_x11_capture {
+    use image::RgbaImage;
+    use std::sync::{Mutex, OnceLock};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{self, ConnectionExt as _};
+    use x11rb::rust_connection::RustConnection;
+
+    use super::convert_x11_zpixmap_to_rgba;
+    use crate::virtual_display::VirtualDisplayRegion;
+
+    struct CachedX11Capture {
+        conn: RustConnection,
+        root: u32,
+        msb_first: bool,
+        red_mask: u32,
+        green_mask: u32,
+        blue_mask: u32,
+    }
+
+    static X11_CAPTURE_CONN: OnceLock<Mutex<Option<CachedX11Capture>>> = OnceLock::new();
+
+    fn connect_x11_capture() -> Option<CachedX11Capture> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let setup = conn.setup();
+        let screen = setup.roots.get(screen_num)?;
+        let root = screen.root;
+        let msb_first = setup.image_byte_order == xproto::ImageOrder::MSB_FIRST;
+
+        let mut red_mask = 0x00FF_0000u32;
+        let mut green_mask = 0x0000_FF00u32;
+        let mut blue_mask = 0x0000_00FFu32;
+        for depth in &screen.allowed_depths {
+            if let Some(vis) = depth
+                .visuals
+                .iter()
+                .find(|v| v.visual_id == screen.root_visual)
+            {
+                if vis.red_mask != 0 && vis.green_mask != 0 && vis.blue_mask != 0 {
+                    red_mask = vis.red_mask;
+                    green_mask = vis.green_mask;
+                    blue_mask = vis.blue_mask;
+                }
+                break;
+            }
+        }
+
+        Some(CachedX11Capture {
+            conn,
+            root,
+            msb_first,
+            red_mask,
+            green_mask,
+            blue_mask,
+        })
+    }
+
+    /// Captures a RandR 1.5 virtual monitor rectangle `(x, y, width, height)` directly from
+    /// the X11 root window via `XGetImage` (`ZPixmap`).
+    pub fn capture_region(region: &VirtualDisplayRegion) -> Option<RgbaImage> {
+        let x_i16 = i16::try_from(region.x).ok()?;
+        let y_i16 = i16::try_from(region.y).ok()?;
+        let w_u16 = u16::try_from(region.width).ok()?;
+        let h_u16 = u16::try_from(region.height).ok()?;
+        if w_u16 == 0 || h_u16 == 0 {
+            return None;
+        }
+
+        let lock = X11_CAPTURE_CONN.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = connect_x11_capture();
+        }
+        let capture_outcome = match guard.as_ref() {
+            Some(cached) => {
+                let reply_res = cached
+                    .conn
+                    .get_image(
+                        xproto::ImageFormat::Z_PIXMAP,
+                        cached.root,
+                        x_i16,
+                        y_i16,
+                        w_u16,
+                        h_u16,
+                        u32::MAX,
+                    )
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok());
+
+                match reply_res {
+                    Some(reply) => {
+                        let (bpp, scanline_pad) = cached
+                            .conn
+                            .setup()
+                            .pixmap_formats
+                            .iter()
+                            .find(|f| f.depth == reply.depth)
+                            .map(|f| (f.bits_per_pixel, f.scanline_pad))
+                            .unwrap_or((32, 32));
+                        let img = convert_x11_zpixmap_to_rgba(
+                            &reply.data,
+                            usize::from(w_u16),
+                            usize::from(h_u16),
+                            bpp,
+                            scanline_pad,
+                            cached.msb_first,
+                            cached.red_mask,
+                            cached.green_mask,
+                            cached.blue_mask,
+                        )
+                        .and_then(|rgba| RgbaImage::from_raw(region.width, region.height, rgba));
+                        Ok(img)
+                    }
+                    None => Err(()),
+                }
+            }
+            None => return None,
+        };
+
+        match capture_outcome {
+            Ok(img) => img,
+            Err(()) => {
+                // Reset connection lazily on X11 error / framebuffer transition.
+                *guard = None;
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn merge_virtual_display_regions(
+    mut displays: Vec<DisplayBounds>,
+    virtual_snapshot: Option<&VirtualDisplaySnapshot>,
+) -> Vec<DisplayBounds> {
+    if let Some(snap) = virtual_snapshot {
+        for region in &snap.regions {
+            let mut matched_existing = false;
+            for d in &mut displays {
+                let is_match = (region.native_id != 0 && d.native_id == region.native_id)
+                    || d.info.name.eq_ignore_ascii_case(&region.name)
+                    || d.info.name.eq_ignore_ascii_case(&region.monitor_name)
+                    || (d.x == region.x
+                        && d.y == region.y
+                        && d.info.width == region.width
+                        && d.info.height == region.height);
+                if is_match {
+                    matched_existing = true;
+                    d.info.is_virtual = Some(true);
+                    if d.info.name.eq_ignore_ascii_case(&region.monitor_name) {
+                        d.info.name = region.name.clone();
+                    }
+                    if d.native_id == 0 {
+                        d.native_id = region.native_id;
+                    }
+                }
+            }
+            if !matched_existing {
+                displays.push(DisplayBounds {
+                    info: DisplayInfo {
+                        id: displays.len(),
+                        name: region.name.clone(),
+                        width: region.width.max(1),
+                        height: region.height.max(1),
+                        is_primary: false,
+                        is_virtual: Some(true),
+                    },
+                    x: region.x,
+                    y: region.y,
+                    native_id: region.native_id,
+                });
+            }
+        }
+    }
+    sort_and_reindex_displays(displays)
+}
+
 pub fn list_displays() -> Vec<DisplayBounds> {
     list_displays_tagged(None)
 }
 
 pub fn list_displays_tagged(virtual_snapshot: Option<&VirtualDisplaySnapshot>) -> Vec<DisplayBounds> {
-    match xcap::Monitor::all() {
-        Ok(monitors) if !monitors.is_empty() => {
-            let raw: Vec<DisplayBounds> = monitors
-                .into_iter()
-                .enumerate()
-                .map(|(idx, m)| {
-                    let native_id = m.id().unwrap_or(idx as u32);
-                    let width = m.width().unwrap_or(1280).max(1);
-                    let height = m.height().unwrap_or(720).max(1);
-                    let x = m.x().unwrap_or(0);
-                    let y = m.y().unwrap_or(0);
-                    let is_primary = m.is_primary().unwrap_or(idx == 0);
-                    let raw_name = m.name().unwrap_or_else(|_| format!("Display {}", idx + 1));
-                    let name = if raw_name.trim().is_empty() {
-                        format!("Display {}", idx + 1)
-                    } else {
-                        raw_name
-                    };
-                    let is_virtual = virtual_snapshot
-                        .filter(|snap| snap.matches(native_id, &name))
-                        .map(|_| true);
-                    DisplayBounds {
-                        info: DisplayInfo {
-                            id: idx,
-                            name,
-                            width,
-                            height,
-                            is_primary,
-                            is_virtual,
-                        },
-                        x,
-                        y,
-                        native_id,
-                    }
-                })
-                .collect();
-            sort_and_reindex_displays(raw)
-        }
+    let base = match xcap::Monitor::all() {
+        Ok(monitors) if !monitors.is_empty() => monitors
+            .into_iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let native_id = m.id().unwrap_or(idx as u32);
+                let width = m.width().unwrap_or(1280).max(1);
+                let height = m.height().unwrap_or(720).max(1);
+                let x = m.x().unwrap_or(0);
+                let y = m.y().unwrap_or(0);
+                let is_primary = m.is_primary().unwrap_or(idx == 0);
+                let raw_name = m.name().unwrap_or_else(|_| format!("Display {}", idx + 1));
+                let name = if raw_name.trim().is_empty() {
+                    format!("Display {}", idx + 1)
+                } else {
+                    raw_name
+                };
+                let is_virtual = virtual_snapshot
+                    .filter(|snap| snap.matches(native_id, &name))
+                    .map(|_| true);
+                DisplayBounds {
+                    info: DisplayInfo {
+                        id: idx,
+                        name,
+                        width,
+                        height,
+                        is_primary,
+                        is_virtual,
+                    },
+                    x,
+                    y,
+                    native_id,
+                }
+            })
+            .collect(),
         _ => vec![DisplayBounds {
             info: DisplayInfo {
                 id: 0,
@@ -448,7 +724,8 @@ pub fn list_displays_tagged(virtual_snapshot: Option<&VirtualDisplaySnapshot>) -
             y: 0,
             native_id: 0,
         }],
-    }
+    };
+    merge_virtual_display_regions(base, virtual_snapshot)
 }
 
 pub fn list_display_infos() -> Vec<DisplayInfo> {
@@ -474,9 +751,10 @@ pub fn max_width_for_bitrate(bitrate_kbps: u32) -> u32 {
     }
 }
 
-pub fn capture_display_rgba_with_bounds(
+pub fn capture_display_rgba_with_virtual(
     display_index: usize,
     max_width: u32,
+    virtual_snapshot: Option<&VirtualDisplaySnapshot>,
 ) -> Result<(CapturedFrame, DisplayBounds)> {
     #[cfg(target_os = "macos")]
     {
@@ -489,7 +767,7 @@ pub fn capture_display_rgba_with_bounds(
         }
     }
 
-    let sorted = list_displays();
+    let sorted = list_displays_tagged(virtual_snapshot);
     if sorted.is_empty() {
         return Err(anyhow!("No active displays detected"));
     }
@@ -498,11 +776,26 @@ pub fn capture_display_rgba_with_bounds(
     let target_native_id = active_bounds.native_id;
 
     #[cfg(target_os = "macos")]
-    let cg_img: Option<RgbaImage> = macos_cg::capture_active_space_display(target_native_id);
-    #[cfg(not(target_os = "macos"))]
-    let cg_img: Option<RgbaImage> = None;
+    let direct_img: Option<RgbaImage> = macos_cg::capture_active_space_display(target_native_id);
 
-    let img: RgbaImage = match cg_img {
+    #[cfg(target_os = "linux")]
+    let direct_img: Option<RgbaImage> = virtual_snapshot
+        .and_then(|snap| {
+            snap.find_region(
+                active_bounds.native_id,
+                &active_bounds.info.name,
+                active_bounds.x,
+                active_bounds.y,
+                active_bounds.info.width,
+                active_bounds.info.height,
+            )
+        })
+        .and_then(linux_x11_capture::capture_region);
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let direct_img: Option<RgbaImage> = None;
+
+    let img: RgbaImage = match direct_img {
         Some(frame_img) => frame_img,
         None => {
             let monitors =
@@ -823,5 +1116,118 @@ mod tests {
 
         // Non-finite input returns None cleanly
         assert_eq!(normalize_cursor_for_bounds(f64::NAN, 100.0, &primary), None);
+    }
+
+    #[test]
+    fn merge_virtual_display_regions_appends_dedups_and_reindexes() {
+        use crate::virtual_display::{VirtualDisplayRegion, VIRTUAL_REGION_ID_BASE};
+
+        let physical = vec![DisplayBounds {
+            info: DisplayInfo {
+                id: 0,
+                name: "eDP-1".to_string(),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+                is_virtual: None,
+            },
+            x: 0,
+            y: 0,
+            native_id: 1,
+        }];
+
+        let mut snap = VirtualDisplaySnapshot::default();
+        snap.regions.push(VirtualDisplayRegion {
+            native_id: VIRTUAL_REGION_ID_BASE + 1,
+            name: "Aggregate Display".to_string(),
+            monitor_name: "Aggregate-1".to_string(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+
+        // Case 1: xcap did not expose the RandR 1.5 virtual monitor -> appended & tagged
+        let merged = merge_virtual_display_regions(physical.clone(), Some(&snap));
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].info.id, 0);
+        assert!(merged[0].info.is_primary);
+        assert_eq!(merged[1].info.id, 1);
+        assert_eq!(merged[1].info.name, "Aggregate Display");
+        assert_eq!(merged[1].info.is_virtual, Some(true));
+        assert_eq!(merged[1].x, 1920);
+        assert_eq!(merged[1].native_id, VIRTUAL_REGION_ID_BASE + 1);
+
+        // Case 2: xcap already detected "Aggregate-1" at +1920+0 -> deduplicated & renamed
+        let mut with_xcap_virtual = physical;
+        with_xcap_virtual.push(DisplayBounds {
+            info: DisplayInfo {
+                id: 1,
+                name: "Aggregate-1".to_string(),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                is_virtual: None,
+            },
+            x: 1920,
+            y: 0,
+            native_id: 0,
+        });
+        let deduped = merge_virtual_display_regions(with_xcap_virtual, Some(&snap));
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[1].info.name, "Aggregate Display");
+        assert_eq!(deduped[1].info.is_virtual, Some(true));
+        assert_eq!(deduped[1].native_id, VIRTUAL_REGION_ID_BASE + 1);
+    }
+
+    #[test]
+    fn convert_x11_zpixmap_to_rgba_handles_32bpp_lsb_msb_and_24bpp() {
+        // 32bpp LSB BGRX: pixel(0)=(R=10,G=20,B=30), pixel(1)=(R=40,G=50,B=60)
+        let lsb32 = [30u8, 20, 10, 0, 60, 50, 40, 255];
+        let rgba_lsb = convert_x11_zpixmap_to_rgba(
+            &lsb32,
+            2,
+            1,
+            32,
+            32,
+            false,
+            0x00FF_0000,
+            0x0000_FF00,
+            0x0000_00FF,
+        )
+        .unwrap();
+        assert_eq!(rgba_lsb, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // 32bpp MSB XRGB: pixel(0)=(R=10,G=20,B=30)
+        let msb32 = [0u8, 10, 20, 30];
+        let rgba_msb = convert_x11_zpixmap_to_rgba(
+            &msb32,
+            1,
+            1,
+            32,
+            32,
+            true,
+            0x00FF_0000,
+            0x0000_FF00,
+            0x0000_00FF,
+        )
+        .unwrap();
+        assert_eq!(rgba_msb, vec![10, 20, 30, 255]);
+
+        // 24bpp LSB with 32-bit scanline padding (1 pixel = 3 bytes + 1 pad byte = 4 bytes/row)
+        let lsb24 = [30u8, 20, 10, 0, 60, 50, 40, 0];
+        let rgba_24 = convert_x11_zpixmap_to_rgba(
+            &lsb24,
+            1,
+            2,
+            24,
+            32,
+            false,
+            0x00FF_0000,
+            0x0000_FF00,
+            0x0000_00FF,
+        )
+        .unwrap();
+        assert_eq!(rgba_24, vec![10, 20, 30, 255, 40, 50, 60, 255]);
     }
 }

@@ -34,7 +34,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use crate::capture::{
-    capture_display_rgba_with_bounds, encode_frame_jpeg, list_display_infos_tagged,
+    capture_display_rgba_with_virtual, encode_frame_jpeg, list_display_infos_tagged,
     list_displays_tagged, max_width_for_bitrate, query_host_cursor_normalized,
 };
 #[cfg(feature = "h264")]
@@ -829,6 +829,7 @@ impl ActiveRtcSession {
             max_bitrate_kbps,
             force_keyframe,
             peer_connected,
+            virtual_displays,
             shutdown_rx,
         }));
 
@@ -897,6 +898,7 @@ struct CaptureLoopArgs {
     max_bitrate_kbps: Arc<AtomicU32>,
     force_keyframe: Arc<AtomicBool>,
     peer_connected: Arc<AtomicBool>,
+    virtual_displays: Arc<std::sync::Mutex<VirtualDisplayManager>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -931,9 +933,15 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
         } else {
             max_width_for_bitrate(bitrate_kbps)
         };
+        let vdisp_snap = args
+            .virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
 
         let capture_res = tokio::task::spawn_blocking(move || {
-            let (frame, active_bounds) = capture_display_rgba_with_bounds(display_idx, max_w)?;
+            let (frame, active_bounds) =
+                capture_display_rgba_with_virtual(display_idx, max_w, Some(&vdisp_snap))?;
             let cursor = query_host_cursor_normalized(&active_bounds);
             Ok::<_, anyhow::Error>((frame, cursor))
         })
