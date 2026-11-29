@@ -275,6 +275,9 @@ export interface MessageStreamProps {
   onReact: (message: GeoMessage, emoji: string) => void
   onReplyServer?: (message: ServerMessage) => void
   onReactServer?: (message: ServerMessage, emoji: string) => void
+  canEditMessage?: (message: ServerMessage) => boolean
+  canDeleteMessage?: (message: ServerMessage) => boolean
+  onEditMessage?: (message: ServerMessage, nextContent: string) => Promise<boolean>
   onInspectPeer: (peer: PeerInfo) => void
   onStartDm?: (pubkey: string, nickname?: string) => void
   onMentionPeer?: (handle: string) => void
@@ -394,6 +397,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
   onReact,
   onReplyServer,
   onReactServer,
+  canEditMessage,
+  canDeleteMessage,
+  onEditMessage,
   onInspectPeer,
   onStartDm,
   onMentionPeer,
@@ -2562,6 +2568,31 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   }
                 }
 
+                const serverMsg = isServer ? serverMsgById.get(msg.id) : undefined
+                const canReactHere =
+                  !isUnconfirmed(msg) &&
+                  (!isDm || dmTargets.localIds.has(msg.id)) &&
+                  (!isServer ||
+                    (!engine.servers.isMutedInActiveServer && engine.servers.myPermissions.react))
+                const canEditThisRow = Boolean(
+                  serverMsg &&
+                    !msg.isSystem &&
+                    !msg.isBlockedPlaceholder &&
+                    !isUnconfirmed(msg) &&
+                    (canEditMessage
+                      ? canEditMessage(serverMsg)
+                      : engine.servers.canEditMessage(serverMsg))
+                )
+                const canDeleteThisRow = Boolean(
+                  serverMsg &&
+                    !msg.isSystem &&
+                    !msg.isBlockedPlaceholder &&
+                    !isUnconfirmed(msg) &&
+                    (canDeleteMessage
+                      ? canDeleteMessage(serverMsg)
+                      : engine.servers.canDeleteMessage(serverMsg))
+                )
+
                 return (
                   <React.Fragment key={msg.id}>
                     {showDateDivider && (
@@ -2607,7 +2638,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       onStartCall={handleStartCallSender}
                       onMentionAuthor={onMentionPeer}
                       onReply={!isUnconfirmed(msg) && (!isDm || dmTargets.localIds.has(msg.id)) ? handleReplyUnified : undefined}
-                      onReact={!isUnconfirmed(msg) && (!isDm || dmTargets.localIds.has(msg.id)) ? handleReactUnified : undefined}
+                      onReact={canReactHere ? handleReactUnified : undefined}
                       onRetrySend={msg.isOwn && msg.deliveryStatus === 'failed' && chatRetries.has(msg.id)
                         ? () => void chatRetries.retry(msg.id).catch(() => engine.pushToast('error', 'Retry failed'))
                         : undefined}
@@ -2629,15 +2660,19 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                           : undefined
                       }
                       resolveReactorName={resolveReactorName}
-                      onDelete={
-                        isServer &&
-                        !msg.isSystem &&
-                        !msg.isBlockedPlaceholder &&
-                        !isUnconfirmed(msg) &&
-                        engine.servers.canDeleteMessages
-                          ? handleDeleteServerMessage
+                      roleBadge={serverMsg?.roleBadge}
+                      editedAt={serverMsg?.editedAt}
+                      editedByModerator={serverMsg?.editedByModerator}
+                      canEdit={canEditThisRow}
+                      onEditMessage={
+                        canEditThisRow && serverMsg
+                          ? (_geoMsg, nextContent) =>
+                              onEditMessage
+                                ? onEditMessage(serverMsg, nextContent)
+                                : engine.servers.editMessage(serverMsg, nextContent)
                           : undefined
                       }
+                      onDelete={canDeleteThisRow ? handleDeleteServerMessage : undefined}
                       onInspectAuthor={handleInspectAuthor}
                       onTuneGeohash={onTuneChannel}
                       onClickMention={onClickMention}

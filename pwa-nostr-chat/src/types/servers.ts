@@ -13,6 +13,138 @@ export type ServerKind = 'virtual' | 'nip29'
 
 export type ServerRole = 'founder' | 'admin' | 'mod' | 'member'
 
+export type GroupPermissionKey =
+  | 'sendMessages'
+  | 'react'
+  | 'invite'
+  | 'editMessages'
+  | 'deleteMessages'
+  | 'muteMembers'
+  | 'kickBan'
+  | 'manageChannels'
+  | 'manageMetadata'
+  | 'manageRoles'
+  | 'rotateKeys'
+
+export type GroupPermissionSet = Record<GroupPermissionKey, boolean>
+
+export interface GroupRoleDefinition {
+  id: string
+  name: string
+  color: string
+  rank: number
+  isSystem?: boolean
+  permissions: GroupPermissionSet
+}
+
+export interface GroupMemberRecord {
+  pubkey: string
+  roleId: string
+  joinedAt: number // unix seconds
+  joinedEpoch: number
+  addedBy?: string
+  mutedUntil?: number | null // unix seconds
+  nicknameHint?: string
+}
+
+export interface GroupInviteRecord {
+  id: string
+  label?: string
+  roleId: string
+  createdBy: string
+  createdAt: number // unix seconds
+  expiresAt?: number | null // unix seconds
+  maxUses?: number | null
+  usedBy: string[]
+  revokedAt?: number | null // unix seconds
+  /** Stored inside E2EE state so authorized roles can copy/re-share active links; wiped on revocation */
+  secretB64?: string
+}
+
+export type GroupAuditAction =
+  | 'create'
+  | 'rotate_key'
+  | 'upgrade_v2'
+  | 'update_meta'
+  | 'add_channel'
+  | 'remove_channel'
+  | 'create_role'
+  | 'update_role'
+  | 'delete_role'
+  | 'assign_role'
+  | 'add_member'
+  | 'join_invite'
+  | 'kick'
+  | 'ban'
+  | 'unban'
+  | 'mute'
+  | 'unmute'
+  | 'edit_message'
+  | 'delete_message'
+  | 'create_invite'
+  | 'revoke_invite'
+  | 'update_policy'
+
+export interface GroupAuditEntry {
+  id: string
+  at: number // unix seconds
+  actorPubkey: string
+  action: GroupAuditAction
+  targetPubkey?: string
+  detail?: string
+}
+
+export interface GroupRotationPolicy {
+  maxAgeDays: number
+  maxMessages: number
+  autoRotateOnKick: boolean
+  autoRotateOnInviteRevoke: boolean
+  autoRotateOnRoleDowngrade: boolean
+}
+
+export interface GroupEpochSecretEntry {
+  epoch: number
+  secretB64: string
+  startedAt: number // unix seconds
+}
+
+export interface GroupMessageEditRecord {
+  text: string
+  editedAt: number // unix seconds
+  editedBy: string
+}
+
+export interface SecureGroupStateV2 {
+  v: 2
+  id: string
+  founderPubkey: string
+  epoch: number
+  rev: number
+  prevEventId?: string
+  epochStartedAt: number // unix seconds
+  epochMessageCountHint?: number
+  name: string
+  description: string
+  icon: string
+  picture?: string
+  accentColor: string
+  channels: ServerChannel[]
+  relays: string[]
+  roles: GroupRoleDefinition[]
+  members: GroupMemberRecord[]
+  bannedPubkeys: string[]
+  banReasons?: Record<string, string>
+  invites: GroupInviteRecord[]
+  deletedMessageIds: string[]
+  messageEdits?: Record<string, GroupMessageEditRecord>
+  auditLog: GroupAuditEntry[]
+  rotationPolicy: GroupRotationPolicy
+  epochHistory: GroupEpochSecretEntry[]
+  createdAt: number // unix seconds
+  updatedAt: number // unix seconds
+  updatedBy: string
+}
+
 export interface ServerChannel {
   id: string
   name: string
@@ -74,6 +206,13 @@ export interface Nip29Member {
   isBanned?: boolean
   isSelf: boolean
   isTrusted: boolean
+  roleId?: string
+  roleName?: string
+  roleColor?: string
+  roleRank?: number
+  isMuted?: boolean
+  mutedUntil?: number | null
+  joinedAt?: number
 }
 
 export interface ServerSummary {
@@ -106,6 +245,14 @@ export interface ServerSummary {
   lastActiveChannelId: string
   unreadCount: number
   mentionCount: number
+  /** E2EE Group Protocol v2 (`ag2`) fields */
+  protocolVersion?: 1 | 2
+  v2Epoch?: number
+  v2EpochStartedAt?: number
+  v2EpochSecretB64?: string
+  v2State?: SecureGroupStateV2
+  v2ActiveEpochEventId?: string
+  v2PendingInviteSecret?: { inviteId: string; secretB64: string }
 }
 
 export interface ServerMessage {
@@ -134,10 +281,15 @@ export interface ServerMessage {
   torrentAttachment?: TorrentAttachment
   deliveryStatus?: MessageDeliveryStatus
   relayCount?: number
+  epoch?: number
+  roleBadge?: { id: string; name: string; color: string }
+  editedAt?: number
+  editedBy?: string
+  editedByModerator?: boolean
 }
 
 export interface ServerInvite {
-  v: 1
+  v: 1 | 2
   kind: ServerKind
   /** Virtual serverId or NIP-29 groupId */
   id: string
@@ -148,13 +300,17 @@ export interface ServerInvite {
   accentColor?: string
   founderPubkey?: string
   encrypted?: boolean
-  /** Base64url 32-byte AES-256-GCM key for private virtual servers */
+  /** Base64url 32-byte AES-256-GCM key for v1 private virtual servers */
   key?: string
   relayUrl?: string
   relays?: string[]
   channels?: Array<{ id: string; name: string }>
   inviteCode?: string
   inviterPubkey?: string
+  /** V2 (`ag2.`) revocable invite credentials (never carries epochSecret) */
+  inviteId?: string
+  inviteSecret?: string
+  v2Relays?: string[]
   rawCode: string
 }
 
@@ -186,9 +342,14 @@ export interface ServersEngine {
   hiddenByTrustCount: number
   members: Nip29Member[]
   myRole: ServerRole
+  myPermissions: GroupPermissionSet
+  myRoleRank: number
+  isMutedInActiveServer: boolean
   canModerate: boolean
-  /** True ONLY when active group is relay-enforced NIP-29 where we have moderator/admin rights */
+  /** True when active group supports moderator/member message deletion (NIP-29 mod/admin or v2 E2EE group) */
   canDeleteMessages: boolean
+  canEditMessage: (message: ServerMessage) => boolean
+  canDeleteMessage: (message: ServerMessage) => boolean
   sending: boolean
   creating: boolean
   replyingTo: ServerMessage | null
@@ -239,11 +400,12 @@ export interface ServersEngine {
   sendImageAttachment: (image: PreparedImage, caption?: string) => Promise<boolean>
   publishTorrentAttachment: (torrent: TorrentAttachment, caption?: string) => Promise<boolean>
   sendReaction: (message: ServerMessage, emoji: string) => Promise<void>
+  editMessage: (message: ServerMessage, newContent: string) => Promise<boolean>
   deleteMessage: (message: ServerMessage) => Promise<boolean>
   discardFailedServerMessage: (messageId: string) => void
   clearChannelCache: () => void
 
-  // Administration & moderation
+  // Administration, roles, invites, key rotation & moderation
   updateServerMetadata: (
     serverId: string,
     patch: {
@@ -264,4 +426,45 @@ export interface ServersEngine {
   removeModerator: (serverId: string, pubkey: string) => Promise<boolean>
   banMember: (serverId: string, pubkeyOrNpub: string, reason?: string) => Promise<boolean>
   unbanMember: (serverId: string, pubkey: string) => Promise<boolean>
+  createRole: (
+    serverId: string,
+    input: {
+      name: string
+      color: string
+      rank: number
+      permissions: Partial<GroupPermissionSet>
+    }
+  ) => Promise<GroupRoleDefinition | null>
+  updateRole: (
+    serverId: string,
+    roleId: string,
+    patch: {
+      name?: string
+      color?: string
+      rank?: number
+      permissions?: Partial<GroupPermissionSet>
+    }
+  ) => Promise<boolean>
+  deleteRole: (serverId: string, roleId: string, fallbackRoleId?: string) => Promise<boolean>
+  assignMemberRole: (serverId: string, pubkey: string, roleId: string) => Promise<boolean>
+  addMemberDirect: (serverId: string, pubkeyOrNpub: string, roleId?: string) => Promise<boolean>
+  kickMember: (serverId: string, pubkey: string, reason?: string) => Promise<boolean>
+  muteMember: (serverId: string, pubkey: string, durationSec?: number | null) => Promise<boolean>
+  unmuteMember: (serverId: string, pubkey: string) => Promise<boolean>
+  createGroupInvite: (
+    serverId: string,
+    opts?: {
+      label?: string
+      roleId?: string
+      expiresInSec?: number | null
+      maxUses?: number | null
+    }
+  ) => Promise<{ record: GroupInviteRecord; code: string; url: string } | null>
+  revokeGroupInvite: (serverId: string, inviteId: string) => Promise<boolean>
+  rotateGroupKey: (serverId: string, reason?: string) => Promise<boolean>
+  updateRotationPolicy: (
+    serverId: string,
+    patch: Partial<GroupRotationPolicy>
+  ) => Promise<boolean>
+  upgradeVirtualServerToV2: (serverId: string) => Promise<boolean>
 }

@@ -1,5 +1,6 @@
 import { acceptChatEcho, chatRetries, isUnconfirmed, publishChatWire } from '../lib/chatDelivery.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { Event as NostrEvent, Filter } from 'nostr-tools'
 import type {
   ActiveView,
   AppSettings,
@@ -14,8 +15,16 @@ import type { PushPokePayload } from '../types/notifications.ts'
 import type {
   CreateNip29GroupInput,
   CreateVirtualServerInput,
+  GroupAuditEntry,
+  GroupEpochSecretEntry,
+  GroupInviteRecord,
+  GroupMemberRecord,
+  GroupPermissionSet,
+  GroupRoleDefinition,
+  GroupRotationPolicy,
   Nip29GroupMeta,
   Nip29Member,
+  SecureGroupStateV2,
   ServerChannel,
   ServerInvite,
   ServerMessage,
@@ -40,6 +49,7 @@ import {
   doesContentMentionUser,
   extractMentions,
   getTagValue,
+  isEmoteContent,
   KIND_EPHEMERAL_REACTION,
   mineNip13NonceTag,
   verifyEventCached,
@@ -101,7 +111,6 @@ import {
   encodeServerInvite,
   extractInviteFromHash,
   generateServerId,
-  generateServerKeyB64,
   getVirtualChannelTag,
   KIND_VIRTUAL_CHAT,
   KIND_VIRTUAL_MANIFEST,
@@ -112,6 +121,58 @@ import {
   SERVER_ACCENT_SWATCHES,
   slugifyChannelName,
 } from '../lib/virtualServers.ts'
+import {
+  ALL_GROUP_PERMISSIONS,
+  base64UrlDecodeV2,
+  base64UrlEncodeV2,
+  buildUpgradedV2StateFromLegacy,
+  buildV2ChatTemplate,
+  buildV2DeleteMessageTemplate,
+  buildV2EditMessageTemplate,
+  buildV2EpochBundlePackage,
+  buildV2JoinEnrollmentTemplate,
+  buildV2ReactionTemplate,
+  canActorManageRole,
+  canActorManageTarget,
+  canActorMutateMessage,
+  compareEpochCandidates,
+  createGenesisGroupStateV2,
+  decryptStateV2,
+  EMPTY_GROUP_PERMISSIONS,
+  encodeV2InviteLink,
+  generateEpochSecretV2,
+  generateInviteSecretV2,
+  generateShortIdV2,
+  getMemberEffectiveRole,
+  getMemberPermissions,
+  getRoleById,
+  getV2ChannelTag,
+  getV2JoinTag,
+  getV2ShardTag,
+  getV2StateTag,
+  isMemberMuted,
+  KIND_GROUP_V2_CHAT,
+  KIND_GROUP_V2_EPOCH,
+  KIND_GROUP_V2_JOIN,
+  KIND_GROUP_V2_REACTION,
+  KIND_GROUP_V2_SHARD,
+  MAX_V2_AUDIT_LOG,
+  MAX_V2_DELETED_IDS,
+  MAX_V2_MESSAGE_EDITS,
+  normalizePermissionSetV2,
+  parseV2ChatEvent,
+  parseV2EpochBundleEvent,
+  parseV2JoinEnrollmentEvent,
+  parseV2MessageMutationEvent,
+  parseV2ReactionEvent,
+  resolveEpochBundlePayload,
+  shouldAutoRotateEpoch,
+  unlockEpochForInvite,
+  unlockEpochForMember,
+  validateStateTransition,
+  type EpochCandidateMeta,
+  type ParsedV2MessageMutation,
+} from '../lib/secureGroupV2.ts'
 import { revokeVoicePreviewUrl } from '../lib/voiceRecorder.ts'
 
 interface PendingServerReaction {
@@ -125,6 +186,205 @@ interface ServerUnreadItem {
   id: string
   pubkey: string
   isDirectPing: boolean
+}
+
+type V2ServerSummary = ServerSummary & {
+  protocolVersion: 2
+  v2State: SecureGroupStateV2
+}
+
+function isV2Server(s: ServerSummary | null | undefined): s is V2ServerSummary {
+  return Boolean(s && s.kind === 'virtual' && s.protocolVersion === 2 && s.v2State)
+}
+
+function mergeEpochHistories(
+  primary: readonly GroupEpochSecretEntry[],
+  secondary: readonly GroupEpochSecretEntry[]
+): GroupEpochSecretEntry[] {
+  const byEpoch = new Map<number, GroupEpochSecretEntry>()
+  for (const e of secondary) byEpoch.set(e.epoch, e)
+  for (const e of primary) byEpoch.set(e.epoch, e)
+  return Array.from(byEpoch.values()).sort((a, b) => a.epoch - b.epoch)
+}
+
+function getV2RoleBadge(
+  state: SecureGroupStateV2,
+  pubkey: string
+): { id: string; name: string; color: string } | undefined {
+  const role = getMemberEffectiveRole(state, pubkey)
+  if (!role || role.id === 'member') return undefined
+  return { id: role.id, name: role.name, color: role.color }
+}
+
+function getSelfEffectiveV2Auth(
+  server: V2ServerSummary,
+  myPk: string,
+  nowSec = Math.floor(Date.now() / 1000)
+): {
+  roleDef: GroupRoleDefinition | null
+  permissions: GroupPermissionSet
+  rank: number
+  isMuted: boolean
+} {
+  const state = server.v2State
+  const pk = myPk.toLowerCase()
+  const memberRole = getMemberEffectiveRole(state, pk)
+  if (memberRole) {
+    return {
+      roleDef: memberRole,
+      permissions: getMemberPermissions(state, pk, nowSec),
+      rank: memberRole.rank,
+      isMuted: isMemberMuted(state, pk, nowSec),
+    }
+  }
+  if (
+    server.v2PendingInviteSecret &&
+    !state.bannedPubkeys.some((b) => b.toLowerCase() === pk)
+  ) {
+    const inv = state.invites.find(
+      (i) =>
+        i.id === server.v2PendingInviteSecret!.inviteId &&
+        !i.revokedAt &&
+        (!i.expiresAt || i.expiresAt > nowSec)
+    )
+    if (inv) {
+      const pendingRole = getRoleById(state, inv.roleId) ?? getRoleById(state, 'member')
+      if (pendingRole) {
+        return {
+          roleDef: pendingRole,
+          permissions: { ...pendingRole.permissions },
+          rank: pendingRole.rank,
+          isMuted: !pendingRole.permissions.sendMessages,
+        }
+      }
+    }
+  }
+  return {
+    roleDef: null,
+    permissions: { ...EMPTY_GROUP_PERMISSIONS },
+    rank: 0,
+    isMuted: true,
+  }
+}
+
+function isIncomingV2SenderMuted(
+  state: SecureGroupStateV2,
+  senderPk: string,
+  atSec: number
+): boolean {
+  const pk = senderPk.toLowerCase()
+  if (pk === state.founderPubkey.toLowerCase()) return false
+  if (state.bannedPubkeys.some((b) => b.toLowerCase() === pk)) return true
+  const inRoster = state.members.some((m) => m.pubkey.toLowerCase() === pk)
+  if (inRoster) return isMemberMuted(state, pk, atSec)
+  // Unenrolled sender who successfully encrypted with current epoch key:
+  // permit only if an active non-revoked invite exists (instant offline-admin join)
+  return !state.invites.some((i) => !i.revokedAt && (!i.expiresAt || i.expiresAt > atSec))
+}
+
+function summaryFromV2State(
+  base: ServerSummary,
+  state: SecureGroupStateV2,
+  activeEpochEventId?: string,
+  selfPubkey?: string
+): V2ServerSummary {
+  const existingById = new Map(base.channels.map((c) => [c.id, c]))
+  const mergedChannels = state.channels.map((c) => {
+    const prevChan = existingById.get(c.id)
+    return {
+      ...c,
+      unreadCount: prevChan?.unreadCount ?? 0,
+      mentionCount: prevChan?.mentionCount ?? 0,
+    }
+  })
+  const epochEntry = state.epochHistory.find((e) => e.epoch === state.epoch)
+  const founderPk = state.founderPubkey.toLowerCase()
+  const modPubkeys = state.members
+    .filter((m) => {
+      const pk = m.pubkey.toLowerCase()
+      if (pk === founderPk) return false
+      const role = getRoleById(state, m.roleId)
+      return Boolean(role && role.rank >= 500)
+    })
+    .map((m) => m.pubkey.toLowerCase())
+
+  const selfInRoster = Boolean(
+    selfPubkey &&
+      state.members.some((m) => m.pubkey.toLowerCase() === selfPubkey.toLowerCase())
+  )
+  const lastActive = mergedChannels.some((c) => c.id === base.lastActiveChannelId)
+    ? base.lastActiveChannelId
+    : (mergedChannels[0]?.id ?? 'general')
+
+  return {
+    ...base,
+    kind: 'virtual',
+    encrypted: true,
+    protocolVersion: 2,
+    name: state.name,
+    description: state.description,
+    icon: getGroupSpecifier(state.name, state.icon),
+    picture: state.picture,
+    accentColor: state.accentColor,
+    founderPubkey: founderPk,
+    relays: state.relays.length > 0 ? state.relays : [...CORE_DM_RELAYS],
+    channels: mergedChannels,
+    moderators: modPubkeys,
+    bannedPubkeys: [...state.bannedPubkeys],
+    members: state.members.map((m) => m.pubkey.toLowerCase()),
+    rev: state.rev,
+    lastActiveChannelId: lastActive,
+    unreadCount: mergedChannels.reduce((acc, c) => acc + (c.unreadCount ?? 0), 0),
+    mentionCount: mergedChannels.reduce((acc, c) => acc + (c.mentionCount ?? 0), 0),
+    v2Epoch: state.epoch,
+    v2EpochStartedAt: state.epochStartedAt,
+    v2EpochSecretB64: epochEntry?.secretB64 ?? base.v2EpochSecretB64,
+    v2State: state,
+    v2ActiveEpochEventId: activeEpochEventId ?? base.v2ActiveEpochEventId,
+    v2PendingInviteSecret: selfInRoster ? undefined : base.v2PendingInviteSecret,
+  }
+}
+
+function buildLegacyPermissions(role: ServerRole, kind: 'virtual' | 'nip29'): GroupPermissionSet {
+  if (role === 'founder') {
+    return {
+      ...ALL_GROUP_PERMISSIONS,
+      editMessages: false,
+      deleteMessages: kind === 'nip29',
+      manageRoles: false,
+      rotateKeys: false,
+    }
+  }
+  if (role === 'admin' || role === 'mod') {
+    return {
+      ...EMPTY_GROUP_PERMISSIONS,
+      sendMessages: true,
+      react: true,
+      invite: true,
+      deleteMessages: kind === 'nip29',
+      kickBan: true,
+      manageMetadata: kind === 'nip29',
+    }
+  }
+  return {
+    ...EMPTY_GROUP_PERMISSIONS,
+    sendMessages: true,
+    react: true,
+    invite: kind === 'virtual',
+  }
+}
+
+function capMessageEdits(
+  edits?: SecureGroupStateV2['messageEdits']
+): SecureGroupStateV2['messageEdits'] {
+  if (!edits) return undefined
+  const entries = Object.entries(edits)
+  if (entries.length === 0) return undefined
+  if (entries.length <= MAX_V2_MESSAGE_EDITS) return edits
+  const trimmed = entries
+    .sort((a, b) => a[1].editedAt - b[1].editedAt)
+    .slice(-MAX_V2_MESSAGE_EDITS)
+  return Object.fromEntries(trimmed)
 }
 
 function makeServerChanKey(serverId: string, channelId: string): string {
@@ -324,6 +584,236 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const optimisticVoiceUrlsRef = useRef<Set<string>>(new Set())
   const optimisticVoiceTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   const replyingToRef = useRef<ServerMessage | null>(replyingTo)
+  // V2 E2EE Group runtime caches & locks
+  const extraEpochSecretsRef = useRef<Map<string, GroupEpochSecretEntry[]>>(new Map())
+  const v2RevokedAlertedRef = useRef<Set<string>>(new Set())
+  const v2EpochMsgCountRef = useRef<Map<string, number>>(new Map())
+  const v2AutoRotateInFlightRef = useRef<Set<string>>(new Set())
+  const v2CanonicalMetaRef = useRef<Map<string, EpochCandidateMeta>>(new Map())
+  const v2LastIssuedSecRef = useRef<Map<string, number>>(new Map())
+  const v2JoinEnrollQueueRef = useRef<KeyedFifoQueue>(new KeyedFifoQueue())
+
+  const recordExtraEpochSecret = useCallback((serverId: string, entry: GroupEpochSecretEntry) => {
+    const existing = extraEpochSecretsRef.current.get(serverId) ?? []
+    if (existing.some((e) => e.secretB64 === entry.secretB64 && e.epoch === entry.epoch)) return
+    extraEpochSecretsRef.current.set(serverId, [...existing, entry].slice(-64))
+  }, [])
+
+  const getEffectiveEpochHistory = useCallback((server: V2ServerSummary): GroupEpochSecretEntry[] => {
+    const base = server.v2State.epochHistory
+    const extras = extraEpochSecretsRef.current.get(server.id) ?? []
+    if (extras.length === 0) return base
+    const out: GroupEpochSecretEntry[] = [...base]
+    const seen = new Set(base.map((e) => `${e.epoch}:${e.secretB64}`))
+    for (const ex of extras) {
+      const k = `${ex.epoch}:${ex.secretB64}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        out.push(ex)
+      }
+    }
+    return out.sort((a, b) => a.epoch - b.epoch)
+  }, [])
+
+  const publishV2StateUpdate = useCallback(
+    async (
+      serverId: string,
+      buildNext: (
+        prev: SecureGroupStateV2,
+        actorPk: string,
+        nowSec: number
+      ) => { nextState: SecureGroupStateV2; rotate?: boolean } | null,
+      opts?: { successToast?: string; silent?: boolean }
+    ): Promise<{ ok: boolean; state?: SecureGroupStateV2; eventId?: string }> => {
+      if (!pool) return { ok: false }
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return { ok: false }
+
+      const master = identityManager.getMasterKeyMaterial()
+      const actorPk = master.pubkey.toLowerCase()
+      const prevCreatedAt = Math.max(
+        v2LastIssuedSecRef.current.get(serverId) ?? 0,
+        v2CanonicalMetaRef.current.get(serverId)?.createdAt ?? 0,
+        target.v2State.updatedAt ?? 0
+      )
+      const nowSec = Math.max(Math.floor(Date.now() / 1000), prevCreatedAt + 1)
+      v2LastIssuedSecRef.current.set(serverId, nowSec)
+
+      const built = buildNext(target.v2State, actorPk, nowSec)
+      if (!built) return { ok: false }
+
+      let nextState: SecureGroupStateV2 = {
+        ...built.nextState,
+        rev: target.v2State.rev + 1,
+        prevEventId: target.v2ActiveEpochEventId ?? built.nextState.prevEventId,
+        updatedAt: nowSec,
+        updatedBy: actorPk,
+        deletedMessageIds: Array.from(new Set(built.nextState.deletedMessageIds)).slice(
+          -MAX_V2_DELETED_IDS
+        ),
+        messageEdits: capMessageEdits(built.nextState.messageEdits),
+        auditLog: built.nextState.auditLog.slice(-MAX_V2_AUDIT_LOG),
+      }
+
+      let epochSecretBytes: Uint8Array
+      const wantsRotate = Boolean(built.rotate) || nextState.epoch > target.v2State.epoch
+      if (wantsRotate) {
+        const nextEpoch = Math.max(target.v2State.epoch + 1, nextState.epoch)
+        const existingNew = nextState.epochHistory.find((e) => e.epoch === nextEpoch)
+        const prevSecret = target.v2State.epochHistory.find(
+          (e) => e.epoch === target.v2State.epoch
+        )?.secretB64
+        if (existingNew && existingNew.secretB64 !== prevSecret) {
+          const decoded = base64UrlDecodeV2(existingNew.secretB64)
+          if (decoded && decoded.length === 32) {
+            epochSecretBytes = decoded
+          } else {
+            const fresh = generateEpochSecretV2()
+            epochSecretBytes = fresh.secretBytes
+            nextState = {
+              ...nextState,
+              epoch: nextEpoch,
+              epochStartedAt: nowSec,
+              epochMessageCountHint: 0,
+              epochHistory: mergeEpochHistories(
+                [{ epoch: nextEpoch, secretB64: fresh.secretB64, startedAt: nowSec }],
+                target.v2State.epochHistory
+              ),
+            }
+          }
+        } else {
+          const fresh = generateEpochSecretV2()
+          epochSecretBytes = fresh.secretBytes
+          nextState = {
+            ...nextState,
+            epoch: nextEpoch,
+            epochStartedAt: nowSec,
+            epochMessageCountHint: 0,
+            epochHistory: mergeEpochHistories(
+              [{ epoch: nextEpoch, secretB64: fresh.secretB64, startedAt: nowSec }],
+              target.v2State.epochHistory
+            ),
+          }
+        }
+      } else {
+        const curEntry = nextState.epochHistory.find((e) => e.epoch === nextState.epoch)
+        const decoded = curEntry ? base64UrlDecodeV2(curEntry.secretB64) : null
+        if (!decoded || decoded.length !== 32) {
+          if (!opts?.silent) pushToast('error', 'Missing group epoch key')
+          return { ok: false }
+        }
+        epochSecretBytes = decoded
+      }
+
+      const check = validateStateTransition(target.v2State, nextState, actorPk, nowSec)
+      if (!check.ok) {
+        if (!opts?.silent) {
+          pushToast('warning', 'Permission or transition rejected', check.reason)
+        }
+        return { ok: false }
+      }
+
+      try {
+        const uploadServers = blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
+        const pkg = await buildV2EpochBundlePackage({
+          state: nextState,
+          epochSecretBytes,
+          authorPubkey: actorPk,
+          blossomServers: uploadServers,
+          signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
+          nowSec,
+        })
+        const targetRelays = nextState.relays.length > 0 ? nextState.relays : [...CORE_DM_RELAYS]
+        for (const shardTmpl of pkg.shardTemplates) {
+          const signedShard = await identityManager.signEventWithMaterial(shardTmpl, master)
+          await pool.publish(targetRelays, signedShard, 4500)
+        }
+        const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
+        const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
+
+        const updatedSummary = summaryFromV2State(target, nextState, signedEpoch.id, actorPk)
+        v2CanonicalMetaRef.current.set(serverId, {
+          eventId: signedEpoch.id,
+          createdAt: signedEpoch.created_at,
+          authorPubkey: actorPk,
+          epoch: nextState.epoch,
+          rev: nextState.rev,
+        })
+        const newEntry = nextState.epochHistory.find((e) => e.epoch === nextState.epoch)
+        if (newEntry) recordExtraEpochSecret(serverId, newEntry)
+
+        setJoinedServers((prev) => {
+          const nextList = prev.map((s) => (s.id === serverId ? updatedSummary : s))
+          joinedServersRef.current = nextList
+          return nextList
+        })
+
+        if (opts?.successToast && !opts.silent) {
+          pushToast(
+            pubRes.acceptedRelays.length > 0 ? 'success' : 'warning',
+            opts.successToast,
+            pubRes.acceptedRelays.length > 0
+              ? undefined
+              : 'Saved locally; will sync when relays reconnect.'
+          )
+        }
+        return { ok: true, state: nextState, eventId: signedEpoch.id }
+      } catch (err) {
+        if (!opts?.silent) {
+          pushToast(
+            'error',
+            'Failed to publish group update',
+            err instanceof Error ? err.message : 'Encryption or relay error'
+          )
+        }
+        return { ok: false }
+      }
+    },
+    [pool, identityManager, blossomServers, recordExtraEpochSecret, pushToast]
+  )
+
+  const maybeAutoRotateV2 = useCallback(
+    (serverId: string) => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target) || !pool) return
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const perms = getMemberPermissions(target.v2State, myPk)
+      if (!perms.rotateKeys) return
+      const nowSec = Math.floor(Date.now() / 1000)
+      const countKey = `${serverId}:${target.v2State.epoch}`
+      const recentCount = v2EpochMsgCountRef.current.get(countKey) ?? 0
+      const check = shouldAutoRotateEpoch(target.v2State, nowSec, recentCount)
+      if (!check.shouldRotate) return
+      if (v2AutoRotateInFlightRef.current.has(serverId)) return
+      v2AutoRotateInFlightRef.current.add(serverId)
+      void publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          rotate: true,
+          nextState: {
+            ...prev,
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'rotate_key',
+                detail:
+                  check.reason === 'age'
+                    ? `Auto-rotated group key (max age ${prev.rotationPolicy.maxAgeDays}d reached)`
+                    : `Auto-rotated group key (${prev.rotationPolicy.maxMessages} messages threshold reached)`,
+              },
+            ],
+          },
+        }),
+        { silent: true }
+      ).finally(() => {
+        v2AutoRotateInFlightRef.current.delete(serverId)
+      })
+    },
+    [pool, identityManager, publishV2StateUpdate]
+  )
 
   const trackOptimisticVoiceUrl = useCallback((url: string): string => {
     optimisticVoiceUrlsRef.current.add(url)
@@ -740,16 +1230,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     return Array.from(set).slice(0, 14)
   }, [activeServer, joinedServers, exploringRelay, exploredRelayUrl])
 
-  // Live metadata sync for active server (Virtual kind 30078 OR NIP-29 kinds 39000/39001/39002)
+  // Live metadata sync for active server (Virtual v1 kind 30078 OR NIP-29 kinds 39000/39001/39002)
   const activeServerKey = activeServer
-    ? `${activeServer.id}|${activeServer.kind}|${activeServer.relayUrl ?? ''}|${activeServer.groupId ?? ''}|${activeServer.founderPubkey}`
+    ? `${activeServer.id}|${activeServer.kind}|${activeServer.protocolVersion ?? 1}|${activeServer.relayUrl ?? ''}|${activeServer.groupId ?? ''}|${activeServer.founderPubkey}`
     : ''
 
   useEffect(() => {
     if (!pool || !activeServer) return
     let cancelled = false
 
-    if (activeServer.kind === 'virtual') {
+    if (activeServer.kind === 'virtual' && activeServer.protocolVersion !== 2) {
       const targetRelays = activeServer.relays.length > 0 ? activeServer.relays : [...CORE_DM_RELAYS]
       const filter = activeServer.founderPubkey
         ? { kinds: [KIND_VIRTUAL_MANIFEST], authors: [activeServer.founderPubkey], '#d': [manifestDTag(activeServer.id)], limit: 5 }
@@ -888,10 +1378,441 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pool, activeServerKey])
 
+  // Global E2EE Group Protocol v2 (`ag2`) Epoch Bundle sync & background Join Enrollment listener
+  const v2WatchKey = useMemo(
+    () =>
+      joinedServers
+        .filter((s) => isV2Server(s))
+        .map((s) => `${s.id}:${s.founderPubkey}:${s.v2Epoch ?? 1}:${s.relays.join(',')}`)
+        .sort()
+        .join('|'),
+    [joinedServers]
+  )
+
+  useEffect(() => {
+    if (!pool || !v2WatchKey) return
+    const v2Servers = joinedServersRef.current.filter((s): s is V2ServerSummary => isV2Server(s))
+    if (v2Servers.length === 0) return
+
+    let cancelled = false
+    const wipeGen = identityManager.getWipeGeneration()
+    const unsubs: Array<() => void> = []
+
+    const stateTagToServerId = new Map<string, string>()
+    const joinTagToServerId = new Map<string, string>()
+    const relaySet = new Set<string>()
+    const stateTags: string[] = []
+    const joinTags: string[] = []
+    const shardTags: string[] = []
+
+    const myMaster = identityManager.getMasterKeyMaterial()
+    const myPk = myMaster.pubkey.toLowerCase()
+
+    for (const srv of v2Servers) {
+      for (const r of srv.relays.length > 0 ? srv.relays : CORE_DM_RELAYS) relaySet.add(r)
+      const sTag = getV2StateTag(srv.id, srv.founderPubkey)
+      stateTagToServerId.set(sTag, srv.id)
+      stateTags.push(sTag)
+      const curEp = srv.v2Epoch ?? srv.v2State.epoch
+      shardTags.push(getV2ShardTag(srv.id, srv.founderPubkey, curEp))
+      shardTags.push(getV2ShardTag(srv.id, srv.founderPubkey, curEp + 1))
+
+      const perms = getMemberPermissions(srv.v2State, myPk)
+      if (perms.invite || perms.manageRoles || perms.kickBan) {
+        const jTag = getV2JoinTag(srv.id, srv.founderPubkey)
+        joinTagToServerId.set(jTag, srv.id)
+        joinTags.push(jTag)
+      }
+    }
+
+    const relays = Array.from(relaySet).slice(0, 12)
+    if (relays.length === 0) return
+
+    const shardsByGroup = new Map<string, NostrEvent[]>()
+    const pendingShardBundles = new Map<string, NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>[]>()
+    const seenEpochEventIds = new Set<string>()
+    const seenJoinEventIds = new Set<string>()
+
+    const processParsedBundle = async (
+      parsed: NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>
+    ) => {
+      if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+      const liveSrv = joinedServersRef.current.find((s) => s.id === parsed.groupId)
+      if (!isV2Server(liveSrv)) return
+
+      const resolved = await resolveEpochBundlePayload({
+        parsedBundle: parsed,
+        shardEvents: shardsByGroup.get(parsed.groupId),
+      })
+      if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+      if (!resolved) {
+        if (parsed.envelope.shardCount && parsed.envelope.shardCount > 0) {
+          const list = pendingShardBundles.get(parsed.groupId) ?? []
+          if (!list.some((b) => b.event.id === parsed.event.id)) {
+            pendingShardBundles.set(parsed.groupId, [...list.slice(-10), parsed])
+          }
+        }
+        return
+      }
+
+      const master = identityManager.getMasterKeyMaterial()
+      const masterPk = master.pubkey.toLowerCase()
+      let epochSecretBytes: Uint8Array | null = null
+      if (master.secretKey) {
+        epochSecretBytes = await unlockEpochForMember({
+          groupId: liveSrv.id,
+          epoch: parsed.envelope.epoch,
+          ephPk: parsed.envelope.ephPk,
+          slots: resolved.slots,
+          memberSecretKey: master.secretKey,
+        })
+      }
+      if (!epochSecretBytes && liveSrv.v2PendingInviteSecret) {
+        epochSecretBytes = await unlockEpochForInvite({
+          groupId: liveSrv.id,
+          epoch: parsed.envelope.epoch,
+          slots: resolved.slots,
+          inviteId: liveSrv.v2PendingInviteSecret.inviteId,
+          inviteSecretB64: liveSrv.v2PendingInviteSecret.secretB64,
+        })
+      }
+
+      if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+
+      if (!epochSecretBytes) {
+        // Only warn if a strictly newer epoch was signed by the founder or a known authorized actor
+        const curEpoch = liveSrv.v2Epoch ?? liveSrv.v2State.epoch
+        if (parsed.envelope.epoch > curEpoch) {
+          const authorIsKnown =
+            parsed.authorPubkey === liveSrv.founderPubkey.toLowerCase() ||
+            Boolean(getMemberEffectiveRole(liveSrv.v2State, parsed.authorPubkey))
+          const alertKey = `${liveSrv.id}:${parsed.envelope.epoch}`
+          if (authorIsKnown && !v2RevokedAlertedRef.current.has(alertKey)) {
+            v2RevokedAlertedRef.current.add(alertKey)
+            pushToast(
+              'warning',
+              `You no longer have access to newer messages in "${liveSrv.name}"`,
+              'Your cached local history remains readable.'
+            )
+          }
+        }
+        return
+      }
+
+      const nextState = await decryptStateV2(
+        epochSecretBytes,
+        liveSrv.id,
+        parsed.envelope.epoch,
+        parsed.envelope.rev,
+        resolved.stateCiphertext
+      )
+      if (!nextState || cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+
+      // Always cache valid concurrent fork secrets so zero messages are lost during simultaneous rotations
+      const secretB64 = base64UrlEncodeV2(epochSecretBytes)
+      recordExtraEpochSecret(liveSrv.id, {
+        epoch: nextState.epoch,
+        secretB64,
+        startedAt: nextState.epochStartedAt,
+      })
+
+      // Re-fetch latest live state before validation & merge
+      const latestSrv = joinedServersRef.current.find((s) => s.id === parsed.groupId)
+      if (!isV2Server(latestSrv)) return
+      const prevState = latestSrv.v2State
+
+      if (nextState.id !== prevState.id || nextState.founderPubkey !== prevState.founderPubkey) {
+        return
+      }
+
+      let transitionOk = false
+      if (nextState.epoch < prevState.epoch) {
+        // Older epoch bundle: secret is already cached in extraEpochSecretsRef above
+        return
+      } else if (nextState.epoch === prevState.epoch && nextState.rev === prevState.rev) {
+        // Concurrent fork at identical (epoch, rev): resolve deterministically via compareEpochCandidates
+        transitionOk =
+          parsed.authorPubkey === prevState.founderPubkey.toLowerCase() ||
+          Boolean(getMemberEffectiveRole(prevState, parsed.authorPubkey))
+      } else if (nextState.epoch <= prevState.epoch + 1) {
+        transitionOk = validateStateTransition(prevState, nextState, parsed.authorPubkey).ok
+      } else {
+        // Long-offline multi-epoch jump (intermediate epochs pruned on relays):
+        // verify founder-anchored epochHistory continuity & authorized signer
+        const nextHistoryMap = new Map(nextState.epochHistory.map((e) => [e.epoch, e.secretB64]))
+        const historyContinuous = prevState.epochHistory.every(
+          (e) => e.epoch > prevState.epoch || nextHistoryMap.get(e.epoch) === e.secretB64
+        )
+        const founderIntact =
+          nextState.members.some(
+            (m) => m.pubkey.toLowerCase() === prevState.founderPubkey.toLowerCase() && m.roleId === 'founder'
+          ) && !nextState.bannedPubkeys.includes(prevState.founderPubkey.toLowerCase())
+        const authorPermitted =
+          parsed.authorPubkey === prevState.founderPubkey.toLowerCase() ||
+          Boolean(getMemberEffectiveRole(prevState, parsed.authorPubkey)) ||
+          Boolean(getMemberEffectiveRole(nextState, parsed.authorPubkey))
+        transitionOk = historyContinuous && founderIntact && authorPermitted
+      }
+
+      if (!transitionOk) return
+
+      const incomingMeta: EpochCandidateMeta = {
+        eventId: parsed.event.id,
+        createdAt: parsed.event.created_at,
+        authorPubkey: parsed.authorPubkey,
+        epoch: nextState.epoch,
+        rev: nextState.rev,
+      }
+      const currentMeta: EpochCandidateMeta = v2CanonicalMetaRef.current.get(latestSrv.id) ?? {
+        eventId: latestSrv.v2ActiveEpochEventId ?? '',
+        createdAt: prevState.updatedAt,
+        authorPubkey: prevState.updatedBy,
+        epoch: prevState.epoch,
+        rev: prevState.rev,
+      }
+      if (
+        currentMeta.eventId === incomingMeta.eventId ||
+        compareEpochCandidates(incomingMeta, currentMeta, prevState) >= 0
+      ) {
+        return
+      }
+
+      const mergedState: SecureGroupStateV2 = {
+        ...nextState,
+        epochHistory: mergeEpochHistories(nextState.epochHistory, prevState.epochHistory),
+      }
+      v2CanonicalMetaRef.current.set(latestSrv.id, incomingMeta)
+      const nextSummary = summaryFromV2State(latestSrv, mergedState, parsed.event.id, masterPk)
+
+      setJoinedServers((prev) => {
+        const nextList = prev.map((s) => (s.id === latestSrv.id ? nextSummary : s))
+        joinedServersRef.current = nextList
+        return nextList
+      })
+
+      // Apply newly tombstoned deletions, bans, and canonical mod edits to active channel state
+      const delSet = new Set(mergedState.deletedMessageIds)
+      const banSet = new Set(mergedState.bannedPubkeys.map((p) => p.toLowerCase()))
+      const edits = mergedState.messageEdits ?? {}
+      setServerMessagesState((curr) => {
+        if (!curr.key.startsWith(`${latestSrv.id}:`)) return curr
+        let changed = false
+        const updatedItems: ServerMessage[] = []
+        for (const m of curr.items) {
+          if (m.isSystem) {
+            updatedItems.push(m)
+            continue
+          }
+          if (delSet.has(m.id) || banSet.has(m.pubkey.toLowerCase())) {
+            changed = true
+            continue
+          }
+          const canonicalEdit = edits[m.id]
+          if (canonicalEdit && canonicalEdit.editedAt > (m.editedAt ?? 0)) {
+            changed = true
+            updatedItems.push({
+              ...m,
+              content: canonicalEdit.text,
+              isEmote: isEmoteContent(canonicalEdit.text),
+              mentions: extractMentions(canonicalEdit.text),
+              editedAt: canonicalEdit.editedAt,
+              editedBy: canonicalEdit.editedBy,
+              editedByModerator: canonicalEdit.editedBy.toLowerCase() !== m.pubkey.toLowerCase(),
+            })
+            continue
+          }
+          const freshBadge = getV2RoleBadge(mergedState, m.pubkey)
+          if (
+            freshBadge?.id !== m.roleBadge?.id ||
+            freshBadge?.name !== m.roleBadge?.name ||
+            freshBadge?.color !== m.roleBadge?.color
+          ) {
+            changed = true
+            updatedItems.push({ ...m, roleBadge: freshBadge })
+            continue
+          }
+          updatedItems.push(m)
+        }
+        if (!changed) return curr
+        const chanId = curr.key.slice(latestSrv.id.length + 1)
+        if (chanId) saveServerChannelMessages(latestSrv.id, chanId, updatedItems)
+        return { key: curr.key, items: updatedItems }
+      })
+    }
+
+    const epochFilters: Filter[] = [
+      { kinds: [KIND_GROUP_V2_EPOCH], '#t': stateTags, limit: 80 },
+    ]
+    if (shardTags.length > 0) {
+      epochFilters.push({
+        kinds: [KIND_GROUP_V2_SHARD],
+        '#t': Array.from(new Set(shardTags)).slice(0, 64),
+        limit: 120,
+      })
+    }
+
+    const unsubEpoch = pool.subscribe(
+      `agnostr-v2-epoch-${++serverSubSeqRef.current}`,
+      relays,
+      epochFilters,
+      {
+        onEvent: (ev) => {
+          if (cancelled || ev.kind !== KIND_GROUP_V2_EPOCH) return
+          if (!verifyEventCached(ev)) return
+          const dTag = getTagValue(ev.tags, 'd') ?? ''
+          if (dTag.startsWith('ag2:sh:')) {
+            const parts = dTag.split(':')
+            const gid = parts[2]
+            if (!gid) return
+            const existing = shardsByGroup.get(gid) ?? []
+            if (existing.some((e) => e.id === ev.id)) return
+            shardsByGroup.set(gid, [...existing.slice(-200), ev])
+            const queued = pendingShardBundles.get(gid)
+            if (queued && queued.length > 0) {
+              for (const b of queued) {
+                void processParsedBundle(b)
+              }
+            }
+            return
+          }
+          if (!dTag.startsWith('ag2:ep:')) return
+          if (seenEpochEventIds.has(ev.id)) return
+          seenEpochEventIds.add(ev.id)
+          const matchedTag = ev.tags.find((t) => t[0] === 't' && stateTagToServerId.has(t[1]))?.[1]
+          const expectedGid = matchedTag ? stateTagToServerId.get(matchedTag) : undefined
+          const parsed = parseV2EpochBundleEvent(ev, expectedGid, { skipVerify: true })
+          if (!parsed) return
+          void processParsedBundle(parsed)
+        },
+      }
+    )
+    unsubs.push(unsubEpoch)
+
+    if (joinTags.length > 0) {
+      const unsubJoins = pool.subscribe(
+        `agnostr-v2-join-${++serverSubSeqRef.current}`,
+        relays,
+        [{ kinds: [KIND_GROUP_V2_JOIN], '#t': joinTags, limit: 60 }],
+        {
+          onEvent: (ev) => {
+            if (cancelled || ev.kind !== KIND_GROUP_V2_JOIN) return
+            if (seenJoinEventIds.has(ev.id)) return
+            seenJoinEventIds.add(ev.id)
+            if (!verifyEventCached(ev)) return
+            const matchedTag = ev.tags.find((t) => t[0] === 't' && joinTagToServerId.has(t[1]))?.[1]
+            const targetServerId = matchedTag ? joinTagToServerId.get(matchedTag) : undefined
+            if (!targetServerId) return
+
+            void v2JoinEnrollQueueRef.current.enqueue(
+              `v2-enroll:${targetServerId}`,
+              async () => {
+                if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+                const liveSrv = joinedServersRef.current.find((s) => s.id === targetServerId)
+                if (!isV2Server(liveSrv)) return
+                const parsedJoin = await parseV2JoinEnrollmentEvent(ev, {
+                  groupId: liveSrv.id,
+                  epochHistory: getEffectiveEpochHistory(liveSrv),
+                  skipVerify: true,
+                })
+                if (!parsedJoin || cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+                const nowSec = Math.floor(Date.now() / 1000)
+                const state = liveSrv.v2State
+                const joinerPk = parsedJoin.joinerPubkey.toLowerCase()
+                if (state.bannedPubkeys.some((b) => b.toLowerCase() === joinerPk)) return
+                if (state.members.some((m) => m.pubkey.toLowerCase() === joinerPk)) return
+                const inv = state.invites.find((i) => i.id === parsedJoin.inviteId)
+                if (!inv || inv.revokedAt) return
+                if (inv.expiresAt && inv.expiresAt <= nowSec) return
+                if (inv.maxUses && inv.usedBy.length >= inv.maxUses) return
+
+                const myNowPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+                const myPerms = getMemberPermissions(state, myNowPk, nowSec)
+                if (!myPerms.invite && !myPerms.manageRoles) return
+                const myRank = getMemberEffectiveRole(state, myNowPk)?.rank ?? 0
+                const invRole = getRoleById(state, inv.roleId)
+                if (!invRole || invRole.rank >= myRank) return
+
+                await publishV2StateUpdate(
+                  liveSrv.id,
+                  (prev, actorPk, ts) => {
+                    if (prev.bannedPubkeys.some((b) => b.toLowerCase() === joinerPk)) return null
+                    if (prev.members.some((m) => m.pubkey.toLowerCase() === joinerPk)) return null
+                    const curInv = prev.invites.find((i) => i.id === parsedJoin.inviteId)
+                    if (!curInv || curInv.revokedAt) return null
+                    if (curInv.expiresAt && curInv.expiresAt <= ts) return null
+                    if (curInv.maxUses && curInv.usedBy.length >= curInv.maxUses) return null
+
+                    const nextUsedBy = Array.from(new Set([...curInv.usedBy, joinerPk]))
+                    const exhausted = Boolean(curInv.maxUses && nextUsedBy.length >= curInv.maxUses)
+                    const nextInvites: GroupInviteRecord[] = prev.invites.map((i) =>
+                      i.id !== curInv.id
+                        ? i
+                        : {
+                            ...i,
+                            usedBy: nextUsedBy,
+                            ...(exhausted ? { revokedAt: ts, secretB64: undefined } : {}),
+                          }
+                    )
+                    const newMember: GroupMemberRecord = {
+                      pubkey: joinerPk,
+                      roleId: curInv.roleId,
+                      joinedAt: ts,
+                      joinedEpoch: prev.epoch,
+                      addedBy: curInv.createdBy,
+                      ...(parsedJoin.nicknameHint ? { nicknameHint: parsedJoin.nicknameHint } : {}),
+                    }
+                    const auditEntry: GroupAuditEntry = {
+                      id: generateShortIdV2(8),
+                      at: ts,
+                      actorPubkey: actorPk,
+                      action: 'join_invite',
+                      targetPubkey: joinerPk,
+                      detail: curInv.label
+                        ? `Enrolled via invite "${curInv.label}"${exhausted ? ' (invite maxed out, rotated key)' : ''}`
+                        : `Enrolled via invite ${curInv.id}${exhausted ? ' (invite maxed out, rotated key)' : ''}`,
+                    }
+                    return {
+                      rotate: exhausted,
+                      nextState: {
+                        ...prev,
+                        members: [...prev.members, newMember],
+                        invites: nextInvites,
+                        auditLog: [...prev.auditLog, auditEntry],
+                      },
+                    }
+                  },
+                  { silent: true }
+                )
+              },
+              () => undefined
+            )
+          },
+        }
+      )
+      unsubs.push(unsubJoins)
+    }
+
+    return () => {
+      cancelled = true
+      for (const u of unsubs) u()
+    }
+  }, [pool, v2WatchKey, identityManager, recordExtraEpochSecret, getEffectiveEpochHistory, publishV2StateUpdate, pushToast])
+
+  // Proactive auto-rotation check when focusing an E2EE v2 group
+  const activeV2Id = isV2Server(activeServer) ? activeServer.id : ''
+  const activeV2EpochNum = isV2Server(activeServer) ? activeServer.v2State.epoch : 0
+  useEffect(() => {
+    if (!activeV2Id) return
+    maybeAutoRotateV2(activeV2Id)
+  }, [activeV2Id, activeV2EpochNum, maybeAutoRotateV2])
+
   // Live channel messages & reactions subscription for active server + channel
   const activeChannelId = activeChannel?.id ?? ''
   const activeEncKey = activeServer?.encryptionKeyB64 ?? ''
   const activeBannedKey = (activeServer?.bannedPubkeys ?? []).join(',')
+  const activeV2HistoryKey = isV2Server(activeServer)
+    ? `${activeServer.v2State.epoch}:${activeServer.v2State.epochHistory.map((e) => e.epoch).join(',')}`
+    : ''
 
   useEffect(() => {
     let cancelled = false
@@ -935,10 +1856,26 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
     const seenIds = new Set<string>(cached.map((m) => m.id))
     const pendingReactions = new Map<string, PendingServerReaction[]>()
+    const pendingMutations = new Map<string, ParsedV2MessageMutation[]>()
     const since = Math.floor(Date.now() / 1000) - 7 * 24 * 60 * 60
 
     const isVirtual = serverSnapshot.kind === 'virtual'
-    const chanTag = isVirtual ? getVirtualChannelTag(serverSnapshot, chanId) : ''
+    const isV2 = isV2Server(serverSnapshot)
+    const v2ChanTags: string[] = []
+    if (isV2) {
+      const history = getEffectiveEpochHistory(serverSnapshot)
+      const tagSetLocal = new Set<string>()
+      for (const ep of history) {
+        try {
+          tagSetLocal.add(getV2ChannelTag(ep.secretB64, chanId))
+        } catch {
+          // Ignore malformed epoch secret
+        }
+      }
+      v2ChanTags.push(...Array.from(tagSetLocal))
+    }
+    const v2ChanTagSet = new Set(v2ChanTags)
+    const chanTag = isVirtual && !isV2 ? getVirtualChannelTag(serverSnapshot, chanId) : ''
     const groupId = serverSnapshot.groupId || chanId
     const targetRelays = isVirtual
       ? serverSnapshot.relays.length > 0
@@ -949,24 +1886,38 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         : []
 
     if (targetRelays.length === 0) return
+    if (isV2 && v2ChanTags.length === 0) return
 
-    const filters = isVirtual
-      ? [
-          {
-            kinds: [KIND_VIRTUAL_CHAT, KIND_EPHEMERAL_REACTION],
-            '#t': [chanTag],
-            since,
-            limit: 250,
-          },
-        ]
-      : [
-          {
-            kinds: [KIND_NIP29_CHAT, KIND_EPHEMERAL_REACTION, KIND_NIP29_DELETE_EVENT],
-            '#h': [groupId],
-            since,
-            limit: 250,
-          },
-        ]
+    const filters: Filter[] = isV2
+      ? (() => {
+          const out: Filter[] = []
+          for (let i = 0; i < v2ChanTags.length; i += 32) {
+            out.push({
+              kinds: [KIND_GROUP_V2_CHAT, KIND_GROUP_V2_REACTION],
+              '#t': v2ChanTags.slice(i, i + 32),
+              since,
+              limit: 250,
+            })
+          }
+          return out
+        })()
+      : isVirtual
+        ? [
+            {
+              kinds: [KIND_VIRTUAL_CHAT, KIND_EPHEMERAL_REACTION],
+              '#t': [chanTag],
+              since,
+              limit: 250,
+            },
+          ]
+        : [
+            {
+              kinds: [KIND_NIP29_CHAT, KIND_EPHEMERAL_REACTION, KIND_NIP29_DELETE_EVENT],
+              '#h': [groupId],
+              since,
+              limit: 250,
+            },
+          ]
 
     const wipeGen = identityManager.getWipeGeneration()
     const subId = `agnostr-srv-chat-${++serverSubSeqRef.current}`
@@ -983,9 +1934,53 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       activeServerChanKeyRef.current !== targetKey
 
     const matchesChannelTag = (tags: string[][]): boolean =>
-      isVirtual
-        ? tags.some((t) => t[0] === 't' && t[1] === chanTag)
-        : getTagValue(tags, 'h') === groupId
+      isV2
+        ? tags.some((t) => t[0] === 't' && v2ChanTagSet.has(t[1]))
+        : isVirtual
+          ? tags.some((t) => t[0] === 't' && t[1] === chanTag)
+          : getTagValue(tags, 'h') === groupId
+
+    const getLiveV2State = (): SecureGroupStateV2 | null => {
+      const live = joinedServersRef.current.find((s) => s.id === serverSnapshot.id)
+      if (isV2Server(live)) {
+        return {
+          ...live.v2State,
+          epochHistory: getEffectiveEpochHistory(live),
+        }
+      }
+      return isV2 ? { ...serverSnapshot.v2State, epochHistory: getEffectiveEpochHistory(serverSnapshot) } : null
+    }
+
+    const applyV2MutationToList = (
+      prev: ServerMessage[],
+      mutation: ParsedV2MessageMutation,
+      v2State: SecureGroupStateV2
+    ): { next: ServerMessage[] | null; found: boolean } => {
+      const idx = prev.findIndex((m) => m.id === mutation.targetId)
+      if (idx === -1) return { next: null, found: false }
+      const target = prev[idx]
+      if (!canActorMutateMessage(v2State, mutation.actorPubkey, target.pubkey, mutation.op, mutation.at)) {
+        return { next: null, found: true }
+      }
+      if (mutation.op === 'delete') {
+        return { next: prev.filter((m) => m.id !== mutation.targetId), found: true }
+      }
+      if (mutation.text === undefined) return { next: null, found: true }
+      if (target.editedAt && mutation.at < target.editedAt) {
+        return { next: null, found: true }
+      }
+      const next = [...prev]
+      next[idx] = {
+        ...target,
+        content: mutation.text,
+        isEmote: isEmoteContent(mutation.text),
+        mentions: extractMentions(mutation.text),
+        editedAt: mutation.at,
+        editedBy: mutation.actorPubkey,
+        editedByModerator: mutation.actorPubkey.toLowerCase() !== target.pubkey.toLowerCase(),
+      }
+      return { next, found: true }
+    }
 
     const unsub = pool.subscribe(subId, targetRelays, filters, {
       onEose: () => {
@@ -1071,30 +2066,45 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         // Ephemeral reaction (kind 20007) — verify channel tag ownership
         if (ev.kind === KIND_EPHEMERAL_REACTION) {
           if (!matchesChannelTag(ev.tags)) return
+          const applyReactionEvent = (targetEventId: string, emoji: string) => {
+            if (!targetEventId || !emoji || emoji.length > 32) return
+            const parsedReaction: PendingServerReaction = { id: ev.id, targetEventId, pubkey: pk, emoji }
+            updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
+              let found = false
+              let changed = false
+              const next = prev.map((m) => {
+                if (m.id !== targetEventId) return m
+                found = true
+                const updated = applyReaction(m, parsedReaction, ownPubkeysRef.current)
+                if (updated !== m) changed = true
+                return updated
+              })
+              if (!found) {
+                const queue = pendingReactions.get(targetEventId) ?? []
+                if (!queue.some((q) => q.id === ev.id)) {
+                  queue.push(parsedReaction)
+                  pendingReactions.set(targetEventId, queue)
+                }
+                return null
+              }
+              return changed ? next : null
+            })
+          }
+          if (isV2) {
+            const v2State = getLiveV2State()
+            if (!v2State) return
+            void parseV2ReactionEvent(ev, { state: v2State, channelId: chanId }).then((parsed) => {
+              if (!parsed || isStale()) return
+              const perms = getMemberPermissions(v2State, parsed.actorPubkey, parsed.at)
+              if (!perms.react) return
+              applyReactionEvent(parsed.targetId, parsed.emoji)
+            })
+            return
+          }
           const targetEventId = getTagValue(ev.tags, 'e')
           const emoji = (ev.content ?? '').trim()
           if (!targetEventId || !emoji || emoji.length > 16) return
-          const parsedReaction: PendingServerReaction = { id: ev.id, targetEventId, pubkey: pk, emoji }
-          updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
-            let found = false
-            let changed = false
-            const next = prev.map((m) => {
-              if (m.id !== targetEventId) return m
-              found = true
-              const updated = applyReaction(m, parsedReaction, ownPubkeysRef.current)
-              if (updated !== m) changed = true
-              return updated
-            })
-            if (!found) {
-              const queue = pendingReactions.get(targetEventId) ?? []
-              if (!queue.some((q) => q.id === ev.id)) {
-                queue.push(parsedReaction)
-                pendingReactions.set(targetEventId, queue)
-              }
-              return null
-            }
-            return changed ? next : null
-          })
+          applyReactionEvent(targetEventId, emoji)
           return
         }
 
@@ -1115,6 +2125,33 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               }
 
               let hydrated: ServerMessage = parsed
+              const liveV2 = isV2 ? getLiveV2State() : null
+              if (liveV2) {
+                if (liveV2.deletedMessageIds.includes(hydrated.id)) return null
+                const queuedMuts = pendingMutations.get(hydrated.id)
+                if (queuedMuts && queuedMuts.length > 0) {
+                  pendingMutations.delete(hydrated.id)
+                  queuedMuts.sort((a, b) => a.at - b.at)
+                  for (const mut of queuedMuts) {
+                    if (!canActorMutateMessage(liveV2, mut.actorPubkey, hydrated.pubkey, mut.op, mut.at)) {
+                      continue
+                    }
+                    if (mut.op === 'delete') return null
+                    if (mut.op === 'edit' && mut.text !== undefined && mut.at >= (hydrated.editedAt ?? 0)) {
+                      hydrated = {
+                        ...hydrated,
+                        content: mut.text,
+                        isEmote: isEmoteContent(mut.text),
+                        mentions: extractMentions(mut.text),
+                        editedAt: mut.at,
+                        editedBy: mut.actorPubkey,
+                        editedByModerator: mut.actorPubkey.toLowerCase() !== hydrated.pubkey.toLowerCase(),
+                      }
+                    }
+                  }
+                }
+              }
+
               if (hydrated.replyTo && (!hydrated.replyTo.preview || !hydrated.replyTo.nickname)) {
                 const parent = prev.find((m) => m.id === hydrated.replyTo!.id)
                 if (parent) {
@@ -1203,7 +2240,53 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               ? rawMessagesRef.current.find((m) => m.id === id)
               : undefined
 
-          if (isVirtual) {
+          if (isV2) {
+            const v2State = getLiveV2State()
+            if (!v2State) return
+            void (async () => {
+              const mutation = await parseV2MessageMutationEvent(ev, {
+                state: v2State,
+                channelId: chanId,
+                skipVerify: true,
+              })
+              if (mutation) {
+                if (isStale()) return
+                const latestV2 = getLiveV2State() ?? v2State
+                updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
+                  const res = applyV2MutationToList(prev, mutation, latestV2)
+                  if (!res.found) {
+                    const list = pendingMutations.get(mutation.targetId) ?? []
+                    if (!list.some((q) => q.eventId === mutation.eventId)) {
+                      pendingMutations.set(mutation.targetId, [...list, mutation])
+                    }
+                    return null
+                  }
+                  return res.next
+                })
+                return
+              }
+
+              const latestV2 = getLiveV2State() ?? v2State
+              if (isIncomingV2SenderMuted(latestV2, pk, ev.created_at)) return
+              const parsed = await parseV2ChatEvent(ev, {
+                state: latestV2,
+                channelId: chanId,
+                ownPubkeys: ownPubkeysRef.current,
+                findMessageById: findParent,
+              })
+              if (!parsed || isStale()) return
+              const roleBadge = getV2RoleBadge(latestV2, pk)
+              const withBadge: ServerMessage = { ...parsed, roleBadge }
+              if (withBadge.epoch === latestV2.epoch) {
+                const countKey = `${serverSnapshot.id}:${latestV2.epoch}`
+                v2EpochMsgCountRef.current.set(
+                  countKey,
+                  (v2EpochMsgCountRef.current.get(countKey) ?? 0) + 1
+                )
+              }
+              ingest(withBadge)
+            })()
+          } else if (isVirtual) {
             void parseVirtualChatEvent(ev, serverSnapshot, chanId, ownPubkeysRef.current, findParent).then(ingest)
           } else {
             ingest(
@@ -1227,7 +2310,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       unsub()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pool, activeServerKey, activeChannelId, activeEncKey, activeBannedKey, identityManager, presenceTracker, updateServerChannelMessages, incrementServerChannelUnread])
+  }, [pool, activeServerKey, activeChannelId, activeEncKey, activeBannedKey, activeV2HistoryKey, identityManager, presenceTracker, updateServerChannelMessages, incrementServerChannelUnread, getEffectiveEpochHistory])
 
   // Clear active server channel unread & mention badges whenever user focuses that channel
   useEffect(() => {
@@ -1241,7 +2324,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       joinedServers
         .map((s) => {
           const chans = s.channels.map((c) => c.id).sort().join(',')
-          return `${s.id}:${s.kind}:${s.encrypted ? '1' : '0'}:${s.groupId ?? ''}:${s.relayUrl ?? ''}:${chans}`
+          return `${s.id}:${s.kind}:${s.protocolVersion ?? 1}:${s.v2Epoch ?? 0}:${s.encrypted ? '1' : '0'}:${s.groupId ?? ''}:${s.relayUrl ?? ''}:${chans}`
         })
         .sort()
         .join('|'),
@@ -1307,7 +2390,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       })
     }
 
-    // 1. Virtual servers (public + E2EE)
+    // 1. Virtual servers (public + E2EE v1 + E2EE v2)
     const tagToTarget = new Map<string, { server: ServerSummary; channelId: string }>()
     const virtualTags: string[] = []
     const virtualRelaySet = new Set<string>()
@@ -1316,9 +2399,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const srvRelays = srv.relays.length > 0 ? srv.relays : [...CORE_DM_RELAYS]
       for (const r of srvRelays) virtualRelaySet.add(r)
       for (const ch of srv.channels) {
-        const tag = getVirtualChannelTag(srv, ch.id)
-        tagToTarget.set(tag, { server: srv, channelId: ch.id })
-        virtualTags.push(tag)
+        if (isV2Server(srv)) {
+          const epSecret = srv.v2EpochSecretB64
+          if (!epSecret) continue
+          try {
+            const tag = getV2ChannelTag(epSecret, ch.id)
+            tagToTarget.set(tag, { server: srv, channelId: ch.id })
+            virtualTags.push(tag)
+          } catch {
+            // Skip invalid secret
+          }
+        } else {
+          const tag = getVirtualChannelTag(srv, ch.id)
+          tagToTarget.set(tag, { server: srv, channelId: ch.id })
+          virtualTags.push(tag)
+        }
       }
     }
 
@@ -1381,9 +2476,22 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             const latestSrv =
               joinedServersRef.current.find((s) => s.id === matched.server.id) ?? matched.server
             const targetChanId = matched.channelId
-            void parseVirtualChatEvent(ev, latestSrv, targetChanId, ownPubkeysRef.current).then(
-              (parsed) => handleBackgroundServerMessage(latestSrv, targetChanId, parsed)
-            )
+            if (isV2Server(latestSrv)) {
+              const liveState: SecureGroupStateV2 = {
+                ...latestSrv.v2State,
+                epochHistory: getEffectiveEpochHistory(latestSrv),
+              }
+              if (isIncomingV2SenderMuted(liveState, pk, ev.created_at)) return
+              void parseV2ChatEvent(ev, {
+                state: liveState,
+                channelId: targetChanId,
+                ownPubkeys: ownPubkeysRef.current,
+              }).then((parsed) => handleBackgroundServerMessage(latestSrv, targetChanId, parsed))
+            } else {
+              void parseVirtualChatEvent(ev, latestSrv, targetChanId, ownPubkeysRef.current).then(
+                (parsed) => handleBackgroundServerMessage(latestSrv, targetChanId, parsed)
+              )
+            }
           },
         }
       )
@@ -1478,13 +2586,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       for (const t of timers) window.clearTimeout(t)
       for (const u of unsubs) u()
     }
-  }, [pool, bgWatchKey, identityManager, presenceTracker, incrementServerChannelUnread])
+  }, [pool, bgWatchKey, identityManager, presenceTracker, incrementServerChannelUnread, getEffectiveEpochHistory])
 
-  // Apply ban list + blocked list + Trusted Peers Only mode to visible server messages
+  // Apply ban list + tombstones + blocked list + Trusted Peers Only mode to visible server messages
   const { visibleMessages, hiddenByTrustCount } = useMemo(() => {
     const bannedSet = new Set((activeServer?.bannedPubkeys ?? []).map((p) => p.toLowerCase()))
+    const deletedSet = new Set(isV2Server(activeServer) ? activeServer.v2State.deletedMessageIds : [])
     const clean = rawMessages.filter((m) => {
       if (m.isSystem) return true
+      if (deletedSet.has(m.id)) return false
       const pk = m.pubkey.toLowerCase()
       if (bannedSet.has(pk)) return false
       if (m.isBlockedPlaceholder) return blockedSet.has(pk)
@@ -1505,20 +2615,136 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       visibleMessages: filtered,
       hiddenByTrustCount: hidden,
     }
-  }, [rawMessages, activeServer?.bannedPubkeys, blockedSet, settings.strictWhitelistMode, ownPubkeys, trustedSet])
+  }, [rawMessages, activeServer, blockedSet, settings.strictWhitelistMode, ownPubkeys, trustedSet])
 
-  // Role & member roster computation
-  const { myRole, canModerate, members } = useMemo(() => {
+  // Role, permissions & member roster computation
+  const { myRole, myPermissions, myRoleRank, isMutedInActiveServer, canModerate, members } = useMemo(() => {
     if (!activeServer) {
-      return { myRole: 'member' as ServerRole, canModerate: false, members: [] as Nip29Member[] }
+      return {
+        myRole: 'member' as ServerRole,
+        myPermissions: { ...EMPTY_GROUP_PERMISSIONS },
+        myRoleRank: 0,
+        isMutedInActiveServer: false,
+        canModerate: false,
+        members: [] as Nip29Member[],
+      }
     }
     const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    if (isV2Server(activeServer)) {
+      const state = activeServer.v2State
+      const selfAuth = getSelfEffectiveV2Auth(activeServer, myPk, nowSec)
+      const myPerms = selfAuth.permissions
+      const myRank = selfAuth.rank
+      const mutedSelf = selfAuth.isMuted
+      const legacyRole: ServerRole =
+        myPk === state.founderPubkey.toLowerCase()
+          ? 'founder'
+          : myRank >= 800
+            ? 'admin'
+            : myRank >= 500 || myPerms.kickBan || myPerms.deleteMessages || myPerms.muteMembers
+              ? 'mod'
+              : 'member'
+      const modPower =
+        legacyRole !== 'member' ||
+        myPerms.manageMetadata ||
+        myPerms.manageChannels ||
+        myPerms.manageRoles ||
+        myPerms.invite ||
+        myPerms.rotateKeys ||
+        myPerms.editMessages
+
+      const msgNickByPk = new Map<string, string>()
+      for (const m of rawMessages) {
+        if (!m.isSystem && !m.isBlockedPlaceholder && m.nickname) {
+          msgNickByPk.set(m.pubkey.toLowerCase(), m.nickname)
+        }
+      }
+
+      const roster: Nip29Member[] = []
+      const seenPks = new Set<string>()
+      for (const rec of state.members) {
+        const pk = rec.pubkey.toLowerCase()
+        if (seenPks.has(pk)) continue
+        seenPks.add(pk)
+        const roleDef = getMemberEffectiveRole(state, pk)
+        const roleRank = roleDef?.rank ?? 0
+        const memberMuted = isMemberMuted(state, pk, nowSec)
+        const nick =
+          (ownPubkeys.has(pk) ? identityManager.getNickname() : undefined) ||
+          presenceTracker.getNickname(pk) ||
+          msgNickByPk.get(pk) ||
+          rec.nicknameHint ||
+          `anon${pk.slice(-4)}`
+        roster.push({
+          pubkey: pk,
+          npub: encodeNpubSafe(pk),
+          nickname: nick,
+          displayHandle: formatDisplayHandle(nick, pk),
+          roles: roleDef ? [roleDef.id] : ['member'],
+          isAdmin: roleRank >= 500,
+          isFounder: pk === state.founderPubkey.toLowerCase(),
+          isBanned: false,
+          isSelf: ownPubkeys.has(pk),
+          isTrusted: ownPubkeys.has(pk) || trustedSet.has(pk),
+          roleId: roleDef?.id ?? rec.roleId,
+          roleName: roleDef?.name ?? 'Member',
+          roleColor: roleDef?.color ?? '#22E584',
+          roleRank,
+          isMuted: memberMuted,
+          mutedUntil: rec.mutedUntil ?? null,
+          joinedAt: rec.joinedAt,
+        })
+      }
+
+      for (const rawBan of state.bannedPubkeys) {
+        const pk = rawBan.toLowerCase()
+        if (seenPks.has(pk)) continue
+        seenPks.add(pk)
+        const nick = presenceTracker.getNickname(pk) || msgNickByPk.get(pk) || `anon${pk.slice(-4)}`
+        roster.push({
+          pubkey: pk,
+          npub: encodeNpubSafe(pk),
+          nickname: nick,
+          displayHandle: formatDisplayHandle(nick, pk),
+          roles: [],
+          isAdmin: false,
+          isFounder: false,
+          isBanned: true,
+          isSelf: ownPubkeys.has(pk),
+          isTrusted: ownPubkeys.has(pk) || trustedSet.has(pk),
+          roleRank: -1,
+        })
+      }
+
+      roster.sort((a, b) => {
+        if (Boolean(a.isBanned) !== Boolean(b.isBanned)) return a.isBanned ? 1 : -1
+        const ra = a.roleRank ?? 0
+        const rb = b.roleRank ?? 0
+        if (ra !== rb) return rb - ra
+        if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1
+        return a.nickname.localeCompare(b.nickname)
+      })
+
+      return {
+        myRole: legacyRole,
+        myPermissions: myPerms,
+        myRoleRank: myRank,
+        isMutedInActiveServer: mutedSelf,
+        canModerate: modPower,
+        members: roster,
+      }
+    }
+
     const isFounder = Boolean(activeServer.founderPubkey && activeServer.founderPubkey === myPk)
     const isAdmin = Boolean(activeServer.admins?.some((a) => a.pubkey === myPk))
     const isMod = activeServer.moderators.includes(myPk)
 
     const role: ServerRole = isFounder ? 'founder' : isAdmin ? 'admin' : isMod ? 'mod' : 'member'
     const modPower = isFounder || isAdmin || isMod
+    const legacyPerms = buildLegacyPermissions(role, activeServer.kind)
+    const legacyRank = isFounder ? 1000 : isAdmin ? 800 : isMod ? 500 : 100
 
     const memberMap = new Map<string, Nip29Member>()
     const upsert = (pkRaw: string, patch?: Partial<Nip29Member>) => {
@@ -1576,7 +2802,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       return a.nickname.localeCompare(b.nickname)
     })
 
-    return { myRole: role, canModerate: modPower, members: list }
+    return {
+      myRole: role,
+      myPermissions: legacyPerms,
+      myRoleRank: legacyRank,
+      isMutedInActiveServer: false,
+      canModerate: modPower,
+      members: list,
+    }
   }, [activeServer, rawMessages, ownPubkeys, trustedSet, identityManager, presenceTracker])
 
   useLayoutEffect(() => {
@@ -1777,7 +3010,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     [pool, identityManager]
   )
 
-  // Create Instant Virtual Server (Public or E2EE Private)
+  // Create Instant Virtual Server (Public v1 OR E2EE Secure Group v2)
   const createVirtualServer = useCallback(
     async (input: CreateVirtualServerInput): Promise<ServerSummary | null> => {
       const name = input.name.trim().slice(0, 48)
@@ -1788,7 +3021,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       setCreating(true)
       try {
-        const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        const master = identityManager.getMasterKeyMaterial()
+        const masterPk = master.pubkey.toLowerCase()
         const serverId = generateServerId()
         const rawChannels = (input.channels && input.channels.length > 0 ? input.channels : ['general', 'random'])
           .map((c) => slugifyChannelName(c))
@@ -1796,15 +3030,126 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const uniqueSlugs = Array.from(new Set(rawChannels.length > 0 ? rawChannels : ['general']))
         const channels: ServerChannel[] = uniqueSlugs.map((slug) => ({ id: slug, name: slug }))
 
+        if (input.encrypted) {
+          const nowSec = Math.floor(Date.now() / 1000)
+          const { state: baseGenesis, epochSecretB64, epochSecretBytes } = createGenesisGroupStateV2({
+            id: serverId,
+            name,
+            description: input.description?.trim().slice(0, 200) ?? '',
+            icon: input.icon,
+            accentColor: input.accentColor || SERVER_ACCENT_SWATCHES[0],
+            founderPubkey: masterPk,
+            channels,
+            relays: [...CORE_DM_RELAYS],
+            founderNicknameHint: identityManager.getNickname(),
+            nowSec,
+          })
+
+          // Create 1 default active revocable invite at Genesis Epoch 1 so synchronous
+          // `buildInviteLink(serverId)` works immediately and can be revoked/rotated anytime.
+          const defaultInvite: GroupInviteRecord = {
+            id: generateShortIdV2(8),
+            label: 'Default invite',
+            roleId: 'member',
+            createdBy: masterPk,
+            createdAt: nowSec,
+            expiresAt: null,
+            maxUses: null,
+            usedBy: [],
+            revokedAt: null,
+            secretB64: generateInviteSecretV2().secretB64,
+          }
+          const genesisState: SecureGroupStateV2 = {
+            ...baseGenesis,
+            invites: [defaultInvite],
+          }
+
+          const uploadServers = blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
+          const pkg = await buildV2EpochBundlePackage({
+            state: genesisState,
+            epochSecretBytes,
+            authorPubkey: masterPk,
+            blossomServers: uploadServers,
+            signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
+            nowSec,
+          })
+          const targetRelays = genesisState.relays
+          for (const shardTmpl of pkg.shardTemplates) {
+            const signedShard = await identityManager.signEventWithMaterial(shardTmpl, master)
+            await pool.publish(targetRelays, signedShard, 4500)
+          }
+          const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
+          const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
+          const ok = pubRes.acceptedRelays.length > 0
+
+          const server: ServerSummary = {
+            id: serverId,
+            kind: 'virtual',
+            protocolVersion: 2,
+            name: genesisState.name,
+            description: genesisState.description,
+            icon: genesisState.icon,
+            accentColor: genesisState.accentColor,
+            encrypted: true,
+            founderPubkey: masterPk,
+            relays: targetRelays,
+            channels,
+            moderators: [],
+            bannedPubkeys: [],
+            members: [masterPk],
+            rev: genesisState.rev,
+            joinedAt: Date.now(),
+            lastActiveChannelId: channels[0].id,
+            unreadCount: 0,
+            mentionCount: 0,
+            v2Epoch: 1,
+            v2EpochStartedAt: nowSec,
+            v2EpochSecretB64: epochSecretB64,
+            v2State: genesisState,
+            v2ActiveEpochEventId: signedEpoch.id,
+          }
+
+          v2CanonicalMetaRef.current.set(server.id, {
+            eventId: signedEpoch.id,
+            createdAt: signedEpoch.created_at,
+            authorPubkey: masterPk,
+            epoch: 1,
+            rev: 1,
+          })
+          v2LastIssuedSecRef.current.set(server.id, signedEpoch.created_at)
+          recordExtraEpochSecret(server.id, {
+            epoch: 1,
+            secretB64: epochSecretB64,
+            startedAt: nowSec,
+          })
+
+          setJoinedServers((prev) => {
+            const nextList = [server, ...prev.filter((s) => s.id !== server.id)]
+            joinedServersRef.current = nextList
+            return nextList
+          })
+          setActiveView({ type: 'server', serverId: server.id, channelId: channels[0].id })
+
+          pushToast(
+            ok ? 'success' : 'warning',
+            `E2EE Secure Group "${server.name}" created`,
+            ok
+              ? 'Epoch #1 encrypted bundle published. Share an invite link to add members.'
+              : 'Saved locally; Epoch #1 will sync when relays reconnect.'
+          )
+          return server
+        }
+
         const server: ServerSummary = {
           id: serverId,
           kind: 'virtual',
+          protocolVersion: 1,
           name,
           description: input.description?.trim().slice(0, 200) ?? '',
           icon: getGroupSpecifier(name, input.icon),
           accentColor: input.accentColor || SERVER_ACCENT_SWATCHES[0],
-          encrypted: Boolean(input.encrypted),
-          encryptionKeyB64: input.encrypted ? generateServerKeyB64() : undefined,
+          encrypted: false,
+          encryptionKeyB64: undefined,
           founderPubkey: masterPk,
           relays: [...CORE_DM_RELAYS],
           channels,
@@ -1823,7 +3168,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
         pushToast(
           ok ? 'success' : 'warning',
-          `${server.encrypted ? 'E2EE ' : ''}Group "${server.name}" created`,
+          `Group "${server.name}" created`,
           ok
             ? `Manifest published across core relays. Share your invite link to add members.`
             : 'Saved locally; manifest will sync when relays reconnect.'
@@ -1836,7 +3181,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         setCreating(false)
       }
     },
-    [pool, identityManager, publishVirtualManifest, setActiveView, pushToast]
+    [pool, identityManager, blossomServers, publishVirtualManifest, recordExtraEpochSecret, setActiveView, pushToast]
   )
 
   // Create real NIP-29 relay-moderated group (kind 9007 -> kind 9002)
@@ -2001,12 +3346,300 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const buildInviteLink = useCallback((serverId: string) => {
     const server = joinedServersRef.current.find((s) => s.id === serverId)
     if (!server) return null
+    if (isV2Server(server)) {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const activeInvites = server.v2State.invites.filter(
+        (inv) =>
+          !inv.revokedAt &&
+          Boolean(inv.secretB64) &&
+          (!inv.expiresAt || inv.expiresAt > nowSec) &&
+          (!inv.maxUses || inv.usedBy.length < inv.maxUses)
+      )
+      const latest = activeInvites[activeInvites.length - 1]
+      if (!latest) return null
+      try {
+        return encodeV2InviteLink(
+          server.id,
+          server.founderPubkey,
+          server.relays,
+          latest,
+          server.name
+        )
+      } catch {
+        return null
+      }
+    }
     const myPk = identityManager.getMasterKeyMaterial().pubkey
     return encodeServerInvite(server, myPk)
   }, [identityManager])
 
   const joinFromInvite = useCallback(
     async (invite: ServerInvite): Promise<ServerSummary | null> => {
+      if (invite.v === 2) {
+        if (!pool) {
+          pushToast('warning', 'Relay pool unavailable', 'Wait for relay connection and try again.')
+          return null
+        }
+        const founderPk = invite.founderPubkey?.trim().toLowerCase() ?? ''
+        if (!founderPk || !invite.inviteId || !invite.inviteSecret) {
+          pushToast('warning', 'Invalid v2 group invite', 'This invite link is incomplete or corrupted.')
+          return null
+        }
+
+        const relays = Array.from(
+          new Set([...(invite.v2Relays ?? invite.relays ?? []), ...CORE_DM_RELAYS])
+        ).slice(0, 10)
+        const stateTag = getV2StateTag(invite.id, founderPk)
+
+        const fetchedEvents = await new Promise<NostrEvent[]>((resolve) => {
+          const collected = new Map<string, NostrEvent>()
+          let done = false
+          const finish = () => {
+            if (done) return
+            done = true
+            window.clearTimeout(timer)
+            unsub()
+            resolve(Array.from(collected.values()))
+          }
+          const timer = window.setTimeout(finish, 4500)
+          const unsub = pool.subscribe(
+            `agnostr-v2-joinfetch-${++serverSubSeqRef.current}`,
+            relays,
+            [{ kinds: [KIND_GROUP_V2_EPOCH], '#t': [stateTag], limit: 30 }],
+            {
+              onEvent: (ev) => {
+                if (ev.kind === KIND_GROUP_V2_EPOCH && verifyEventCached(ev)) {
+                  collected.set(ev.id, ev)
+                }
+              },
+              onEose: finish,
+            }
+          )
+        })
+
+        const parsedBundles = fetchedEvents
+          .map((ev) => parseV2EpochBundleEvent(ev, invite.id, { skipVerify: true }))
+          .filter((b): b is NonNullable<typeof b> => b !== null)
+
+        if (parsedBundles.length === 0) {
+          pushToast(
+            'error',
+            'Could not find group on relays',
+            'No encrypted epoch bundle was returned for this invite yet. Check your relay connection.'
+          )
+          return null
+        }
+
+        // If any candidate bundle uses Nostr keybox shards, fetch shards for those epochs
+        const shardEpochs = Array.from(
+          new Set(
+            parsedBundles
+              .filter((b) => b.envelope.shardCount && b.envelope.shardCount > 0)
+              .map((b) => b.envelope.epoch)
+          )
+        )
+        let shardEvents: NostrEvent[] = []
+        if (shardEpochs.length > 0) {
+          const sTags = shardEpochs.map((ep) => getV2ShardTag(invite.id, founderPk, ep))
+          shardEvents = await new Promise<NostrEvent[]>((resolve) => {
+            const collected = new Map<string, NostrEvent>()
+            let done = false
+            const finish = () => {
+              if (done) return
+              done = true
+              window.clearTimeout(timer)
+              unsub()
+              resolve(Array.from(collected.values()))
+            }
+            const timer = window.setTimeout(finish, 3500)
+            const unsub = pool.subscribe(
+              `agnostr-v2-shardfetch-${++serverSubSeqRef.current}`,
+              relays,
+              [{ kinds: [KIND_GROUP_V2_SHARD], '#t': sTags, limit: 120 }],
+              {
+                onEvent: (ev) => {
+                  if (ev.kind === KIND_GROUP_V2_SHARD && verifyEventCached(ev)) {
+                    collected.set(ev.id, ev)
+                  }
+                },
+                onEose: finish,
+              }
+            )
+          })
+        }
+
+        const master = identityManager.getMasterKeyMaterial()
+        const masterPk = master.pubkey.toLowerCase()
+
+        const unlockedCandidates: Array<{
+          meta: EpochCandidateMeta
+          state: SecureGroupStateV2
+          epochSecretBytes: Uint8Array
+          epochSecretB64: string
+        }> = []
+
+        for (const bundle of parsedBundles) {
+          const payload = await resolveEpochBundlePayload({
+            parsedBundle: bundle,
+            shardEvents,
+          })
+          if (!payload) continue
+
+          let secretBytes: Uint8Array | null = null
+          if (master.secretKey) {
+            secretBytes = await unlockEpochForMember({
+              groupId: invite.id,
+              epoch: bundle.envelope.epoch,
+              ephPk: bundle.envelope.ephPk,
+              slots: payload.slots,
+              memberSecretKey: master.secretKey,
+            })
+          }
+          if (!secretBytes) {
+            secretBytes = await unlockEpochForInvite({
+              groupId: invite.id,
+              epoch: bundle.envelope.epoch,
+              slots: payload.slots,
+              inviteId: invite.inviteId,
+              inviteSecretB64: invite.inviteSecret,
+            })
+          }
+          if (!secretBytes) continue
+
+          const decState = await decryptStateV2(
+            secretBytes,
+            invite.id,
+            bundle.envelope.epoch,
+            bundle.envelope.rev,
+            payload.stateCiphertext
+          )
+          if (!decState || decState.founderPubkey.toLowerCase() !== founderPk) continue
+
+          unlockedCandidates.push({
+            meta: {
+              eventId: bundle.event.id,
+              createdAt: bundle.event.created_at,
+              authorPubkey: bundle.authorPubkey,
+              epoch: decState.epoch,
+              rev: decState.rev,
+            },
+            state: decState,
+            epochSecretBytes: secretBytes,
+            epochSecretB64: base64UrlEncodeV2(secretBytes),
+          })
+        }
+
+        if (unlockedCandidates.length === 0) {
+          pushToast(
+            'error',
+            'Invite link expired or revoked',
+            'This invite could not unlock the latest group epoch key.'
+          )
+          return null
+        }
+
+        unlockedCandidates.sort((a, b) => compareEpochCandidates(a.meta, b.meta, a.state))
+        const winner = unlockedCandidates[0]
+        const state = winner.state
+
+        if (state.bannedPubkeys.some((p) => p.toLowerCase() === masterPk)) {
+          pushToast('error', 'Access denied', 'Your key is banned from this group.')
+          return null
+        }
+
+        const alreadyMember = state.members.some((m) => m.pubkey.toLowerCase() === masterPk)
+        const nowSec = Math.floor(Date.now() / 1000)
+        if (!alreadyMember) {
+          const invRec = state.invites.find((i) => i.id === invite.inviteId)
+          if (
+            !invRec ||
+            invRec.revokedAt ||
+            (invRec.expiresAt && invRec.expiresAt <= nowSec) ||
+            (invRec.maxUses && invRec.usedBy.length >= invRec.maxUses)
+          ) {
+            pushToast(
+              'error',
+              'Invite link is no longer active',
+              'Ask a group admin for a fresh invite link.'
+            )
+            return null
+          }
+        }
+
+        const existing = joinedServersRef.current.find((s) => s.id === state.id)
+        const baseSummary: ServerSummary = existing ?? {
+          id: state.id,
+          kind: 'virtual',
+          protocolVersion: 2,
+          name: state.name,
+          description: state.description,
+          icon: state.icon,
+          picture: state.picture,
+          accentColor: state.accentColor,
+          encrypted: true,
+          founderPubkey: founderPk,
+          relays: state.relays.length > 0 ? state.relays : relays,
+          channels: state.channels,
+          moderators: [],
+          bannedPubkeys: state.bannedPubkeys,
+          rev: state.rev,
+          joinedAt: Date.now(),
+          lastActiveChannelId: state.channels[0]?.id ?? 'general',
+          unreadCount: 0,
+          mentionCount: 0,
+        }
+
+        const server: V2ServerSummary = {
+          ...summaryFromV2State(baseSummary, state, winner.meta.eventId, masterPk),
+          v2PendingInviteSecret: alreadyMember
+            ? undefined
+            : { inviteId: invite.inviteId, secretB64: invite.inviteSecret },
+        }
+
+        v2CanonicalMetaRef.current.set(server.id, winner.meta)
+        for (const cand of unlockedCandidates) {
+          recordExtraEpochSecret(server.id, {
+            epoch: cand.state.epoch,
+            secretB64: cand.epochSecretB64,
+            startedAt: cand.state.epochStartedAt,
+          })
+        }
+
+        setJoinedServers((prev) => {
+          const nextList = [server, ...prev.filter((s) => s.id !== server.id)]
+          joinedServersRef.current = nextList
+          return nextList
+        })
+        setActiveView({ type: 'server', serverId: server.id, channelId: server.lastActiveChannelId })
+        clearPendingInvite()
+
+        // Publish encrypted signed Join Enrollment so any online/returning admin enrolls our pubkey into the member lockbox
+        if (!alreadyMember) {
+          try {
+            const joinTmpl = await buildV2JoinEnrollmentTemplate({
+              groupId: state.id,
+              founderPubkey: founderPk,
+              epoch: state.epoch,
+              epochSecretBytes: winner.epochSecretBytes,
+              inviteId: invite.inviteId,
+              nicknameHint: identityManager.getNickname(),
+              nowSec,
+            })
+            const signedJoin = await identityManager.signEventWithMaterial(joinTmpl, master)
+            await pool.publish(server.relays, signedJoin, 4500)
+          } catch {
+            // Joiner still has instant full read/write access via invite lockbox until retry
+          }
+        }
+
+        pushToast(
+          'success',
+          `Joined E2EE Secure Group "${server.name}"`,
+          `Unlocked Epoch #${state.epoch} (${state.members.length} members).`
+        )
+        return server
+      }
+
       if (invite.kind === 'nip29') {
         if (!invite.relayUrl) {
           pushToast('warning', 'Invalid NIP-29 invite', 'Missing relay URL.')
@@ -2085,7 +3718,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       )
       return server
     },
-    [joinNip29Group, setActiveView, clearPendingInvite, pushToast]
+    [pool, identityManager, recordExtraEpochSecret, joinNip29Group, setActiveView, clearPendingInvite, pushToast]
   )
 
   const sendInviteViaDm = useCallback(
@@ -2222,9 +3855,22 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 .filter((m) => !m.isSystem && !isUnconfirmed(m))
                 .map((m) => m.id)
 
-        const tmpl = isVirtual
-          ? await buildVirtualChatTemplate({
-              server,
+        const liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? server
+        const isV2 = isV2Server(liveServer)
+        const v2EpochUsed = isV2 ? (liveServer.v2Epoch ?? liveServer.v2State.epoch) : undefined
+        const v2SecretUsed = isV2
+          ? (liveServer.v2EpochSecretB64 ??
+              liveServer.v2State.epochHistory.find((e) => e.epoch === v2EpochUsed)?.secretB64)
+          : undefined
+        if (isV2 && !v2SecretUsed) {
+          throw new Error('Missing v2 group epoch encryption key.')
+        }
+
+        const tmpl = isV2
+          ? await buildV2ChatTemplate({
+              groupId: liveServer.id,
+              epoch: v2EpochUsed!,
+              epochSecretB64: v2SecretUsed!,
               channelId: chanId,
               content: body,
               nickname: nick,
@@ -2232,19 +3878,30 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               voiceMemo: voiceAttachment,
               imageAttachment,
               torrentAttachment,
-              lightningAddress: lightningAddr,
             })
-          : buildNip29ChatTemplate({
-              groupId: server.groupId || chanId,
-              content: body,
-              nickname: nick,
-              previousIds,
-              replyTo: replyTarget,
-              voiceMemo: voiceAttachment,
-              imageAttachment,
-              torrentAttachment,
-              lightningAddress: lightningAddr,
-            })
+          : isVirtual
+            ? await buildVirtualChatTemplate({
+                server: liveServer,
+                channelId: chanId,
+                content: body,
+                nickname: nick,
+                replyTo: replyTarget,
+                voiceMemo: voiceAttachment,
+                imageAttachment,
+                torrentAttachment,
+                lightningAddress: lightningAddr,
+              })
+            : buildNip29ChatTemplate({
+                groupId: liveServer.groupId || chanId,
+                content: body,
+                nickname: nick,
+                previousIds,
+                replyTo: replyTarget,
+                voiceMemo: voiceAttachment,
+                imageAttachment,
+                torrentAttachment,
+                lightningAddress: lightningAddr,
+              })
 
         if (isVirtual && powEnabled && powTargetBits > 0 && masterPk) {
           const nonceTag = await mineNip13NonceTag(tmpl, masterPk, powTargetBits, 450)
@@ -2296,6 +3953,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               }
             : undefined,
           deliveryStatus: 'sending',
+          ...(isV2
+            ? {
+                epoch: v2EpochUsed,
+                roleBadge: getV2RoleBadge(liveServer.v2State, signedPk),
+              }
+            : {}),
         }
         updateServerChannelMessages(
           server.id,
@@ -2426,6 +4089,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               })
             }
           }
+          if (isV2 && v2EpochUsed !== undefined) {
+            const countKey = `${server.id}:${v2EpochUsed}`
+            v2EpochMsgCountRef.current.set(
+              countKey,
+              (v2EpochMsgCountRef.current.get(countKey) ?? 0) + 1
+            )
+            maybeAutoRotateV2(server.id)
+          }
           },
         })
       } catch (err) {
@@ -2467,7 +4138,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         return false
       }
     },
-    [pool, identityManager, updateServerChannelMessages, removeUnconfirmedServerMessage, adjustInFlightSend, pushToast]
+    [pool, identityManager, updateServerChannelMessages, removeUnconfirmedServerMessage, adjustInFlightSend, maybeAutoRotateV2, pushToast]
   )
 
   const sendMessage = useCallback(
@@ -2479,6 +4150,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const server = activeServer
       const channel = activeChannel
       if (!server || !channel || !pool || !text) return false
+
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (isV2Server(server)) {
+        const auth = getSelfEffectiveV2Auth(server, masterPk)
+        if (auth.isMuted || !auth.permissions.sendMessages) {
+          pushToast(
+            'warning',
+            auth.isMuted ? 'You are muted in this group' : 'Permission required',
+            auth.isMuted
+              ? 'You cannot send messages while muted.'
+              : 'Your role does not have permission to send messages here.'
+          )
+          return false
+        }
+      }
 
       const chanId = channel.id
       const targetKey = makeServerChanKey(server.id, chanId)
@@ -2501,7 +4187,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
 
       const nick = identityManager.getNickname()
-      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const wipeGen = identityManager.getWipeGeneration()
       const powEnabled = settings.powEnabled
       const powTargetBits = settings.powTargetBits
@@ -2586,6 +4271,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       updateServerChannelMessages,
       adjustInFlightSend,
       publishServerMessageDirect,
+      pushToast,
     ]
   )
 
@@ -2598,6 +4284,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const server = activeServer
       const channel = activeChannel
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (isV2Server(server)) {
+        const auth = getSelfEffectiveV2Auth(server, masterPk)
+        if (auth.isMuted || !auth.permissions.sendMessages) {
+          revokeVoicePreviewUrl(recorded)
+          pushToast(
+            'warning',
+            auth.isMuted ? 'You are muted in this group' : 'Permission required',
+            auth.isMuted
+              ? 'You cannot send voice memos while muted.'
+              : 'Your role does not have permission to send messages here.'
+          )
+          return false
+        }
+      }
       const chanId = channel.id
       const isVirtual = server.kind === 'virtual'
       const targetRelays = isVirtual
@@ -2622,7 +4323,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const cleanMime = cleanMimeType(recorded.mime)
       const cleanCaption = caption?.trim() ?? ''
       const nick = identityManager.getNickname()
-      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const wipeGen = identityManager.getWipeGeneration()
       const powEnabled = settings.powEnabled
       const powTargetBits = settings.powTargetBits
@@ -2906,6 +4606,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const server = activeServer
       const channel = activeChannel
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (isV2Server(server)) {
+        const auth = getSelfEffectiveV2Auth(server, masterPk)
+        if (auth.isMuted || !auth.permissions.sendMessages) {
+          revokeImagePreviewUrl(image)
+          pushToast(
+            'warning',
+            auth.isMuted ? 'You are muted in this group' : 'Permission required',
+            auth.isMuted
+              ? 'You cannot send images while muted.'
+              : 'Your role does not have permission to send messages here.'
+          )
+          return false
+        }
+      }
       const chanId = channel.id
       const targetKey = makeServerChanKey(server.id, chanId)
       const replyTarget = replyingToRef.current
@@ -2917,7 +4632,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const cleanMime = cleanMimeType(image.mime, 'image/webp')
       const cleanCaption = caption?.trim() ?? ''
       const nick = identityManager.getNickname()
-      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const wipeGen = identityManager.getWipeGeneration()
       const powEnabled = settings.powEnabled
       const powTargetBits = settings.powTargetBits
@@ -3042,6 +4756,20 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const server = activeServer
       const channel = activeChannel
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (isV2Server(server)) {
+        const auth = getSelfEffectiveV2Auth(server, masterPk)
+        if (auth.isMuted || !auth.permissions.sendMessages) {
+          pushToast(
+            'warning',
+            auth.isMuted ? 'You are muted in this group' : 'Permission required',
+            auth.isMuted
+              ? 'You cannot share files while muted.'
+              : 'Your role does not have permission to send messages here.'
+          )
+          return false
+        }
+      }
       const chanId = channel.id
       const targetKey = makeServerChanKey(server.id, chanId)
       const replyTarget = replyingToRef.current
@@ -3052,7 +4780,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const cleanCaption = caption?.trim() ?? ''
       const nick = identityManager.getNickname()
-      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const wipeGen = identityManager.getWipeGeneration()
       const powEnabled = settings.powEnabled
       const powTargetBits = settings.powTargetBits
@@ -3135,20 +4862,42 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           : []
       if (targetRelays.length === 0) return
 
-      const tmpl = isVirtual
-        ? buildVirtualReactionTemplate({
-            server,
-            channelId: chanId,
-            targetEventId: message.id,
-            targetPubkey: message.pubkey,
-            emoji: cleanEmoji,
-          })
-        : buildNip29ReactionTemplate({
-            groupId: server.groupId || chanId,
-            targetEventId: message.id,
-            targetPubkey: message.pubkey,
-            emoji: cleanEmoji,
-          })
+      let tmpl
+      if (isV2Server(server)) {
+        const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        const auth = getSelfEffectiveV2Auth(server, myPk)
+        if (auth.isMuted || !auth.permissions.react) {
+          pushToast('warning', 'Cannot react', 'Your role cannot add reactions in this group.')
+          return
+        }
+        const targetEpoch = message.epoch ?? server.v2Epoch ?? server.v2State.epoch
+        const epEntry = getEffectiveEpochHistory(server).find((e) => e.epoch === targetEpoch)
+        const epSecret = epEntry?.secretB64 ?? server.v2EpochSecretB64
+        if (!epSecret) return
+        tmpl = await buildV2ReactionTemplate({
+          groupId: server.id,
+          epoch: epEntry?.epoch ?? targetEpoch,
+          epochSecretB64: epSecret,
+          channelId: chanId,
+          targetId: message.id,
+          emoji: cleanEmoji,
+        })
+      } else {
+        tmpl = isVirtual
+          ? buildVirtualReactionTemplate({
+              server,
+              channelId: chanId,
+              targetEventId: message.id,
+              targetPubkey: message.pubkey,
+              emoji: cleanEmoji,
+            })
+          : buildNip29ReactionTemplate({
+              groupId: server.groupId || chanId,
+              targetEventId: message.id,
+              targetPubkey: message.pubkey,
+              emoji: cleanEmoji,
+            })
+      }
 
       try {
         const signed = await identityManager.signEvent(tmpl)
@@ -3177,11 +4926,156 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         pushToast('error', 'Reaction failed', err instanceof Error ? err.message : 'Unable to react')
       }
     },
-    [activeServer, activeChannel, pool, identityManager, updateServerChannelMessages, pushToast]
+    [activeServer, activeChannel, pool, identityManager, getEffectiveEpochHistory, updateServerChannelMessages, pushToast]
   )
 
   const canDeleteMessages = Boolean(
-    activeServer && activeServer.kind === 'nip29' && canModerate && activeServer.relayUrl
+    activeServer &&
+      ((activeServer.kind === 'nip29' && canModerate && activeServer.relayUrl) ||
+        (isV2Server(activeServer) && myPermissions.deleteMessages))
+  )
+
+  const canEditMessage = useCallback(
+    (message: ServerMessage): boolean => {
+      if (!message || message.isSystem || message.isBlockedPlaceholder || isUnconfirmed(message)) {
+        return false
+      }
+      const server =
+        joinedServersRef.current.find((s) => s.id === message.serverId) ?? activeServer
+      if (!isV2Server(server)) return false
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const selfAuth = getSelfEffectiveV2Auth(server, myPk)
+      if (message.pubkey.toLowerCase() === myPk) {
+        return !selfAuth.isMuted
+      }
+      return canActorMutateMessage(server.v2State, myPk, message.pubkey, 'edit')
+    },
+    [activeServer, identityManager]
+  )
+
+  const canDeleteMessage = useCallback(
+    (message: ServerMessage): boolean => {
+      if (!message || message.isSystem || message.isBlockedPlaceholder || isUnconfirmed(message)) {
+        return false
+      }
+      const server =
+        joinedServersRef.current.find((s) => s.id === message.serverId) ?? activeServer
+      if (!server) return false
+      if (isV2Server(server)) {
+        const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        const selfAuth = getSelfEffectiveV2Auth(server, myPk)
+        if (message.pubkey.toLowerCase() === myPk) {
+          return !selfAuth.isMuted
+        }
+        return canActorMutateMessage(server.v2State, myPk, message.pubkey, 'delete')
+      }
+      return Boolean(server.kind === 'nip29' && canModerate && server.relayUrl)
+    },
+    [activeServer, canModerate, identityManager]
+  )
+
+  const editMessage = useCallback(
+    async (message: ServerMessage, newContent: string): Promise<boolean> => {
+      if (!pool) return false
+      const trimmed = newContent.trim().slice(0, 8000)
+      if (!trimmed) return false
+      const server =
+        joinedServersRef.current.find((s) => s.id === message.serverId) ?? activeServer
+      const chanId = message.channelId || activeChannel?.id
+      if (!isV2Server(server) || !chanId) return false
+      if (!canEditMessage(message)) {
+        pushToast('warning', 'Cannot edit message', 'You do not have permission to edit this message.')
+        return false
+      }
+
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const nowSec = Math.floor(Date.now() / 1000)
+      const targetEpoch = message.epoch ?? server.v2Epoch ?? server.v2State.epoch
+      const epEntry = getEffectiveEpochHistory(server).find((e) => e.epoch === targetEpoch)
+      const epSecret = epEntry?.secretB64 ?? server.v2EpochSecretB64
+      if (!epSecret) return false
+
+      try {
+        const tmpl = await buildV2EditMessageTemplate({
+          groupId: server.id,
+          epoch: epEntry?.epoch ?? targetEpoch,
+          epochSecretB64: epSecret,
+          channelId: chanId,
+          targetId: message.id,
+          text: trimmed,
+          nowSec,
+        })
+        const signed = await identityManager.signEvent(tmpl)
+        const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
+        await pool.publish(targetRelays, signed, 4500)
+
+        const isModEdit = message.pubkey.toLowerCase() !== myPk
+        updateServerChannelMessages(
+          server.id,
+          chanId,
+          (prev) => {
+            let changed = false
+            const next = prev.map((m) => {
+              if (m.id !== message.id) return m
+              changed = true
+              return {
+                ...m,
+                content: trimmed,
+                isEmote: isEmoteContent(trimmed),
+                mentions: extractMentions(trimmed),
+                editedAt: nowSec,
+                editedBy: myPk,
+                editedByModerator: isModEdit,
+              }
+            })
+            return changed ? next : null
+          },
+          { allowBackgroundPersist: true }
+        )
+
+        if (isModEdit && getMemberPermissions(server.v2State, myPk, nowSec).editMessages) {
+          await publishV2StateUpdate(
+            server.id,
+            (prev, actorPk, ts) => ({
+              nextState: {
+                ...prev,
+                messageEdits: capMessageEdits({
+                  ...(prev.messageEdits ?? {}),
+                  [message.id]: { text: trimmed, editedAt: ts, editedBy: actorPk },
+                }),
+                auditLog: [
+                  ...prev.auditLog,
+                  {
+                    id: generateShortIdV2(8),
+                    at: ts,
+                    actorPubkey: actorPk,
+                    action: 'edit_message',
+                    targetPubkey: message.pubkey.toLowerCase(),
+                    detail: `Edited message in #${chanId}`,
+                  },
+                ],
+              },
+            }),
+            { silent: true }
+          )
+        }
+        return true
+      } catch (err) {
+        pushToast('error', 'Failed to edit message', err instanceof Error ? err.message : 'Encryption error')
+        return false
+      }
+    },
+    [
+      activeServer,
+      activeChannel,
+      pool,
+      canEditMessage,
+      identityManager,
+      getEffectiveEpochHistory,
+      updateServerChannelMessages,
+      publishV2StateUpdate,
+      pushToast,
+    ]
   )
 
   const deleteMessage = useCallback(
@@ -3191,6 +5085,75 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         joinedServersRef.current.find((s) => s.id === message.serverId) ?? activeServer
       const chanId = message.channelId || activeChannel?.id
       if (!server || !chanId) return false
+
+      if (isV2Server(server)) {
+        if (!canDeleteMessage(message)) {
+          pushToast('warning', 'Cannot delete message', 'You do not have permission to delete this message.')
+          return false
+        }
+        const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        const nowSec = Math.floor(Date.now() / 1000)
+        const targetEpoch = message.epoch ?? server.v2Epoch ?? server.v2State.epoch
+        const epEntry = getEffectiveEpochHistory(server).find((e) => e.epoch === targetEpoch)
+        const epSecret = epEntry?.secretB64 ?? server.v2EpochSecretB64
+        if (!epSecret) return false
+
+        try {
+          const tmpl = await buildV2DeleteMessageTemplate({
+            groupId: server.id,
+            epoch: epEntry?.epoch ?? targetEpoch,
+            epochSecretB64: epSecret,
+            channelId: chanId,
+            targetId: message.id,
+            nowSec,
+          })
+          const signed = await identityManager.signEvent(tmpl)
+          const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
+          await pool.publish(targetRelays, signed, 4500)
+
+          updateServerChannelMessages(
+            server.id,
+            chanId,
+            (prev) => {
+              const next = prev.filter((m) => m.id !== message.id)
+              return next.length === prev.length ? null : next
+            },
+            { allowBackgroundPersist: true }
+          )
+
+          if (getMemberPermissions(server.v2State, myPk, nowSec).deleteMessages) {
+            const isModDel = message.pubkey.toLowerCase() !== myPk
+            await publishV2StateUpdate(
+              server.id,
+              (prev, actorPk, ts) => ({
+                nextState: {
+                  ...prev,
+                  deletedMessageIds: Array.from(new Set([...prev.deletedMessageIds, message.id])).slice(
+                    -MAX_V2_DELETED_IDS
+                  ),
+                  auditLog: [
+                    ...prev.auditLog,
+                    {
+                      id: generateShortIdV2(8),
+                      at: ts,
+                      actorPubkey: actorPk,
+                      action: 'delete_message',
+                      targetPubkey: isModDel ? message.pubkey.toLowerCase() : undefined,
+                      detail: `Deleted message in #${chanId}`,
+                    },
+                  ],
+                },
+              }),
+              { silent: true }
+            )
+          }
+          return true
+        } catch (err) {
+          pushToast('error', 'Failed to delete message', err instanceof Error ? err.message : 'Encryption error')
+          return false
+        }
+      }
+
       if (server.kind !== 'nip29' || !canModerate || !server.relayUrl) {
         return false
       }
@@ -3223,8 +5186,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       activeChannel,
       pool,
       canModerate,
+      canDeleteMessage,
       identityManager,
+      getEffectiveEpochHistory,
       updateServerChannelMessages,
+      publishV2StateUpdate,
       pushToast,
     ]
   )
@@ -3287,6 +5253,42 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         } else {
           return false
         }
+      }
+
+      if (isV2Server(target)) {
+        const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+        if (!getMemberPermissions(target.v2State, masterPk).manageMetadata) {
+          pushToast('warning', 'Permission required', 'Your role cannot edit group metadata.')
+          return false
+        }
+        const res = await publishV2StateUpdate(
+          serverId,
+          (prev, actorPk, ts) => ({
+            nextState: {
+              ...prev,
+              name: nextName,
+              description:
+                patch.description !== undefined
+                  ? patch.description.trim().slice(0, 200)
+                  : prev.description,
+              icon: nextIcon,
+              picture: nextPicture,
+              accentColor: patch.accentColor || prev.accentColor,
+              auditLog: [
+                ...prev.auditLog,
+                {
+                  id: generateShortIdV2(8),
+                  at: ts,
+                  actorPubkey: actorPk,
+                  action: 'update_meta',
+                  detail: `Updated group details ("${nextName}")`,
+                },
+              ],
+            },
+          }),
+          { successToast: 'Group details updated' }
+        )
+        return res.ok
       }
 
       if (target.kind === 'virtual') {
@@ -3352,7 +5354,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return false
     },
-    [mutateVirtualServer, pool, identityManager, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, pool, identityManager, pushToast]
   )
 
   const uploadServerIcon = useCallback(
@@ -3367,7 +5369,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const master = identityManager.getMasterKeyMaterial()
       const masterPk = master.pubkey.toLowerCase()
-      if (target.kind === 'virtual') {
+      if (isV2Server(target)) {
+        if (!getMemberPermissions(target.v2State, masterPk).manageMetadata) {
+          const error = 'Your role does not have permission to change the group icon.'
+          pushToast('warning', 'Permission denied', error)
+          return { ok: false, error }
+        }
+      } else if (target.kind === 'virtual') {
         if (!target.founderPubkey || target.founderPubkey.toLowerCase() !== masterPk) {
           const error = 'Only the group founder can change the group icon.'
           pushToast('warning', 'Permission denied', error)
@@ -3428,6 +5436,32 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         pushToast('warning', `#${slug} already exists`)
         return false
       }
+      if (isV2Server(target)) {
+        const res = await publishV2StateUpdate(
+          serverId,
+          (prev, actorPk, ts) => ({
+            nextState: {
+              ...prev,
+              channels: [
+                ...prev.channels,
+                { id: slug, name: slug, topic: topic?.trim().slice(0, 140) || undefined },
+              ],
+              auditLog: [
+                ...prev.auditLog,
+                {
+                  id: generateShortIdV2(8),
+                  at: ts,
+                  actorPubkey: actorPk,
+                  action: 'add_channel',
+                  detail: `Created #${slug}`,
+                },
+              ],
+            },
+          }),
+          { successToast: `Channel #${slug} created` }
+        )
+        return res.ok
+      }
       return await mutateVirtualServer(
         serverId,
         (s) => ({
@@ -3437,7 +5471,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         `Channel #${slug} created`
       )
     },
-    [mutateVirtualServer, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, pushToast]
   )
 
   const removeChannel = useCallback(
@@ -3449,6 +5483,40 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         return false
       }
       const nextChannels = target.channels.filter((c) => c.id !== channelId)
+      if (isV2Server(target)) {
+        const res = await publishV2StateUpdate(
+          serverId,
+          (prev, actorPk, ts) => ({
+            nextState: {
+              ...prev,
+              channels: prev.channels.filter((c) => c.id !== channelId),
+              auditLog: [
+                ...prev.auditLog,
+                {
+                  id: generateShortIdV2(8),
+                  at: ts,
+                  actorPubkey: actorPk,
+                  action: 'remove_channel',
+                  detail: `Removed #${channelId}`,
+                },
+              ],
+            },
+          }),
+          { successToast: `Channel #${channelId} deleted` }
+        )
+        if (res.ok) {
+          clearServerChannelMessagesStorage(serverId, channelId)
+          serverUnreadItemsRef.current.delete(makeServerChanKey(serverId, channelId))
+          if (
+            activeView.type === 'server' &&
+            activeView.serverId === serverId &&
+            activeView.channelId === channelId
+          ) {
+            setActiveView({ type: 'server', serverId, channelId: nextChannels[0].id })
+          }
+        }
+        return res.ok
+      }
       clearServerChannelMessagesStorage(serverId, channelId)
       serverUnreadItemsRef.current.delete(makeServerChanKey(serverId, channelId))
       if (activeView.type === 'server' && activeView.serverId === serverId && activeView.channelId === channelId) {
@@ -3464,7 +5532,669 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         `Channel #${channelId} deleted`
       )
     },
-    [mutateVirtualServer, activeView, setActiveView, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, activeView, setActiveView, pushToast]
+  )
+
+  const createRole = useCallback(
+    async (
+      serverId: string,
+      input: {
+        name: string
+        color: string
+        rank: number
+        permissions: Partial<GroupPermissionSet>
+      }
+    ): Promise<GroupRoleDefinition | null> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return null
+      const cleanName = input.name.trim().slice(0, 32)
+      if (!cleanName) {
+        pushToast('warning', 'Role name required')
+        return null
+      }
+      const cleanRank = Math.max(1, Math.min(999, Math.trunc(input.rank)))
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (!canActorManageRole(target.v2State, masterPk, cleanRank)) {
+        pushToast('warning', 'Rank too high', 'You can only create roles ranked strictly below your own.')
+        return null
+      }
+      const newRole: GroupRoleDefinition = {
+        id: `role-${generateShortIdV2(4)}`,
+        name: cleanName,
+        color: /^#[0-9a-f]{6}$/i.test(input.color.trim()) ? input.color.trim() : SERVER_ACCENT_SWATCHES[0],
+        rank: cleanRank,
+        isSystem: false,
+        permissions: normalizePermissionSetV2(input.permissions),
+      }
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            roles: [...prev.roles, newRole],
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'create_role',
+                detail: `Created role "${newRole.name}" (rank ${newRole.rank})`,
+              },
+            ],
+          },
+        }),
+        { successToast: `Created role "${newRole.name}"` }
+      )
+      return res.ok ? newRole : null
+    },
+    [identityManager, publishV2StateUpdate, pushToast]
+  )
+
+  const updateRole = useCallback(
+    async (
+      serverId: string,
+      roleId: string,
+      patch: {
+        name?: string
+        color?: string
+        rank?: number
+        permissions?: Partial<GroupPermissionSet>
+      }
+    ): Promise<boolean> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      if (roleId === 'founder') {
+        pushToast('warning', 'Founder role is immutable')
+        return false
+      }
+      const existing = getRoleById(target.v2State, roleId)
+      if (!existing) return false
+      const nextRank =
+        patch.rank !== undefined ? Math.max(0, Math.min(999, Math.trunc(patch.rank))) : existing.rank
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (
+        !canActorManageRole(target.v2State, masterPk, existing.rank) ||
+        !canActorManageRole(target.v2State, masterPk, nextRank)
+      ) {
+        pushToast('warning', 'Permission denied', 'Role rank must stay strictly below your own.')
+        return false
+      }
+      const nextRole: GroupRoleDefinition = {
+        ...existing,
+        name: patch.name !== undefined ? patch.name.trim().slice(0, 32) || existing.name : existing.name,
+        color:
+          patch.color !== undefined && /^#[0-9a-f]{6}$/i.test(patch.color.trim())
+            ? patch.color.trim()
+            : existing.color,
+        rank: nextRank,
+        permissions:
+          patch.permissions !== undefined
+            ? normalizePermissionSetV2({ ...existing.permissions, ...patch.permissions })
+            : existing.permissions,
+      }
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            roles: prev.roles.map((r) => (r.id === roleId ? nextRole : r)),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'update_role',
+                detail: `Updated role "${nextRole.name}" (rank ${nextRole.rank})`,
+              },
+            ],
+          },
+        }),
+        { successToast: `Updated role "${nextRole.name}"` }
+      )
+      return res.ok
+    },
+    [identityManager, publishV2StateUpdate, pushToast]
+  )
+
+  const deleteRole = useCallback(
+    async (serverId: string, roleId: string, fallbackRoleId = 'member'): Promise<boolean> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const existing = getRoleById(target.v2State, roleId)
+      if (!existing || existing.isSystem || roleId === 'founder') {
+        pushToast('warning', 'Built-in roles cannot be deleted')
+        return false
+      }
+      const fallback = getRoleById(target.v2State, fallbackRoleId)?.id ?? 'member'
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            roles: prev.roles.filter((r) => r.id !== roleId),
+            members: prev.members.map((m) => (m.roleId === roleId ? { ...m, roleId: fallback } : m)),
+            invites: prev.invites.map((i) => (i.roleId === roleId ? { ...i, roleId: fallback } : i)),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'delete_role',
+                detail: `Deleted role "${existing.name}"`,
+              },
+            ],
+          },
+        }),
+        { successToast: `Deleted role "${existing.name}"` }
+      )
+      return res.ok
+    },
+    [publishV2StateUpdate, pushToast]
+  )
+
+  const assignMemberRole = useCallback(
+    async (serverId: string, pubkey: string, roleId: string): Promise<boolean> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const pk = pubkey.trim().toLowerCase()
+      const member = target.v2State.members.find((m) => m.pubkey.toLowerCase() === pk)
+      const nextRole = getRoleById(target.v2State, roleId)
+      if (!member || !nextRole) return false
+      const prevRole = getRoleById(target.v2State, member.roleId)
+      const isDowngrade = Boolean(prevRole && nextRole.rank < prevRole.rank)
+      const shouldRotate = isDowngrade && target.v2State.rotationPolicy.autoRotateOnRoleDowngrade
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          rotate: shouldRotate,
+          nextState: {
+            ...prev,
+            members: prev.members.map((m) =>
+              m.pubkey.toLowerCase() === pk ? { ...m, roleId: nextRole.id } : m
+            ),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'assign_role',
+                targetPubkey: pk,
+                detail: `Assigned role "${nextRole.name}"${shouldRotate ? ' (rotated epoch key)' : ''}`,
+              },
+            ],
+          },
+        }),
+        { successToast: `Assigned "${nextRole.name}" role` }
+      )
+      return res.ok
+    },
+    [publishV2StateUpdate]
+  )
+
+  const addMemberDirect = useCallback(
+    async (serverId: string, pubkeyOrNpub: string, roleId = 'member'): Promise<boolean> => {
+      const pk = decodePubkeyInput(pubkeyOrNpub)
+      if (!pk) {
+        pushToast('warning', 'Invalid pubkey', 'Expected npub1… or 64-character hex pubkey.')
+        return false
+      }
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      if (target.v2State.bannedPubkeys.some((b) => b.toLowerCase() === pk)) {
+        pushToast('warning', 'Member is banned', 'Unban this pubkey first before adding them.')
+        return false
+      }
+      if (target.v2State.members.some((m) => m.pubkey.toLowerCase() === pk)) {
+        pushToast('info', 'Already a member')
+        return true
+      }
+      const assignedRole = getRoleById(target.v2State, roleId) ?? getRoleById(target.v2State, 'member')
+      if (!assignedRole) return false
+      const nickHint = presenceTracker.getNickname(pk) || undefined
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            members: [
+              ...prev.members,
+              {
+                pubkey: pk,
+                roleId: assignedRole.id,
+                joinedAt: ts,
+                joinedEpoch: prev.epoch,
+                addedBy: actorPk,
+                ...(nickHint ? { nicknameHint: nickHint } : {}),
+              },
+            ],
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'add_member',
+                targetPubkey: pk,
+                detail: `Added member as "${assignedRole.name}"`,
+              },
+            ],
+          },
+        }),
+        { successToast: `Added #${pk.slice(-4)} to group` }
+      )
+      return res.ok
+    },
+    [presenceTracker, publishV2StateUpdate, pushToast]
+  )
+
+  const kickMember = useCallback(
+    async (serverId: string, pubkey: string, reason = ''): Promise<boolean> => {
+      const pk = pubkey.trim().toLowerCase()
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (!canActorManageTarget(target.v2State, myPk, pk)) {
+        pushToast('warning', 'Permission denied', 'You can only kick members ranked strictly below you.')
+        return false
+      }
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          rotate: true,
+          nextState: {
+            ...prev,
+            members: prev.members.filter((m) => m.pubkey.toLowerCase() !== pk),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'kick',
+                targetPubkey: pk,
+                detail: reason.trim()
+                  ? `Kicked (${reason.trim().slice(0, 100)}) & rotated epoch key`
+                  : 'Kicked member & rotated epoch key',
+              },
+            ],
+          },
+        }),
+        { successToast: `Kicked #${pk.slice(-4)} and rotated group key` }
+      )
+      return res.ok
+    },
+    [identityManager, publishV2StateUpdate, pushToast]
+  )
+
+  const muteMember = useCallback(
+    async (serverId: string, pubkey: string, durationSec?: number | null): Promise<boolean> => {
+      const pk = pubkey.trim().toLowerCase()
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      if (!canActorManageTarget(target.v2State, myPk, pk)) {
+        pushToast('warning', 'Permission denied', 'You can only mute members ranked strictly below you.')
+        return false
+      }
+      const hasDuration = typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            members: prev.members.map((m) => {
+              if (m.pubkey.toLowerCase() !== pk) return m
+              return hasDuration
+                ? { ...m, mutedUntil: ts + Math.trunc(durationSec) }
+                : { ...m, roleId: 'muted', mutedUntil: null }
+            }),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'mute',
+                targetPubkey: pk,
+                detail: hasDuration
+                  ? `Muted for ${Math.max(1, Math.round(durationSec / 60))}m`
+                  : 'Muted indefinitely',
+              },
+            ],
+          },
+        }),
+        { successToast: `Muted #${pk.slice(-4)}` }
+      )
+      return res.ok
+    },
+    [identityManager, publishV2StateUpdate, pushToast]
+  )
+
+  const unmuteMember = useCallback(
+    async (serverId: string, pubkey: string): Promise<boolean> => {
+      const pk = pubkey.trim().toLowerCase()
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            members: prev.members.map((m) => {
+              if (m.pubkey.toLowerCase() !== pk) return m
+              return {
+                ...m,
+                roleId: m.roleId === 'muted' ? 'member' : m.roleId,
+                mutedUntil: null,
+              }
+            }),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'unmute',
+                targetPubkey: pk,
+                detail: 'Unmuted member',
+              },
+            ],
+          },
+        }),
+        { successToast: `Unmuted #${pk.slice(-4)}` }
+      )
+      return res.ok
+    },
+    [publishV2StateUpdate]
+  )
+
+  const createGroupInvite = useCallback(
+    async (
+      serverId: string,
+      opts?: {
+        label?: string
+        roleId?: string
+        expiresInSec?: number | null
+        maxUses?: number | null
+      }
+    ): Promise<{ record: GroupInviteRecord; code: string; url: string } | null> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return null
+      const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const nowSec = Math.floor(Date.now() / 1000)
+      const roleId = opts?.roleId && getRoleById(target.v2State, opts.roleId) ? opts.roleId : 'member'
+      const record: GroupInviteRecord = {
+        id: generateShortIdV2(8),
+        label: opts?.label?.trim().slice(0, 48) || undefined,
+        roleId,
+        createdBy: masterPk,
+        createdAt: nowSec,
+        expiresAt:
+          typeof opts?.expiresInSec === 'number' && opts.expiresInSec > 0
+            ? nowSec + Math.trunc(opts.expiresInSec)
+            : null,
+        maxUses:
+          typeof opts?.maxUses === 'number' && Number.isInteger(opts.maxUses) && opts.maxUses > 0
+            ? opts.maxUses
+            : null,
+        usedBy: [],
+        revokedAt: null,
+        secretB64: generateInviteSecretV2().secretB64,
+      }
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          nextState: {
+            ...prev,
+            invites: [...prev.invites, record],
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'create_invite',
+                detail: record.label ? `Created invite "${record.label}"` : `Created invite ${record.id}`,
+              },
+            ],
+          },
+        }),
+        { silent: true }
+      )
+      if (!res.ok) return null
+      const link = encodeV2InviteLink(
+        target.id,
+        target.founderPubkey,
+        target.relays,
+        record,
+        target.name
+      )
+      return { record, ...link }
+    },
+    [identityManager, publishV2StateUpdate]
+  )
+
+  const revokeGroupInvite = useCallback(
+    async (serverId: string, inviteId: string): Promise<boolean> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const inv = target.v2State.invites.find((i) => i.id === inviteId)
+      if (!inv || inv.revokedAt) return false
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          rotate: true,
+          nextState: {
+            ...prev,
+            invites: prev.invites.map((i) =>
+              i.id === inviteId ? { ...i, revokedAt: ts, secretB64: undefined } : i
+            ),
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'revoke_invite',
+                detail: inv.label
+                  ? `Revoked invite "${inv.label}" & rotated epoch key`
+                  : `Revoked invite ${inviteId} & rotated epoch key`,
+              },
+            ],
+          },
+        }),
+        { successToast: 'Invite revoked & group key rotated' }
+      )
+      return res.ok
+    },
+    [publishV2StateUpdate]
+  )
+
+  const rotateGroupKey = useCallback(
+    async (serverId: string, reason?: string): Promise<boolean> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => ({
+          rotate: true,
+          nextState: {
+            ...prev,
+            auditLog: [
+              ...prev.auditLog,
+              {
+                id: generateShortIdV2(8),
+                at: ts,
+                actorPubkey: actorPk,
+                action: 'rotate_key',
+                detail: reason?.trim().slice(0, 120) || `Rotated group key to Epoch #${prev.epoch + 1}`,
+              },
+            ],
+          },
+        }),
+        { successToast: `Rotated group key to Epoch #${target.v2State.epoch + 1}` }
+      )
+      return res.ok
+    },
+    [publishV2StateUpdate]
+  )
+
+  const updateRotationPolicy = useCallback(
+    async (serverId: string, patch: Partial<GroupRotationPolicy>): Promise<boolean> => {
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(target)) return false
+      const res = await publishV2StateUpdate(
+        serverId,
+        (prev, actorPk, ts) => {
+          const nextPolicy: GroupRotationPolicy = {
+            maxAgeDays:
+              patch.maxAgeDays !== undefined && Number.isFinite(patch.maxAgeDays)
+                ? Math.max(0, Math.min(365, Math.trunc(patch.maxAgeDays)))
+                : prev.rotationPolicy.maxAgeDays,
+            maxMessages:
+              patch.maxMessages !== undefined && Number.isFinite(patch.maxMessages)
+                ? Math.max(0, Math.min(100_000, Math.trunc(patch.maxMessages)))
+                : prev.rotationPolicy.maxMessages,
+            autoRotateOnKick:
+              patch.autoRotateOnKick !== undefined
+                ? Boolean(patch.autoRotateOnKick)
+                : prev.rotationPolicy.autoRotateOnKick,
+            autoRotateOnInviteRevoke:
+              patch.autoRotateOnInviteRevoke !== undefined
+                ? Boolean(patch.autoRotateOnInviteRevoke)
+                : prev.rotationPolicy.autoRotateOnInviteRevoke,
+            autoRotateOnRoleDowngrade:
+              patch.autoRotateOnRoleDowngrade !== undefined
+                ? Boolean(patch.autoRotateOnRoleDowngrade)
+                : prev.rotationPolicy.autoRotateOnRoleDowngrade,
+          }
+          return {
+            nextState: {
+              ...prev,
+              rotationPolicy: nextPolicy,
+              auditLog: [
+                ...prev.auditLog,
+                {
+                  id: generateShortIdV2(8),
+                  at: ts,
+                  actorPubkey: actorPk,
+                  action: 'update_policy',
+                  detail: `Updated rotation policy (${nextPolicy.maxAgeDays}d / ${nextPolicy.maxMessages} msgs)`,
+                },
+              ],
+            },
+          }
+        },
+        { successToast: 'Key rotation policy updated' }
+      )
+      return res.ok
+    },
+    [publishV2StateUpdate]
+  )
+
+  const upgradeVirtualServerToV2 = useCallback(
+    async (serverId: string): Promise<boolean> => {
+      if (!pool) return false
+      const target = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!target || target.kind !== 'virtual' || target.protocolVersion === 2) return false
+      const master = identityManager.getMasterKeyMaterial()
+      const masterPk = master.pubkey.toLowerCase()
+      if (target.founderPubkey.toLowerCase() !== masterPk) {
+        pushToast('warning', 'Founder required', 'Only the group founder can upgrade to E2EE Protocol v2.')
+        return false
+      }
+
+      const knownPubkeys = new Set<string>([...(target.members ?? []), ...target.moderators])
+      if (membersRef.current.serverId === target.id) {
+        for (const m of membersRef.current.members) {
+          if (!m.isBanned) knownPubkeys.add(m.pubkey.toLowerCase())
+        }
+      }
+      for (const ch of target.channels) {
+        for (const msg of loadServerChannelMessages(target.id, ch.id)) {
+          if (!msg.isSystem && !msg.isBlockedPlaceholder) {
+            knownPubkeys.add(msg.pubkey.toLowerCase())
+          }
+        }
+      }
+
+      try {
+        const nowSec = Math.floor(Date.now() / 1000)
+        const { state: baseUpgraded, epochSecretB64, epochSecretBytes } = buildUpgradedV2StateFromLegacy(
+          target,
+          Array.from(knownPubkeys),
+          nowSec
+        )
+        const defaultInvite: GroupInviteRecord = {
+          id: generateShortIdV2(8),
+          label: 'Default invite',
+          roleId: 'member',
+          createdBy: masterPk,
+          createdAt: nowSec,
+          expiresAt: null,
+          maxUses: null,
+          usedBy: [],
+          revokedAt: null,
+          secretB64: generateInviteSecretV2().secretB64,
+        }
+        const upgradedState: SecureGroupStateV2 = {
+          ...baseUpgraded,
+          invites: [defaultInvite],
+        }
+
+        const uploadServers = blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
+        const pkg = await buildV2EpochBundlePackage({
+          state: upgradedState,
+          epochSecretBytes,
+          authorPubkey: masterPk,
+          blossomServers: uploadServers,
+          signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
+          nowSec,
+        })
+        const targetRelays = upgradedState.relays.length > 0 ? upgradedState.relays : [...CORE_DM_RELAYS]
+        for (const shardTmpl of pkg.shardTemplates) {
+          const signedShard = await identityManager.signEventWithMaterial(shardTmpl, master)
+          await pool.publish(targetRelays, signedShard, 4500)
+        }
+        const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
+        await pool.publish(targetRelays, signedEpoch, 5000)
+
+        const upgradedSummary = summaryFromV2State(target, upgradedState, signedEpoch.id, masterPk)
+        v2CanonicalMetaRef.current.set(target.id, {
+          eventId: signedEpoch.id,
+          createdAt: signedEpoch.created_at,
+          authorPubkey: masterPk,
+          epoch: 1,
+          rev: upgradedState.rev,
+        })
+        v2LastIssuedSecRef.current.set(target.id, signedEpoch.created_at)
+        recordExtraEpochSecret(target.id, {
+          epoch: 1,
+          secretB64: epochSecretB64,
+          startedAt: nowSec,
+        })
+
+        setJoinedServers((prev) => {
+          const nextList = prev.map((s) => (s.id === target.id ? upgradedSummary : s))
+          joinedServersRef.current = nextList
+          return nextList
+        })
+        pushToast(
+          'success',
+          `Upgraded "${target.name}" to E2EE v2`,
+          `Epoch #1 active with ${upgradedState.members.length} enrolled members. Share a fresh ag2 invite link for new members.`
+        )
+        return true
+      } catch (err) {
+        pushToast('error', 'Upgrade to v2 failed', err instanceof Error ? err.message : 'Encryption error')
+        return false
+      }
+    },
+    [pool, identityManager, blossomServers, recordExtraEpochSecret, pushToast]
   )
 
   const addModerator = useCallback(
@@ -3476,6 +6206,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!target) return false
+
+      if (isV2Server(target)) {
+        const isAlreadyMember = target.v2State.members.some((m) => m.pubkey.toLowerCase() === pk)
+        return isAlreadyMember
+          ? await assignMemberRole(serverId, pk, 'moderator')
+          : await addMemberDirect(serverId, pk, 'moderator')
+      }
 
       if (target.kind === 'virtual') {
         return await mutateVirtualServer(
@@ -3499,7 +6236,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return false
     },
-    [mutateVirtualServer, pool, identityManager, pushToast]
+    [mutateVirtualServer, assignMemberRole, addMemberDirect, pool, identityManager, pushToast]
   )
 
   const removeModerator = useCallback(
@@ -3507,6 +6244,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const pk = pubkey.toLowerCase()
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!target) return false
+
+      if (isV2Server(target)) {
+        return await assignMemberRole(serverId, pk, 'member')
+      }
 
       if (target.kind === 'virtual') {
         return await mutateVirtualServer(
@@ -3529,7 +6270,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return false
     },
-    [mutateVirtualServer, pool, identityManager, pushToast]
+    [mutateVirtualServer, assignMemberRole, pool, identityManager, pushToast]
   )
 
   const banMember = useCallback(
@@ -3541,6 +6282,52 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!target) return false
+
+      if (isV2Server(target)) {
+        const res = await publishV2StateUpdate(
+          serverId,
+          (prev, actorPk, ts) => {
+            const cleanReason = reason.trim().slice(0, 160)
+            const nextReasons = { ...(prev.banReasons ?? {}) }
+            if (cleanReason) nextReasons[pk] = cleanReason
+            return {
+              rotate: true,
+              nextState: {
+                ...prev,
+                members: prev.members.filter((m) => m.pubkey.toLowerCase() !== pk),
+                bannedPubkeys: Array.from(new Set([...prev.bannedPubkeys, pk])),
+                banReasons: Object.keys(nextReasons).length > 0 ? nextReasons : undefined,
+                auditLog: [
+                  ...prev.auditLog,
+                  {
+                    id: generateShortIdV2(8),
+                    at: ts,
+                    actorPubkey: actorPk,
+                    action: 'ban',
+                    targetPubkey: pk,
+                    detail: cleanReason
+                      ? `Banned (${cleanReason}) & rotated epoch key`
+                      : 'Banned & rotated epoch key',
+                  },
+                ],
+              },
+            }
+          },
+          { successToast: `Banned #${pk.slice(-4)} and rotated group key` }
+        )
+        if (res.ok) {
+          setServerMessagesState((curr) => {
+            if (!curr.key.startsWith(`${serverId}:`)) return curr
+            const filtered = curr.items.filter((m) => m.isSystem || m.pubkey.toLowerCase() !== pk)
+            if (filtered.length === curr.items.length) return curr
+            const chanId = curr.key.slice(serverId.length + 1)
+            if (chanId) saveServerChannelMessages(serverId, chanId, filtered)
+            return { key: curr.key, items: filtered }
+          })
+          recomputeServerUnreads()
+        }
+        return res.ok
+      }
 
       if (target.kind === 'virtual') {
         setServerMessagesState((curr) => {
@@ -3575,7 +6362,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return false
     },
-    [mutateVirtualServer, recomputeServerUnreads, pool, identityManager, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, recomputeServerUnreads, pool, identityManager, pushToast]
   )
 
   const unbanMember = useCallback(
@@ -3583,6 +6370,36 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const pk = pubkey.toLowerCase()
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!target) return false
+
+      if (isV2Server(target)) {
+        const res = await publishV2StateUpdate(
+          serverId,
+          (prev, actorPk, ts) => {
+            const nextReasons = { ...(prev.banReasons ?? {}) }
+            delete nextReasons[pk]
+            return {
+              nextState: {
+                ...prev,
+                bannedPubkeys: prev.bannedPubkeys.filter((b) => b.toLowerCase() !== pk),
+                banReasons: Object.keys(nextReasons).length > 0 ? nextReasons : undefined,
+                auditLog: [
+                  ...prev.auditLog,
+                  {
+                    id: generateShortIdV2(8),
+                    at: ts,
+                    actorPubkey: actorPk,
+                    action: 'unban',
+                    targetPubkey: pk,
+                    detail: 'Unbanned pubkey',
+                  },
+                ],
+              },
+            }
+          },
+          { successToast: `Unbanned #${pk.slice(-4)}` }
+        )
+        return res.ok
+      }
 
       if (target.kind === 'virtual') {
         return await mutateVirtualServer(
@@ -3603,7 +6420,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return false
     },
-    [mutateVirtualServer, pool, identityManager]
+    [mutateVirtualServer, publishV2StateUpdate, pool, identityManager]
   )
 
   const reorderJoinedServers = useCallback((fromIndex: number, toIndex: number) => {
@@ -3727,12 +6544,35 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         serverId,
         channelId,
         (prev) => {
-          const seen = new Set(prev.map((m) => m.id))
-          const toAdd = validIncoming.filter((m) => !seen.has(m.id))
-          if (toAdd.length === 0) return null
-          addedCount = toAdd.length
+          const prevById = new Map(prev.map((m) => [m.id, m]))
+          const toAdd: ServerMessage[] = []
+          const editedUpdates = new Map<string, ServerMessage>()
+          for (const inc of validIncoming) {
+            const existing = prevById.get(inc.id)
+            if (!existing) {
+              toAdd.push(inc)
+            } else if (inc.editedAt && inc.editedAt > (existing.editedAt ?? 0)) {
+              editedUpdates.set(inc.id, {
+                ...existing,
+                content: inc.content,
+                isEmote: isEmoteContent(inc.content),
+                mentions: extractMentions(inc.content),
+                editedAt: inc.editedAt,
+                editedBy: inc.editedBy,
+                editedByModerator: inc.editedByModerator,
+                ...(inc.roleBadge ? { roleBadge: inc.roleBadge } : {}),
+                ...(inc.epoch !== undefined ? { epoch: inc.epoch } : {}),
+              })
+            }
+          }
+          if (toAdd.length === 0 && editedUpdates.size === 0) return null
+          addedCount = toAdd.length + editedUpdates.size
+          const mergedPrev =
+            editedUpdates.size > 0
+              ? prev.map((m) => editedUpdates.get(m.id) ?? m)
+              : prev
           return backfillServerReplies(
-            sortChannelMessagesWithPending([...prev, ...toAdd], 'pending-srv-')
+            sortChannelMessagesWithPending([...mergedPrev, ...toAdd], 'pending-srv-')
           )
         },
         { persist: true, allowBackgroundPersist: true }
@@ -3744,6 +6584,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
   const resetAllServers = useCallback(() => {
     serverSendQueueRef.current.clearAll()
+    v2JoinEnrollQueueRef.current.clearAll()
+    extraEpochSecretsRef.current.clear()
+    v2RevokedAlertedRef.current.clear()
+    v2EpochMsgCountRef.current.clear()
+    v2AutoRotateInFlightRef.current.clear()
+    v2CanonicalMetaRef.current.clear()
+    v2LastIssuedSecRef.current.clear()
     revokeAllOptimisticVoiceUrls()
     inFlightSendCountRef.current = 0
     setSending(false)
@@ -3794,8 +6641,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       hiddenByTrustCount,
       members,
       myRole,
+      myPermissions,
+      myRoleRank,
+      isMutedInActiveServer,
       canModerate,
       canDeleteMessages,
+      canEditMessage,
+      canDeleteMessage,
       sending,
       creating,
       replyingTo,
@@ -3828,6 +6680,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       sendImageAttachment,
       publishTorrentAttachment,
       sendReaction,
+      editMessage,
       deleteMessage,
       discardFailedServerMessage,
       clearChannelCache,
@@ -3839,6 +6692,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       removeModerator,
       banMember,
       unbanMember,
+      createRole,
+      updateRole,
+      deleteRole,
+      assignMemberRole,
+      addMemberDirect,
+      kickMember,
+      muteMember,
+      unmuteMember,
+      createGroupInvite,
+      revokeGroupInvite,
+      rotateGroupKey,
+      updateRotationPolicy,
+      upgradeVirtualServerToV2,
     }),
     [
       joinedServers,
@@ -3848,8 +6714,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       hiddenByTrustCount,
       members,
       myRole,
+      myPermissions,
+      myRoleRank,
+      isMutedInActiveServer,
       canModerate,
       canDeleteMessages,
+      canEditMessage,
+      canDeleteMessage,
       sending,
       creating,
       replyingTo,
@@ -3880,6 +6751,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       sendImageAttachment,
       publishTorrentAttachment,
       sendReaction,
+      editMessage,
       deleteMessage,
       discardFailedServerMessage,
       clearChannelCache,
@@ -3891,6 +6763,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       removeModerator,
       banMember,
       unbanMember,
+      createRole,
+      updateRole,
+      deleteRole,
+      assignMemberRole,
+      addMemberDirect,
+      kickMember,
+      muteMember,
+      unmuteMember,
+      createGroupInvite,
+      revokeGroupInvite,
+      rotateGroupKey,
+      updateRotationPolicy,
+      upgradeVirtualServerToV2,
     ]
   )
 

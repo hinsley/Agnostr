@@ -377,7 +377,7 @@ export function ServerHubModal({
   const handleJoinInviteSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!parsedInvite) {
-      setJoinError('Paste a valid #invite= link, ag1… invite code, or wss://relay\'groupId')
+      setJoinError('Paste a valid #invite= link, ag2… / ag1… invite code, or wss://relay\'groupId')
       return
     }
     setJoinError(null)
@@ -515,7 +515,7 @@ export function ServerHubModal({
                   type="button"
                   aria-pressed={createMode === 'virtual-e2ee'}
                   className={`ag-srv-mode-card ${createMode === 'virtual-e2ee' ? 'active e2ee' : ''}`}
-                  title="Encrypted invite-only group"
+                  title="v2 E2EE secure group with rotating epoch keys, custom roles & revocable invites"
                   onClick={() => {
                     setCreateMode('virtual-e2ee')
                     setAccentDraft('#8B5CF6')
@@ -526,7 +526,7 @@ export function ServerHubModal({
                     <span>Private</span>
                   </div>
                   <div className="ag-srv-mode-sub">
-                    <span className="ag-srv-mode-desc">Encrypted</span>
+                    <span className="ag-srv-mode-desc">v2 E2EE</span>
                   </div>
                 </button>
 
@@ -568,6 +568,17 @@ export function ServerHubModal({
                   </div>
                 </button>
               </div>
+
+              {createMode === 'virtual-e2ee' && (
+                <div className="ag-srv-v2-callout" role="note">
+                  <Lock size={13} aria-hidden="true" />
+                  <span>
+                    <strong>v2 E2EE Secure Group:</strong> Automatic epoch key rotation, encrypted
+                    group metadata, custom roles &amp; moderation, and instant revocable invite
+                    links.
+                  </span>
+                </div>
+              )}
 
               {/* Name & Description */}
               <div className="ag-srv-field-row">
@@ -873,7 +884,7 @@ export function ServerHubModal({
                   id="ag-srv-invite-input"
                   className="ag-textarea mono"
                   rows={3}
-                  placeholder="Paste https://…/#invite=ag1…, ag1… code, or wss://groups.hzrd149.com'test"
+                  placeholder="Paste https://…/#invite=ag2…, ag2… / ag1… code, or wss://groups.hzrd149.com'test"
                   value={inviteDraft}
                   onChange={(e) => {
                     setInviteDraft(e.target.value)
@@ -914,12 +925,19 @@ export function ServerHubModal({
                       )}
                     </div>
                     <div className="ag-srv-info-meta">
-                      <span className="ag-srv-info-name truncate">{parsedInvite.name}</span>
+                      <span className="ag-srv-info-name truncate">
+                        {parsedInvite.name || 'Encrypted Group'}
+                      </span>
                       <div className="ag-srv-info-badges">
                         {parsedInvite.kind === 'nip29' ? (
                           <span className="ag-badge ag-badge-mesh">
                             <Server size={9} />
                             <span>HOSTED</span>
+                          </span>
+                        ) : parsedInvite.v === 2 ? (
+                          <span className="ag-badge ag-badge-dm">
+                            <Lock size={9} />
+                            <span>v2 E2EE Secure Group</span>
                           </span>
                         ) : parsedInvite.encrypted ? (
                           <span className="ag-badge ag-badge-dm">
@@ -938,6 +956,23 @@ export function ServerHubModal({
                       </div>
                     </div>
                   </div>
+
+                  {parsedInvite.v === 2 && (
+                    <div className="ag-srv-preview-meta mono">
+                      <Lock size={11} />
+                      <span>
+                        {parsedInvite.founderPubkey
+                          ? `Founder ${shortPubkey(parsedInvite.founderPubkey, 8, 6)}`
+                          : 'Verified founder'}
+                        {parsedInvite.v2Relays && parsedInvite.v2Relays.length > 0
+                          ? ` · ${parsedInvite.v2Relays.length} ${
+                              parsedInvite.v2Relays.length === 1 ? 'relay' : 'relays'
+                            }`
+                          : ''}
+                        {' · Revocable invite'}
+                      </span>
+                    </div>
+                  )}
 
                   {parsedInvite.description && (
                     <p className="ag-field-hint">{parsedInvite.description}</p>
@@ -976,8 +1011,9 @@ export function ServerHubModal({
                 </div>
               ) : inviteDraft.trim().length > 0 ? (
                 <p className="ag-field-hint ag-field-hint-warn">
-                  Unrecognized invite — paste an <code className="mono">#invite=ag1…</code> link
-                  or <code className="mono">relay&apos;groupId</code>.
+                  Unrecognized invite — paste an <code className="mono">#invite=ag2…</code>,{' '}
+                  <code className="mono">#invite=ag1…</code> link, or{' '}
+                  <code className="mono">relay&apos;groupId</code>.
                 </p>
               ) : (
                 <p className="ag-field-hint">

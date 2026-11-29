@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   AtSign,
   Ban,
@@ -10,6 +10,7 @@ import {
   StickyNote,
   User,
   Users,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react'
@@ -54,6 +55,10 @@ interface NormalizedUserItem {
   isTrusted: boolean
   isFounder?: boolean
   roleBadge?: string
+  roleColor?: string
+  roleRank?: number
+  isMuted?: boolean
+  mutedUntil?: number | null
   peerInfo: PeerInfo
 }
 
@@ -131,28 +136,51 @@ export function UserListPane({
     if (roomRoster?.type === 'server') {
       const staff: NormalizedUserItem[] = []
       const regulars: NormalizedUserItem[] = []
+      const liveV2MembersByPk =
+        activeServer?.protocolVersion === 2
+          ? new Map(servers.members.map((member) => [member.pubkey.toLowerCase(), member]))
+          : null
 
       for (const entry of roomRoster.members) {
-        const { member: m, known, isOnline, isBlocked, isTrusted, clientName } = entry
+        const { member: sampledMember, known, isOnline, isBlocked, isTrusted, clientName } = entry
+        const pk = sampledMember.pubkey.toLowerCase()
+        const liveMember = liveV2MembersByPk?.get(pk)
+        const m = liveMember
+          ? {
+              ...sampledMember,
+              roleId: liveMember.roleId,
+              roleName: liveMember.roleName,
+              roleColor: liveMember.roleColor,
+              roleRank: liveMember.roleRank,
+              roles: liveMember.roles,
+              isAdmin: liveMember.isAdmin,
+              isMuted: liveMember.isMuted,
+              mutedUntil: liveMember.mutedUntil,
+              isBanned: liveMember.isBanned,
+            }
+          : sampledMember
         if (m.isBanned) continue
-        const pk = m.pubkey.toLowerCase()
         const isAgnostr = entry.isAgnostrClient
         const memberLastSeenAt = entry.lastSeenAt
         const primaryRole = m.roles[0]?.trim() || ''
-        const isStaff =
-          m.isFounder ||
-          m.isAdmin ||
-          (Boolean(primaryRole) && primaryRole.toLowerCase() !== 'member')
+        const hasV2Role = Boolean(m.roleName)
+        const isStaff = hasV2Role
+          ? m.isFounder || m.isAdmin || (m.roleRank ?? 0) >= 500
+          : m.isFounder ||
+            m.isAdmin ||
+            (Boolean(primaryRole) && primaryRole.toLowerCase() !== 'member')
 
-        const roleBadge = m.isFounder
-          ? 'Founder'
-          : m.isAdmin
-            ? 'Admin'
-            : primaryRole && primaryRole.toLowerCase() !== 'member'
-              ? formatRoleLabel(primaryRole)
-              : m.isSelf
-                ? 'You'
-                : undefined
+        const roleBadge = m.roleName
+          ? m.roleName
+          : m.isFounder
+            ? 'Founder'
+            : m.isAdmin
+              ? 'Admin'
+              : primaryRole && primaryRole.toLowerCase() !== 'member'
+                ? formatRoleLabel(primaryRole)
+                : m.isSelf
+                  ? 'You'
+                  : undefined
 
         const peerInfo: PeerInfo = known
           ? {
@@ -198,6 +226,10 @@ export function UserListPane({
           isTrusted,
           isFounder: m.isFounder,
           roleBadge,
+          roleColor: m.roleColor,
+          roleRank: m.roleRank,
+          isMuted: m.isMuted,
+          mutedUntil: m.mutedUntil,
           peerInfo,
         }
 
@@ -207,6 +239,7 @@ export function UserListPane({
 
       const sortMembers = (a: NormalizedUserItem, b: NormalizedUserItem) => {
         if (Boolean(a.isFounder) !== Boolean(b.isFounder)) return a.isFounder ? -1 : 1
+        if ((a.roleRank ?? 0) !== (b.roleRank ?? 0)) return (b.roleRank ?? 0) - (a.roleRank ?? 0)
         if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1
         if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1
         const prio = comparePeerPriority(a, b)
@@ -378,7 +411,7 @@ export function UserListPane({
     if (online.length > 0) out.push({ id: 'online', label: 'Online', items: online })
     if (offline.length > 0) out.push({ id: 'offline', label: 'Offline', items: offline })
     return out
-  }, [dmEngine, roomRoster])
+  }, [activeServer?.protocolVersion, dmEngine, roomRoster, servers.members])
 
   const visiblePubkeys = useMemo(() => {
     const pks: string[] = []
@@ -541,19 +574,38 @@ export function UserListPane({
       if (
         activeView.type === 'server' &&
         activeServer &&
-        servers.canModerate &&
         !servers.members.some((member) => member.pubkey.toLowerCase() === item.pubkey && member.isFounder)
       ) {
-        items.push({
-          id: 'ban',
-          label: 'Ban from Group',
-          icon: <Ban size={14} />,
-          danger: true,
-          onSelect: () => {
-            onPlaySound?.('click')
-            void servers.banMember(activeServer.id, item.pubkey)
-          },
-        })
+        const isV2 = activeServer.protocolVersion === 2
+        const targetRank = item.roleRank ?? 100
+        const outranks = !isV2 || servers.myRoleRank > targetRank
+        if (isV2 && outranks && servers.myPermissions.muteMembers) {
+          items.push({
+            id: item.isMuted ? 'unmute-member' : 'mute-member',
+            label: item.isMuted ? 'Unmute in Group' : 'Mute in Group (24h)',
+            icon: <VolumeX size={14} />,
+            onSelect: () => {
+              onPlaySound?.('click')
+              if (item.isMuted) {
+                void servers.unmuteMember(activeServer.id, item.pubkey)
+              } else {
+                void servers.muteMember(activeServer.id, item.pubkey, 86400)
+              }
+            },
+          })
+        }
+        if ((isV2 ? servers.myPermissions.kickBan && outranks : servers.canModerate)) {
+          items.push({
+            id: 'ban',
+            label: 'Ban from Group',
+            icon: <Ban size={14} />,
+            danger: true,
+            onSelect: () => {
+              onPlaySound?.('click')
+              void servers.banMember(activeServer.id, item.pubkey)
+            },
+          })
+        }
       }
     }
 
@@ -676,8 +728,29 @@ export function UserListPane({
                               <ShieldCheck size={12} />
                             </span>
                           )}
-                          {item.roleBadge && (
-                            <span className="ag-users-role">{item.roleBadge}</span>
+                          {item.roleBadge &&
+                            (item.roleColor ? (
+                              <span
+                                className="ag-member-role-pill"
+                                style={{ '--role-color': item.roleColor } as CSSProperties}
+                              >
+                                {item.roleBadge}
+                              </span>
+                            ) : (
+                              <span className="ag-users-role">{item.roleBadge}</span>
+                            ))}
+                          {item.isMuted && (
+                            <span
+                              className="ag-member-muted-pill"
+                              title={
+                                item.mutedUntil
+                                  ? `Muted until ${new Date(item.mutedUntil * 1000).toLocaleString()}`
+                                  : 'Muted in this group'
+                              }
+                            >
+                              <VolumeX size={10} aria-hidden="true" />
+                              <span>Muted</span>
+                            </span>
                           )}
                         </div>
                         <PeerPresence

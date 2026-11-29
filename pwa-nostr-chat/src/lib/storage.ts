@@ -16,6 +16,7 @@ import type {
   SyncedDmPeerNameRecord,
   SyncedPeerNoteRecord,
   SyncedServerOrderState,
+  SyncedServerRecord,
 } from '../types/deviceSync.ts'
 import type {
   NotificationFilterMode,
@@ -39,6 +40,7 @@ import type { GeoRelayEntry } from './geoRelays.ts'
 import { DEFAULT_GEOHASH, normalizeGeohash } from './geohash.ts'
 import { encodeNpubSafe } from './identity.ts'
 import { isGlobalProfileVaultKey, isProfileVaultSwapPending } from './profileVault.ts'
+import { base64UrlDecodeV2, sanitizeSecureGroupStateV2 } from './secureGroupV2.ts'
 import {
   formatBitchatChannelLabel,
   getTopicSlug,
@@ -720,37 +722,177 @@ export function clearMemoTranscriptCache(): void {
   safeRemove(KEYS.memoTranscripts)
 }
 
+function isValidB64Key32(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const decoded = base64UrlDecodeV2(raw)
+  return Boolean(decoded && decoded.length === 32)
+}
+
+function sanitizeStoredServerSummary(
+  s: ServerSummary,
+  includeChannelZeroCounts: boolean
+): ServerSummary {
+  const {
+    protocolVersion: rawProtocolVersion,
+    v2Epoch: rawV2Epoch,
+    v2EpochStartedAt: rawV2EpochStartedAt,
+    v2EpochSecretB64: rawV2EpochSecretB64,
+    v2State: rawV2State,
+    v2ActiveEpochEventId: rawV2ActiveEpochEventId,
+    v2PendingInviteSecret: rawV2PendingInviteSecret,
+    ...base
+  } = s
+
+  const rawChannels =
+    Array.isArray(base.channels) && base.channels.length > 0
+      ? base.channels
+      : [{ id: base.groupId || 'general', name: base.groupId || 'general' }]
+
+  const channels = rawChannels.map((c) =>
+    includeChannelZeroCounts
+      ? { ...c, unreadCount: 0, mentionCount: 0 }
+      : {
+          id: c.id,
+          name: c.name,
+          ...(c.topic !== undefined ? { topic: c.topic } : {}),
+        }
+  )
+
+  const cleanV2State = rawV2State !== undefined ? sanitizeSecureGroupStateV2(rawV2State) : null
+  const protocolVersion: 1 | 2 | undefined =
+    cleanV2State !== null || rawProtocolVersion === 2
+      ? 2
+      : rawProtocolVersion === 1
+        ? 1
+        : undefined
+
+  let v2Fields: Partial<ServerSummary> = {}
+  if (protocolVersion === 2) {
+    const v2Epoch = cleanV2State
+      ? cleanV2State.epoch
+      : typeof rawV2Epoch === 'number' && Number.isInteger(rawV2Epoch) && rawV2Epoch >= 1
+        ? rawV2Epoch
+        : undefined
+    const v2EpochStartedAt = cleanV2State
+      ? cleanV2State.epochStartedAt
+      : typeof rawV2EpochStartedAt === 'number' &&
+          Number.isFinite(rawV2EpochStartedAt) &&
+          rawV2EpochStartedAt >= 0
+        ? Math.trunc(rawV2EpochStartedAt)
+        : undefined
+    const stateEpochSecret = cleanV2State?.epochHistory.find(
+      (entry) => entry.epoch === cleanV2State.epoch
+    )?.secretB64
+    const v2EpochSecretB64 =
+      stateEpochSecret ?? (isValidB64Key32(rawV2EpochSecretB64) ? rawV2EpochSecretB64 : undefined)
+    const v2ActiveEpochEventId =
+      typeof rawV2ActiveEpochEventId === 'string' && rawV2ActiveEpochEventId.trim().length > 0
+        ? rawV2ActiveEpochEventId.trim().slice(0, 128)
+        : undefined
+    const v2PendingInviteSecret =
+      rawV2PendingInviteSecret &&
+      typeof rawV2PendingInviteSecret === 'object' &&
+      typeof rawV2PendingInviteSecret.inviteId === 'string' &&
+      rawV2PendingInviteSecret.inviteId.trim().length > 0 &&
+      isValidB64Key32(rawV2PendingInviteSecret.secretB64)
+        ? {
+            inviteId: rawV2PendingInviteSecret.inviteId.trim().slice(0, 32),
+            secretB64: rawV2PendingInviteSecret.secretB64,
+          }
+        : undefined
+
+    v2Fields = {
+      protocolVersion: 2,
+      ...(v2Epoch !== undefined ? { v2Epoch } : {}),
+      ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
+      ...(v2EpochSecretB64 !== undefined ? { v2EpochSecretB64 } : {}),
+      ...(cleanV2State ? { v2State: cleanV2State } : {}),
+      ...(v2ActiveEpochEventId !== undefined ? { v2ActiveEpochEventId } : {}),
+      ...(v2PendingInviteSecret ? { v2PendingInviteSecret } : {}),
+    }
+  } else if (protocolVersion === 1) {
+    v2Fields = { protocolVersion: 1 }
+  }
+
+  return {
+    ...base,
+    channels,
+    moderators: Array.isArray(base.moderators) ? base.moderators : [],
+    bannedPubkeys: Array.isArray(base.bannedPubkeys) ? base.bannedPubkeys : [],
+    relays: Array.isArray(base.relays) ? base.relays : [],
+    unreadCount: 0,
+    mentionCount: 0,
+    ...v2Fields,
+  }
+}
+
+function sanitizeStoredServerMessage(m: ServerMessage): ServerMessage {
+  const {
+    epoch: rawEpoch,
+    roleBadge: rawRoleBadge,
+    editedAt: rawEditedAt,
+    editedBy: rawEditedBy,
+    editedByModerator: rawEditedByModerator,
+    ...rest
+  } = m
+
+  const epoch =
+    typeof rawEpoch === 'number' && Number.isInteger(rawEpoch) && rawEpoch >= 1
+      ? rawEpoch
+      : undefined
+  const roleBadge =
+    rawRoleBadge &&
+    typeof rawRoleBadge === 'object' &&
+    typeof rawRoleBadge.id === 'string' &&
+    rawRoleBadge.id.trim().length > 0 &&
+    typeof rawRoleBadge.name === 'string' &&
+    rawRoleBadge.name.trim().length > 0 &&
+    typeof rawRoleBadge.color === 'string' &&
+    rawRoleBadge.color.trim().length > 0
+      ? {
+          id: rawRoleBadge.id.trim().slice(0, 32),
+          name: rawRoleBadge.name.trim().slice(0, 32),
+          color: rawRoleBadge.color.trim().slice(0, 24),
+        }
+      : undefined
+  const editedAt =
+    typeof rawEditedAt === 'number' && Number.isFinite(rawEditedAt) && rawEditedAt > 0
+      ? Math.trunc(rawEditedAt)
+      : undefined
+  const editedBy =
+    typeof rawEditedBy === 'string' && /^[0-9a-f]{64}$/i.test(rawEditedBy.trim())
+      ? rawEditedBy.trim().toLowerCase()
+      : undefined
+  const editedByModerator =
+    typeof rawEditedByModerator === 'boolean' ? rawEditedByModerator : undefined
+
+  return {
+    ...rest,
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(roleBadge ? { roleBadge } : {}),
+    ...(editedAt !== undefined ? { editedAt } : {}),
+    ...(editedBy !== undefined ? { editedBy } : {}),
+    ...(editedByModerator !== undefined ? { editedByModerator } : {}),
+  }
+}
+
 export function loadJoinedServers(): ServerSummary[] {
   const parsed = safeJsonParse<ServerSummary[]>(safeGet(KEYS.servers), [])
   if (!Array.isArray(parsed)) return []
   return parsed
-    .filter((s) => s && typeof s.id === 'string' && (s.kind === 'virtual' || s.kind === 'nip29') && typeof s.name === 'string')
-    .map((s) => ({
-      ...s,
-      channels: (
-        Array.isArray(s.channels) && s.channels.length > 0
-          ? s.channels
-          : [{ id: s.groupId || 'general', name: s.groupId || 'general' }]
-      ).map((c) => ({ ...c, unreadCount: 0, mentionCount: 0 })),
-      moderators: Array.isArray(s.moderators) ? s.moderators : [],
-      bannedPubkeys: Array.isArray(s.bannedPubkeys) ? s.bannedPubkeys : [],
-      relays: Array.isArray(s.relays) ? s.relays : [],
-      unreadCount: 0,
-      mentionCount: 0,
-    }))
+    .filter(
+      (s) =>
+        s &&
+        typeof s.id === 'string' &&
+        (s.kind === 'virtual' || s.kind === 'nip29') &&
+        typeof s.name === 'string'
+    )
+    .map((s) => sanitizeStoredServerSummary(s, true))
 }
 
 export function saveJoinedServers(servers: ServerSummary[]): void {
-  const clean = servers.slice(0, 40).map((s) => ({
-    ...s,
-    channels: s.channels.map((c) => ({
-      id: c.id,
-      name: c.name,
-      topic: c.topic,
-    })),
-    unreadCount: 0,
-    mentionCount: 0,
-  }))
+  if (isProfileVaultSwapPending()) return
+  const clean = servers.slice(0, 40).map((s) => sanitizeStoredServerSummary(s, false))
   safeSet(KEYS.servers, JSON.stringify(clean))
 }
 
@@ -823,9 +965,9 @@ export function loadServerChannelMessages(serverId: string, channelId: string): 
       needsRewrite = true
       continue
     }
-    clean.push(m)
+    clean.push(sanitizeStoredServerMessage(m))
   }
-  if (needsRewrite) {
+  if (needsRewrite && !isProfileVaultSwapPending()) {
     safeSet(KEYS.serverMsgChannel(serverId, channelId), JSON.stringify(clean.slice(-MAX_MESSAGES_PER_CHANNEL)))
   }
   return clean
@@ -836,6 +978,7 @@ export function saveServerChannelMessages(
   channelId: string,
   messages: ServerMessage[]
 ): void {
+  if (isProfileVaultSwapPending()) return
   const trimmed = messages
     .filter(
       (m) =>
@@ -847,6 +990,7 @@ export function saveServerChannelMessages(
         !isEphemeralPendingMessage(m)
     )
     .slice(-MAX_MESSAGES_PER_CHANNEL)
+    .map((m) => sanitizeStoredServerMessage(m))
   safeSet(KEYS.serverMsgChannel(serverId, channelId), JSON.stringify(trimmed))
 }
 
@@ -1722,7 +1866,38 @@ export function loadDeviceSyncState(): PersistedDeviceSyncState | null {
     v: 1,
     servers:
       rawCrdt.servers && typeof rawCrdt.servers === 'object' && !Array.isArray(rawCrdt.servers)
-        ? rawCrdt.servers
+        ? (() => {
+            const cleaned: Record<string, SyncedServerRecord> = {}
+            for (const [id, entry] of Object.entries(rawCrdt.servers)) {
+              if (!id || !entry || typeof entry !== 'object') continue
+              const joinedAt =
+                typeof entry.joinedAt === 'number' && Number.isFinite(entry.joinedAt)
+                  ? entry.joinedAt
+                  : 0
+              const leftAt =
+                typeof entry.leftAt === 'number' && Number.isFinite(entry.leftAt)
+                  ? entry.leftAt
+                  : 0
+              const updatedAt =
+                typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+                  ? entry.updatedAt
+                  : 0
+              let summary: ServerSummary | undefined
+              if (
+                joinedAt > leftAt &&
+                entry.summary &&
+                typeof entry.summary === 'object' &&
+                typeof entry.summary.id === 'string' &&
+                entry.summary.id === id &&
+                (entry.summary.kind === 'virtual' || entry.summary.kind === 'nip29') &&
+                typeof entry.summary.name === 'string'
+              ) {
+                summary = sanitizeStoredServerSummary(entry.summary, false)
+              }
+              cleaned[id] = { id, joinedAt, leftAt, updatedAt, ...(summary ? { summary } : {}) }
+            }
+            return cleaned
+          })()
         : {},
     serverOrder: sanitizeServerOrderState(rawCrdt.serverOrder),
     trusted:
@@ -1876,6 +2051,7 @@ export function loadDeviceSyncState(): PersistedDeviceSyncState | null {
 }
 
 export function saveDeviceSyncState(state: PersistedDeviceSyncState): void {
+  if (isProfileVaultSwapPending()) return
   const sanitized: PersistedDeviceSyncState = {
     enabled: state.enabled,
     ownerPubkey: state.ownerPubkey,

@@ -17,6 +17,7 @@ import {
   Loader2,
   Maximize2,
   MessageCircle,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -159,6 +160,11 @@ export interface MessageItemProps {
   onReact?: (message: GeoMessage, emoji: string) => void
   resolveReactorName?: (pubkey: string) => string
   onDelete?: (message: GeoMessage) => void
+  canEdit?: boolean
+  onEditMessage?: (message: GeoMessage, nextContent: string) => Promise<boolean> | boolean | void
+  roleBadge?: { id: string; name: string; color: string }
+  editedAt?: number
+  editedByModerator?: boolean
   onRetrySend?: () => void
   onDiscardFailed?: () => void
   onInspectAuthor?: (pubkey: string, nickname: string) => void
@@ -231,6 +237,11 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     onReact,
     resolveReactorName,
     onDelete,
+    canEdit = false,
+    onEditMessage,
+    roleBadge,
+    editedAt,
+    editedByModerator = false,
     onRetrySend,
     onDiscardFailed,
     onInspectAuthor,
@@ -276,6 +287,10 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     })
     const [expandedPickerAnchor, setExpandedPickerAnchor] = useState<DOMRect | null>(null)
     const [copied, setCopied] = useState(false)
+    const [editing, setEditing] = useState(false)
+    const [editDraft, setEditDraft] = useState('')
+    const [savingEdit, setSavingEdit] = useState(false)
+    const editInputRef = useRef<HTMLTextAreaElement | null>(null)
     const quickPickerWrapRef = useRef<HTMLDivElement | null>(null)
     const reactBtnRef = useRef<HTMLButtonElement | null>(null)
     const quickPopoverRef = useRef<HTMLDivElement | null>(null)
@@ -472,6 +487,45 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       setHoveredReaction(null)
       setHoveredZap({ left, top, placement })
     }, [])
+
+    const handleStartEdit = useCallback(() => {
+      if (!canEdit || !onEditMessage) return
+      setEditDraft(message.content)
+      setEditing(true)
+      onToggleActions(null)
+      requestAnimationFrame(() => {
+        const el = editInputRef.current
+        if (el) {
+          el.focus({ preventScroll: true })
+          el.setSelectionRange(el.value.length, el.value.length)
+        }
+      })
+    }, [canEdit, onEditMessage, message.content, onToggleActions])
+
+    const handleCancelEdit = useCallback(() => {
+      setEditing(false)
+      setEditDraft('')
+      setSavingEdit(false)
+    }, [])
+
+    const handleCommitEdit = useCallback(async () => {
+      if (!onEditMessage || savingEdit) return
+      const trimmed = editDraft.trim()
+      if (!trimmed) return
+      if (trimmed === message.content.trim()) {
+        setEditing(false)
+        return
+      }
+      setSavingEdit(true)
+      try {
+        const res = await onEditMessage(message, trimmed)
+        if (res !== false) {
+          setEditing(false)
+        }
+      } finally {
+        setSavingEdit(false)
+      }
+    }, [editDraft, message, onEditMessage, savingEdit])
 
     useEffect(() => {
       if (!hoveredReaction && !hoveredZap) return
@@ -1099,14 +1153,24 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
         })
       }
 
-      // 4. Delete & Event ID
+      // 4. Edit, Delete & Event ID
+      if (canEdit && onEditMessage) {
+        items.push({
+          id: 'msg-edit',
+          label: 'Edit Message',
+          icon: <Pencil size={15} />,
+          dividerBefore: items.length > 0,
+          onSelect: handleStartEdit,
+        })
+      }
+
       if (onDelete) {
         items.push({
           id: 'msg-delete',
           label: 'Delete Message',
           icon: <Trash2 size={15} />,
           danger: true,
-          dividerBefore: items.length > 0,
+          dividerBefore: !(canEdit && onEditMessage) && items.length > 0,
           onSelect: () => onDelete(message),
         })
       } else if (onDiscardFailed && message.isOwn && message.deliveryStatus === 'failed') {
@@ -1115,7 +1179,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           label: 'Delete Failed Message',
           icon: <Trash2 size={15} />,
           danger: true,
-          dividerBefore: items.length > 0,
+          dividerBefore: !(canEdit && onEditMessage) && items.length > 0,
           onSelect: () => onDiscardFailed(),
         })
       }
@@ -1245,6 +1309,15 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 )}
               </button>
 
+              {roleBadge && (
+                <span
+                  className="ag-msg-role-badge"
+                  style={{ '--role-color': roleBadge.color } as React.CSSProperties}
+                >
+                  {roleBadge.name}
+                </span>
+              )}
+
               {isSenderExplicitlyTrusted && !message.isOwn && (
                 <span
                   className="ag-trusted-shield-icon"
@@ -1280,6 +1353,15 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               >
                 {formatClock(message.createdAt)}
               </time>
+
+              {editedAt && (
+                <span
+                  className="ag-msg-edited"
+                  title={`Edited ${formatFullTimestamp(editedAt)}`}
+                >
+                  {editedByModerator ? '(edited by mod)' : '(edited)'}
+                </span>
+              )}
 
               {deliveryIcon}
             </div>
@@ -1317,93 +1399,150 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               </div>
             ))}
 
-          {/* Full-Width Message Text Body (with optional Single-Column Translator Side Inlay) */}
-          {(visibleContent.length > 0 ||
-            translationStatus === 'loading' ||
-            translationStatus === 'pending' ||
-            translationStatus === 'error') && (
+          {/* Inline Edit Box OR Full-Width Message Text Body */}
+          {editing && canEdit ? (
             <div
-              ref={messageBodyRef}
-              onClickCapture={interceptMessageLinkClick}
-              onAuxClickCapture={interceptMessageLinkAuxClick}
+              className="ag-msg-edit-box"
+              onClick={(e) => e.stopPropagation()}
+              data-no-swipe="true"
             >
-              {hideRawUntranslatedBody ? (
-                translationStatus === 'loading' ? (
-                  <div className="ag-translator-inline-status">
-                    <Loader2 size={12} className="ag-spin" />
-                    <span>{translationLoadingLabel || 'Translating…'}</span>
-                  </div>
-                ) : translationStatus === 'pending' ? (
-                  <div className="ag-translator-inline-status pending">
-                    <span>Queued…</span>
-                  </div>
-                ) : null
-              ) : visibleContent.length > 0 ? (
-                originalContentInlay ? (
-                  <div className="ag-msg-translation-row">
-                    <div className="ag-msg-translated-main">
-                      <RichMessageContent
-                        content={visibleContent}
-                        chatActions
-                        linkPreviewMode={linkPreviewMode}
-                        onTuneGeohash={onTuneGeohash}
-                        onClickMention={onClickMention}
-                        highlightQuery={highlightQuery}
-                        knownHandles={knownHandles}
-                      />
-                    </div>
-                    <aside className="ag-msg-original-inlay" aria-label="Original message">
-                      {originalContentInlay}
-                    </aside>
-                  </div>
-                ) : (
-                  <RichMessageContent
-                    content={visibleContent}
-                    chatActions
-                    linkPreviewMode={linkPreviewMode}
-                    onTuneGeohash={onTuneGeohash}
-                    onClickMention={onClickMention}
-                    highlightQuery={highlightQuery}
-                    knownHandles={knownHandles}
-                  />
-                )
-              ) : null}
-
-              {translationBadge && (
-                <div className="ag-translator-msg-meta" title={translationBadge}>
-                  <Languages size={11} style={{ flexShrink: 0 }} aria-hidden="true" />
-                  <span>{translationBadge}</span>
+              <textarea
+                ref={editInputRef}
+                className="ag-msg-edit-input"
+                rows={2}
+                value={editDraft}
+                disabled={savingEdit}
+                aria-label="Edit message text"
+                onChange={(e) => setEditDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    handleCancelEdit()
+                  } else if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    void handleCommitEdit()
+                  }
+                }}
+              />
+              <div className="ag-msg-edit-actions">
+                <span className="ag-msg-edit-hint">Enter to save · Esc to cancel</span>
+                <div className="ag-msg-edit-btns">
+                  <button
+                    type="button"
+                    className="ag-btn ag-btn-ghost ag-btn-xs"
+                    disabled={savingEdit}
+                    onClick={handleCancelEdit}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-btn ag-btn-primary ag-btn-xs"
+                    disabled={savingEdit || !editDraft.trim()}
+                    onClick={() => void handleCommitEdit()}
+                  >
+                    {savingEdit ? <Loader2 size={11} className="ag-spin" /> : 'Save'}
+                  </button>
                 </div>
-              )}
+              </div>
+            </div>
+          ) : (
+            (visibleContent.length > 0 ||
+              translationStatus === 'loading' ||
+              translationStatus === 'pending' ||
+              translationStatus === 'error') && (
+              <div
+                ref={messageBodyRef}
+                onClickCapture={interceptMessageLinkClick}
+                onAuxClickCapture={interceptMessageLinkAuxClick}
+              >
+                {hideRawUntranslatedBody ? (
+                  translationStatus === 'loading' ? (
+                    <div className="ag-translator-inline-status">
+                      <Loader2 size={12} className="ag-spin" />
+                      <span>{translationLoadingLabel || 'Translating…'}</span>
+                    </div>
+                  ) : translationStatus === 'pending' ? (
+                    <div className="ag-translator-inline-status pending">
+                      <span>Queued…</span>
+                    </div>
+                  ) : null
+                ) : visibleContent.length > 0 ? (
+                  originalContentInlay ? (
+                    <div className="ag-msg-translation-row">
+                      <div className="ag-msg-translated-main">
+                        <RichMessageContent
+                          content={visibleContent}
+                          chatActions
+                          linkPreviewMode={linkPreviewMode}
+                          onTuneGeohash={onTuneGeohash}
+                          onClickMention={onClickMention}
+                          highlightQuery={highlightQuery}
+                          knownHandles={knownHandles}
+                        />
+                      </div>
+                      <aside className="ag-msg-original-inlay" aria-label="Original message">
+                        {originalContentInlay}
+                      </aside>
+                    </div>
+                  ) : (
+                    <RichMessageContent
+                      content={visibleContent}
+                      chatActions
+                      linkPreviewMode={linkPreviewMode}
+                      onTuneGeohash={onTuneGeohash}
+                      onClickMention={onClickMention}
+                      highlightQuery={highlightQuery}
+                      knownHandles={knownHandles}
+                    />
+                  )
+                ) : null}
 
-              {translationStatus === 'error' && (
-                <div className="ag-translator-error-wrap">
-                  <div className="ag-translator-inline-status error">
-                    <AlertCircle size={12} />
-                    <span className="truncate">{translationError || 'Translation failed'}</span>
-                    {onRetryTranslation && (
-                      <button
-                        type="button"
-                        className="ag-translator-retry-btn"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onRetryTranslation()
-                        }}
-                      >
-                        <RefreshCw size={11} />
-                        <span>Retry</span>
-                      </button>
+                {grouped && editedAt && (
+                  <span
+                    className="ag-msg-edited ag-msg-edited-grouped"
+                    title={`Edited ${formatFullTimestamp(editedAt)}`}
+                  >
+                    {editedByModerator ? '(edited by mod)' : '(edited)'}
+                  </span>
+                )}
+
+                {translationBadge && (
+                  <div className="ag-translator-msg-meta" title={translationBadge}>
+                    <Languages size={11} style={{ flexShrink: 0 }} aria-hidden="true" />
+                    <span>{translationBadge}</span>
+                  </div>
+                )}
+
+                {translationStatus === 'error' && (
+                  <div className="ag-translator-error-wrap">
+                    <div className="ag-translator-inline-status error">
+                      <AlertCircle size={12} />
+                      <span className="truncate">{translationError || 'Translation failed'}</span>
+                      {onRetryTranslation && (
+                        <button
+                          type="button"
+                          className="ag-translator-retry-btn"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onRetryTranslation()
+                          }}
+                        >
+                          <RefreshCw size={11} />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                    </div>
+                    {underlyingCollapsed && hideRawUntranslatedBody && visibleContent.length > 0 && (
+                      <div className="ag-translator-error-fallback">
+                        <span className="ag-translator-error-fallback-label">Original:</span>{' '}
+                        {visibleContent}
+                      </div>
                     )}
                   </div>
-                  {underlyingCollapsed && hideRawUntranslatedBody && visibleContent.length > 0 && (
-                    <div className="ag-translator-error-fallback">
-                      <span className="ag-translator-error-fallback-label">Original:</span>{' '}
-                      {visibleContent}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )
           )}
 
           {/* Inline Cashu Ecash Token Claim Cards */}
@@ -1783,6 +1922,18 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               <Copy size={15} />
             )}
           </button>
+
+          {canEdit && onEditMessage && (
+            <button
+              type="button"
+              className="ag-msg-act-btn"
+              onClick={handleStartEdit}
+              title="Edit"
+              aria-label="Edit message"
+            >
+              <Pencil size={14} />
+            </button>
+          )}
 
           {onDelete && (
             <button

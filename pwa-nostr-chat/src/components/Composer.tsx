@@ -12,6 +12,7 @@ import {
   Loader2,
   Lock,
   Mic,
+  VolumeX,
   X,
 } from 'lucide-react'
 import type {
@@ -61,6 +62,8 @@ function isMobileCameraCaptureDevice(): boolean {
 export interface ComposerProps {
   engine: AgnostrEngine
   externalDraftToken: { id: number; text: string } | null
+  isMutedInActiveServer?: boolean
+  canSendMessage?: boolean
   onSent?: (isDm: boolean) => void
 }
 
@@ -79,6 +82,8 @@ type AutocompleteMode =
 export const Composer: React.FC<ComposerProps> = ({
   engine,
   externalDraftToken,
+  isMutedInActiveServer,
+  canSendMessage,
   onSent,
 }) => {
   const [draft, setDraft] = useState('')
@@ -396,12 +401,26 @@ export const Composer: React.FC<ComposerProps> = ({
     })
   }
 
+  const effectiveMuted = isServer
+    ? Boolean(isMutedInActiveServer ?? engine.servers.isMutedInActiveServer)
+    : false
+  const effectiveCanSend = isServer
+    ? (canSendMessage ?? engine.servers.myPermissions.sendMessages)
+    : true
+  const isSendRestricted = isServer && (effectiveMuted || !effectiveCanSend)
+  const myMutedUntil = useMemo(() => {
+    if (!effectiveMuted || !isServer) return null
+    const selfMember = engine.servers.members.find((m) => m.isSelf)
+    return selfMember?.mutedUntil ?? null
+  }, [effectiveMuted, isServer, engine.servers.members])
+
   const canSign =
-    engine.identity.signMode === 'auto'
+    !isSendRestricted &&
+    (engine.identity.signMode === 'auto'
       ? Boolean(engine.identity.activePubkey)
       : engine.identity.signMode === 'extension'
         ? engine.identity.hasNip07
-        : engine.identity.localSecretValid
+        : engine.identity.localSecretValid)
 
   const { pushToast } = engine
 
@@ -1512,8 +1531,23 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        {/* Sleek Full-Width Input Bar OR Voice Recorder Bar */}
-        {voiceMode ? (
+        {/* Sleek Full-Width Input Bar OR Read-Only Muted/Restricted Banner OR Voice Recorder Bar */}
+        {isSendRestricted ? (
+          <div className="ag-composer-restricted-banner" role="status" aria-live="polite">
+            {effectiveMuted ? (
+              <VolumeX size={15} aria-hidden="true" />
+            ) : (
+              <Lock size={15} aria-hidden="true" />
+            )}
+            <span>
+              {effectiveMuted
+                ? myMutedUntil
+                  ? `You are muted in this group until ${new Date(myMutedUntil * 1000).toLocaleString()}`
+                  : 'You are muted in this group'
+                : "You don't have permission to send messages here"}
+            </span>
+          </div>
+        ) : voiceMode ? (
           <VoiceRecorderBar
             isDm={isViolet}
             hasBanner={Boolean(activeReply)}

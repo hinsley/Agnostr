@@ -39,10 +39,12 @@ import {
   computeDmMessageVersion,
   computeDmScopeDigest,
   computeScopeDigest,
+  computeServerScopeDigest,
   createEmptyCrdtState,
   detectDeviceLabel,
   deviceCheckpointFilters,
   collectDeviceCheckpoint,
+  encodeServerKnownToken,
   DEVICE_SYNC_CHECKPOINT_DEBOUNCE_MS,
   DEVICE_SYNC_HELLO_INTERVAL_MS,
   DEVICE_SYNC_ONLINE_TTL_MS,
@@ -63,8 +65,10 @@ import {
   mergeCrdtStates,
   parseDeviceSyncCheckpointEvent,
   parseDeviceSyncEphemeralEvent,
+  parseServerKnownTokens,
   reconcileLocalSnapshotIntoCrdt,
   sanitizeSyncedDevicesMap,
+  sanitizeSyncedServerMessage,
   utf8ByteLength,
   type LocalSyncSnapshot,
 } from '../lib/deviceSync.ts'
@@ -688,17 +692,24 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
 
     const serverMap = new Map<string, ServerMessage[]>()
     for (const server of snapshotRef.current.joinedServers.slice(0, 20)) {
-      const banned = new Set(server.bannedPubkeys.map((p) => p.toLowerCase()))
+      const banned = new Set([
+        ...server.bannedPubkeys.map((p) => p.toLowerCase()),
+        ...(server.v2State?.bannedPubkeys ?? []).map((p) => p.toLowerCase()),
+      ])
+      const deletedIds = new Set(server.v2State?.deletedMessageIds ?? [])
       for (const ch of server.channels.slice(0, 8)) {
         const key = encodeServerScopeKey(server.id, ch.id)
-        const cached = loadServerChannelMessages(server.id, ch.id).filter(
-          (m) =>
-            !m.isSystem &&
-            !isStuckMediaPlaceholder(m) &&
-            !isEphemeralPendingMessage(m) &&
-            !blocked.has(m.pubkey.toLowerCase()) &&
-            !banned.has(m.pubkey.toLowerCase())
-        )
+        const cached = loadServerChannelMessages(server.id, ch.id)
+          .filter(
+            (m) =>
+              !m.isSystem &&
+              !isStuckMediaPlaceholder(m) &&
+              !isEphemeralPendingMessage(m) &&
+              !blocked.has(m.pubkey.toLowerCase()) &&
+              !banned.has(m.pubkey.toLowerCase()) &&
+              !deletedIds.has(m.id)
+          )
+          .map((m) => sanitizeSyncedServerMessage(m))
         if (cached.length > 0) {
           serverMap.set(key, cached.slice(-150))
         }
@@ -786,7 +797,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     }
     const server: Record<string, DeviceSyncScopeDigest> = {}
     for (const [k, msgs] of serverMap.entries()) {
-      server[k] = computeScopeDigest(msgs)
+      server[k] = computeServerScopeDigest(msgs)
     }
     const bitchat: Record<string, DeviceSyncScopeDigest> = {}
     for (const [gh, msgs] of bitchatMap.entries()) {
@@ -1068,9 +1079,9 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
         for (const [scopeKey, msgs] of Object.entries(tail.server)) {
           const decoded = decodeServerScopeKey(scopeKey)
           if (decoded && Array.isArray(msgs) && msgs.length > 0) {
-            const clean = msgs.filter(
-              (m) => !isStuckMediaPlaceholder(m) && !isEphemeralPendingMessage(m)
-            )
+            const clean = msgs
+              .filter((m) => !isStuckMediaPlaceholder(m) && !isEphemeralPendingMessage(m))
+              .map((m) => sanitizeSyncedServerMessage(m))
             if (clean.length < msgs.length) sawRemotePollution = true
             if (clean.length > 0) {
               added += callbacksRef.current.onMergeServerMessages(
@@ -1249,8 +1260,15 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
         const serverRec = crdtRef.current.servers[decoded.serverId]
         if (!serverRec || serverRec.leftAt >= serverRec.joinedAt || !serverRec.summary) continue
         const localDigest = localDigests.server[scopeKey]
-        if (!localDigest || localDigest.hash !== remoteDigest.hash) {
-          const knownIds = (serverMap.get(scopeKey) ?? []).map((m) => m.id).slice(-200)
+        const useVersions = typeof remoteDigest.versionsHash === 'string'
+        if (
+          !localDigest ||
+          localDigest.hash !== remoteDigest.hash ||
+          (useVersions && localDigest.versionsHash !== remoteDigest.versionsHash)
+        ) {
+          const knownIds = (serverMap.get(scopeKey) ?? [])
+            .map((m) => (useVersions ? encodeServerKnownToken(m) : m.id))
+            .slice(-200)
           scopes.push({ kind: 'server', key: scopeKey, knownIds })
         }
       }
@@ -1389,7 +1407,10 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
           } else if (req.kind === 'server') {
             const msgs = serverMap.get(req.key)
             if (!msgs) continue
-            const missing = msgs.filter((m) => !known.has(m.id))
+            const knownEditAt = parseServerKnownTokens(req.knownIds)
+            const missing = msgs.filter(
+              (m) => !knownEditAt.has(m.id) || (m.editedAt ?? 0) > (knownEditAt.get(m.id) ?? 0)
+            )
             if (missing.length === 0) continue
             const chunks = buildMessageChunkPackets({
               deviceId: deviceIdRef.current,
@@ -1493,7 +1514,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
             added = callbacksRef.current.onMergeServerMessages(
               decoded.serverId,
               decoded.channelId,
-              cleanChunk as ServerMessage[]
+              (cleanChunk as ServerMessage[]).map((m) => sanitizeSyncedServerMessage(m))
             )
           }
         } else if (packet.scopeKind === 'bitchat') {
@@ -1769,8 +1790,12 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       t.messages.slice(-150).filter(m => !isEphemeralPendingMessage(m) && !isStuckMediaPlaceholder(m))
     ).versionsHash).join(':')
     const bitchatTail = activeBitchatMessages[activeBitchatMessages.length - 1]?.id ?? ''
-    const serverTail = activeServerMessages[activeServerMessages.length - 1]?.id ?? ''
-    return `${dmSignature}:${activeBitchatMessages.length}:${bitchatTail}:${activeServerMessages.length}:${serverTail}`
+    const serverSignature = computeServerScopeDigest(
+      activeServerMessages
+        .slice(-150)
+        .filter((m) => !m.isSystem && !isEphemeralPendingMessage(m) && !isStuckMediaPlaceholder(m))
+    ).versionsHash
+    return `${dmSignature}:${activeBitchatMessages.length}:${bitchatTail}:${activeServerMessages.length}:${serverSignature}`
   }, [dmThreads, activeBitchatMessages, activeServerMessages])
 
   const prevMsgSigRef = useRef<string>(msgActivitySignature)

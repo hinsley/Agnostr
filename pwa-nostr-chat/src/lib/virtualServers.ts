@@ -34,6 +34,7 @@ import {
   hasUploadedGroupPicture,
   sanitizeGroupSpecifier,
 } from '../utils/groupIcon.ts'
+import { parseV2InviteCode } from './secureGroupV2.ts'
 
 export const KIND_VIRTUAL_MANIFEST = 30078
 export const KIND_VIRTUAL_CHAT = 9
@@ -588,6 +589,10 @@ export function encodeServerInvite(
 export function parseServerInvite(rawInput: string): ServerInvite | null {
   const trimmed = rawInput.trim()
   if (!trimmed) return null
+
+  // 0. Extract ag2.<base64url> E2EE Group Protocol v2 revocable invite
+  const v2Invite = parseV2InviteCode(trimmed)
+  if (v2Invite) return v2Invite
 
   // 1. Extract ag1.<base64url> from URL hash, query, or plain code
   const agMatch = trimmed.match(/ag1\.[A-Za-z0-9_-]+/)

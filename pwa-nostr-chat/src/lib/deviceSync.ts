@@ -39,11 +39,17 @@ import type {
   PinnedChannel,
   TrustedPeerEntry,
 } from '../types/protocol.ts'
-import type { ServerMessage, ServerSummary } from '../types/servers.ts'
+import type {
+  GroupEpochSecretEntry,
+  SecureGroupStateV2,
+  ServerMessage,
+  ServerSummary,
+} from '../types/servers.ts'
 import type { CallTranscriptSyncPayload } from '../types/transcription.ts'
 import { verifyEventCached } from './bitchatProtocol.ts'
 import { computeCallTranscriptCollectionHash } from './callTranscriptStore.ts'
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
+import { base64UrlDecodeV2, sanitizeSecureGroupStateV2 } from './secureGroupV2.ts'
 
 /** Ephemeral Nostr kind for live silent sibling-device sync */
 export const KIND_DEVICE_SYNC_EPHEMERAL = 25055
@@ -185,17 +191,301 @@ function sha256ShortHex(input: string): string {
   return bytesToHex(sha256(utf8Encoder.encode(input))).slice(0, 16)
 }
 
+function isValidB64Key32(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const decoded = base64UrlDecodeV2(raw)
+  return Boolean(decoded && decoded.length === 32)
+}
+
 function stripServerRuntimeCounts(server: ServerSummary): ServerSummary {
+  const {
+    protocolVersion: rawProtocolVersion,
+    v2Epoch: rawV2Epoch,
+    v2EpochStartedAt: rawV2EpochStartedAt,
+    v2EpochSecretB64: rawV2EpochSecretB64,
+    v2State: rawV2State,
+    v2ActiveEpochEventId: rawV2ActiveEpochEventId,
+    v2PendingInviteSecret: rawV2PendingInviteSecret,
+    ...base
+  } = server
+
+  const cleanV2State = rawV2State !== undefined ? sanitizeSecureGroupStateV2(rawV2State) : null
+  const protocolVersion: 1 | 2 | undefined =
+    cleanV2State !== null || rawProtocolVersion === 2
+      ? 2
+      : rawProtocolVersion === 1
+        ? 1
+        : undefined
+
+  let v2Fields: Partial<ServerSummary> = {}
+  if (protocolVersion === 2) {
+    const v2Epoch = cleanV2State
+      ? cleanV2State.epoch
+      : typeof rawV2Epoch === 'number' && Number.isInteger(rawV2Epoch) && rawV2Epoch >= 1
+        ? rawV2Epoch
+        : undefined
+    const v2EpochStartedAt = cleanV2State
+      ? cleanV2State.epochStartedAt
+      : typeof rawV2EpochStartedAt === 'number' &&
+          Number.isFinite(rawV2EpochStartedAt) &&
+          rawV2EpochStartedAt >= 0
+        ? Math.trunc(rawV2EpochStartedAt)
+        : undefined
+    const stateEpochSecret = cleanV2State?.epochHistory.find(
+      (entry) => entry.epoch === cleanV2State.epoch
+    )?.secretB64
+    const v2EpochSecretB64 =
+      stateEpochSecret ?? (isValidB64Key32(rawV2EpochSecretB64) ? rawV2EpochSecretB64 : undefined)
+    const v2ActiveEpochEventId =
+      typeof rawV2ActiveEpochEventId === 'string' && rawV2ActiveEpochEventId.trim().length > 0
+        ? rawV2ActiveEpochEventId.trim().slice(0, 128)
+        : undefined
+    const v2PendingInviteSecret =
+      rawV2PendingInviteSecret &&
+      typeof rawV2PendingInviteSecret === 'object' &&
+      typeof rawV2PendingInviteSecret.inviteId === 'string' &&
+      rawV2PendingInviteSecret.inviteId.trim().length > 0 &&
+      isValidB64Key32(rawV2PendingInviteSecret.secretB64)
+        ? {
+            inviteId: rawV2PendingInviteSecret.inviteId.trim().slice(0, 32),
+            secretB64: rawV2PendingInviteSecret.secretB64,
+          }
+        : undefined
+
+    v2Fields = {
+      protocolVersion: 2,
+      ...(v2Epoch !== undefined ? { v2Epoch } : {}),
+      ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
+      ...(v2EpochSecretB64 !== undefined ? { v2EpochSecretB64 } : {}),
+      ...(cleanV2State ? { v2State: cleanV2State } : {}),
+      ...(v2ActiveEpochEventId !== undefined ? { v2ActiveEpochEventId } : {}),
+      ...(v2PendingInviteSecret ? { v2PendingInviteSecret } : {}),
+    }
+  } else if (protocolVersion === 1) {
+    v2Fields = { protocolVersion: 1 }
+  }
+
   return {
-    ...server,
-    channels: server.channels.map((c) => ({
+    ...base,
+    channels: (Array.isArray(base.channels) ? base.channels : []).map((c) => ({
       id: c.id,
       name: c.name,
-      topic: c.topic,
+      ...(c.topic !== undefined ? { topic: c.topic } : {}),
     })),
+    moderators: Array.isArray(base.moderators) ? base.moderators : [],
+    bannedPubkeys: Array.isArray(base.bannedPubkeys) ? base.bannedPubkeys : [],
+    relays: Array.isArray(base.relays) ? base.relays : [],
     unreadCount: 0,
     mentionCount: 0,
+    ...v2Fields,
   }
+}
+
+function mergeEpochHistoryUnion(
+  winner: ServerSummary,
+  fallback: ServerSummary
+): GroupEpochSecretEntry[] {
+  const byEpoch = new Map<number, GroupEpochSecretEntry>()
+
+  const insertEntry = (entry: GroupEpochSecretEntry, preferNew: boolean) => {
+    if (!Number.isInteger(entry.epoch) || entry.epoch < 1 || !isValidB64Key32(entry.secretB64)) {
+      return
+    }
+    const cleanStartedAt =
+      typeof entry.startedAt === 'number' && Number.isFinite(entry.startedAt) && entry.startedAt >= 0
+        ? Math.trunc(entry.startedAt)
+        : 0
+    const existing = byEpoch.get(entry.epoch)
+    if (!existing) {
+      byEpoch.set(entry.epoch, {
+        epoch: entry.epoch,
+        secretB64: entry.secretB64,
+        startedAt: cleanStartedAt,
+      })
+      return
+    }
+    if (preferNew) {
+      byEpoch.set(entry.epoch, {
+        epoch: entry.epoch,
+        secretB64: entry.secretB64,
+        startedAt:
+          cleanStartedAt > 0
+            ? cleanStartedAt
+            : existing.secretB64 === entry.secretB64
+              ? existing.startedAt
+              : 0,
+      })
+    } else if (existing.startedAt === 0 && cleanStartedAt > 0 && existing.secretB64 === entry.secretB64) {
+      byEpoch.set(entry.epoch, { ...existing, startedAt: cleanStartedAt })
+    }
+  }
+
+  for (const entry of fallback.v2State?.epochHistory ?? []) {
+    insertEntry(entry, false)
+  }
+  if (
+    typeof fallback.v2Epoch === 'number' &&
+    Number.isInteger(fallback.v2Epoch) &&
+    fallback.v2Epoch >= 1 &&
+    isValidB64Key32(fallback.v2EpochSecretB64)
+  ) {
+    insertEntry(
+      {
+        epoch: fallback.v2Epoch,
+        secretB64: fallback.v2EpochSecretB64,
+        startedAt: fallback.v2EpochStartedAt ?? 0,
+      },
+      false
+    )
+  }
+
+  for (const entry of winner.v2State?.epochHistory ?? []) {
+    insertEntry(entry, true)
+  }
+  if (
+    typeof winner.v2Epoch === 'number' &&
+    Number.isInteger(winner.v2Epoch) &&
+    winner.v2Epoch >= 1 &&
+    isValidB64Key32(winner.v2EpochSecretB64)
+  ) {
+    insertEntry(
+      {
+        epoch: winner.v2Epoch,
+        secretB64: winner.v2EpochSecretB64,
+        startedAt: winner.v2EpochStartedAt ?? 0,
+      },
+      !byEpoch.has(winner.v2Epoch)
+    )
+  }
+
+  return Array.from(byEpoch.values()).sort((x, y) => x.epoch - y.epoch)
+}
+
+function compareSyncedV2ServerSummaries(
+  a: ServerSummary,
+  aRecUpdatedAt: number,
+  b: ServerSummary,
+  bRecUpdatedAt: number
+): number {
+  const epochA = a.v2State?.epoch ?? a.v2Epoch ?? 0
+  const epochB = b.v2State?.epoch ?? b.v2Epoch ?? 0
+  if (epochB !== epochA) return epochB - epochA
+
+  const revA = a.v2State?.rev ?? a.rev ?? 0
+  const revB = b.v2State?.rev ?? b.rev ?? 0
+  if (revB !== revA) return revB - revA
+
+  const stateUpdA = a.v2State?.updatedAt ?? a.v2EpochStartedAt ?? 0
+  const stateUpdB = b.v2State?.updatedAt ?? b.v2EpochStartedAt ?? 0
+  if (stateUpdB !== stateUpdA) return stateUpdB - stateUpdA
+
+  const hasStateA = a.v2State ? 1 : 0
+  const hasStateB = b.v2State ? 1 : 0
+  if (hasStateB !== hasStateA) return hasStateB - hasStateA
+
+  if (bRecUpdatedAt !== aRecUpdatedAt) return bRecUpdatedAt - aRecUpdatedAt
+
+  const evCmp = (b.v2ActiveEpochEventId ?? '').localeCompare(a.v2ActiveEpochEventId ?? '')
+  if (evCmp !== 0) return evCmp
+
+  const secCmp = (b.v2EpochSecretB64 ?? '').localeCompare(a.v2EpochSecretB64 ?? '')
+  if (secCmp !== 0) return secCmp
+
+  return b.name.localeCompare(a.name)
+}
+
+/**
+ * Commutatively merges two synced `ServerSummary` copies for the same server ID:
+ * - v2 (`protocolVersion === 2`) always supersedes legacy v1 for the same `server.id`.
+ * - Between two v2 records, higher `(v2Epoch, v2State.rev, v2State.updatedAt)` wins canonically,
+ *   while `epochHistory` is always merged as a union by `epoch` so neither device loses prior secrets.
+ */
+export function mergeSyncedServerSummaries(
+  aRaw: ServerSummary,
+  bRaw: ServerSummary,
+  aRecUpdatedAt = 0,
+  bRecUpdatedAt = 0
+): ServerSummary {
+  const a = stripServerRuntimeCounts(aRaw)
+  const b = stripServerRuntimeCounts(bRaw)
+  const aIsV2 = a.protocolVersion === 2
+  const bIsV2 = b.protocolVersion === 2
+
+  if (aIsV2 && !bIsV2) {
+    return stripServerRuntimeCounts({
+      ...a,
+      encryptionKeyB64: a.encryptionKeyB64 ?? b.encryptionKeyB64,
+    })
+  }
+  if (!aIsV2 && bIsV2) {
+    return stripServerRuntimeCounts({
+      ...b,
+      encryptionKeyB64: b.encryptionKeyB64 ?? a.encryptionKeyB64,
+    })
+  }
+
+  if (aIsV2 && bIsV2) {
+    const cmp = compareSyncedV2ServerSummaries(a, aRecUpdatedAt, b, bRecUpdatedAt)
+    const winner = cmp > 0 ? b : a
+    const fallback = cmp > 0 ? a : b
+    const mergedEpochHistory = mergeEpochHistoryUnion(winner, fallback)
+
+    const winnerEpoch = winner.v2State?.epoch ?? winner.v2Epoch ?? 0
+    const fallbackEpoch = fallback.v2State?.epoch ?? fallback.v2Epoch ?? 0
+
+    let mergedV2State: SecureGroupStateV2 | undefined
+    if (winner.v2State) {
+      mergedV2State = {
+        ...winner.v2State,
+        epochHistory: mergedEpochHistory,
+      }
+    } else if (fallback.v2State && fallback.v2State.epoch === winnerEpoch) {
+      mergedV2State = {
+        ...fallback.v2State,
+        epochHistory: mergedEpochHistory,
+      }
+    }
+
+    const v2Epoch = mergedV2State?.epoch ?? winner.v2Epoch ?? fallback.v2Epoch
+    const v2EpochStartedAt =
+      mergedV2State?.epochStartedAt ?? winner.v2EpochStartedAt ?? fallback.v2EpochStartedAt
+    const v2EpochSecretB64 =
+      mergedEpochHistory.find((entry) => entry.epoch === v2Epoch)?.secretB64 ??
+      winner.v2EpochSecretB64 ??
+      fallback.v2EpochSecretB64
+    const v2ActiveEpochEventId =
+      winner.v2ActiveEpochEventId ??
+      (winnerEpoch === fallbackEpoch ? fallback.v2ActiveEpochEventId : undefined)
+    const v2PendingInviteSecret =
+      winner.v2PendingInviteSecret ??
+      (!winner.v2State && winnerEpoch === fallbackEpoch
+        ? fallback.v2PendingInviteSecret
+        : undefined)
+
+    return stripServerRuntimeCounts({
+      ...winner,
+      encryptionKeyB64: winner.encryptionKeyB64 ?? fallback.encryptionKeyB64,
+      protocolVersion: 2,
+      ...(v2Epoch !== undefined ? { v2Epoch } : {}),
+      ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
+      ...(v2EpochSecretB64 !== undefined ? { v2EpochSecretB64 } : {}),
+      ...(mergedV2State ? { v2State: mergedV2State } : {}),
+      ...(v2ActiveEpochEventId !== undefined ? { v2ActiveEpochEventId } : {}),
+      ...(v2PendingInviteSecret ? { v2PendingInviteSecret } : {}),
+    })
+  }
+
+  const bWins =
+    b.rev > a.rev ||
+    (b.rev === a.rev &&
+      (bRecUpdatedAt > aRecUpdatedAt ||
+        (bRecUpdatedAt === aRecUpdatedAt && b.name.localeCompare(a.name) > 0)))
+  const winner = bWins ? b : a
+  const fallback = bWins ? a : b
+  return stripServerRuntimeCounts({
+    ...winner,
+    encryptionKeyB64: winner.encryptionKeyB64 ?? fallback.encryptionKeyB64,
+  })
 }
 
 function areServersEqual(a: ServerSummary | undefined, b: ServerSummary | undefined): boolean {
@@ -385,10 +675,25 @@ export function reconcileLocalSnapshotIntoCrdt(
       }
       changed = true
     } else if (!areServersEqual(existing.summary, cleanSummary)) {
+      let nextSummary = cleanSummary
+      if (
+        existing.summary?.protocolVersion === 2 &&
+        cleanSummary.protocolVersion === 2 &&
+        cleanSummary.v2State
+      ) {
+        const mergedHistory = mergeEpochHistoryUnion(cleanSummary, existing.summary)
+        nextSummary = stripServerRuntimeCounts({
+          ...cleanSummary,
+          v2State: {
+            ...cleanSummary.v2State,
+            epochHistory: mergedHistory,
+          },
+        })
+      }
       nextServers[id] = {
         ...existing,
         updatedAt: Math.max(nowMs, existing.updatedAt + 1),
-        summary: cleanSummary,
+        summary: nextSummary,
       }
       changed = true
     }
@@ -764,19 +1069,11 @@ export function mergeCrdtStates(
     let summary: ServerSummary | undefined
     if (joinedAt > leftAt) {
       if (a.summary && !b.summary) {
-        summary = a.summary
+        summary = stripServerRuntimeCounts(a.summary)
       } else if (!a.summary && b.summary) {
-        summary = b.summary
+        summary = stripServerRuntimeCounts(b.summary)
       } else if (a.summary && b.summary) {
-        const bWins =
-          b.summary.rev > a.summary.rev ||
-          (b.summary.rev === a.summary.rev && b.updatedAt > a.updatedAt)
-        const winner = bWins ? b.summary : a.summary
-        const fallback = bWins ? a.summary : b.summary
-        summary = stripServerRuntimeCounts({
-          ...winner,
-          encryptionKeyB64: winner.encryptionKeyB64 ?? fallback.encryptionKeyB64,
-        })
+        summary = mergeSyncedServerSummaries(a.summary, b.summary, a.updatedAt, b.updatedAt)
       }
     }
 
@@ -1329,15 +1626,27 @@ export function computeCrdtStateHash(crdt: DeviceSyncCrdtState): string {
       .sort()
       .map((k) => {
         const s = crdt.servers[k]
+        const sum = s.summary
         return [
           k,
           s.joinedAt,
           s.leftAt,
-          s.summary?.rev ?? 0,
-          s.summary?.name ?? '',
-          s.summary?.channels.map((c) => c.id).join(',') ?? '',
-          s.summary?.moderators.join(',') ?? '',
-          s.summary?.bannedPubkeys.join(',') ?? '',
+          sum?.rev ?? 0,
+          sum?.name ?? '',
+          sum?.channels.map((c) => c.id).join(',') ?? '',
+          sum?.moderators.join(',') ?? '',
+          sum?.bannedPubkeys.join(',') ?? '',
+          ...(sum?.protocolVersion === 2
+            ? [
+                2,
+                sum.v2State?.epoch ?? sum.v2Epoch ?? 0,
+                sum.v2State?.rev ?? 0,
+                sum.v2State?.updatedAt ?? sum.v2EpochStartedAt ?? 0,
+                sum.v2ActiveEpochEventId ?? '',
+                (sum.v2State?.epochHistory ?? []).map((e) => e.epoch).join(','),
+                sum.v2PendingInviteSecret?.inviteId ?? '',
+              ]
+            : []),
         ]
       }),
     serverOrder: [crdt.serverOrder?.updatedAt ?? 0, crdt.serverOrder?.ids ?? []],
@@ -1414,6 +1723,295 @@ export function computeDmMessageVersion(m: DmMessage): string {
 export function computeDmScopeDigest(messages: readonly DmMessage[]): DeviceSyncScopeDigest {
   return { ...computeScopeDigest(messages),
     versionsHash: sha256ShortHex(messages.map(computeDmMessageVersion).sort().join('|')) }
+}
+
+/** Sanitizes v2 metadata fields (`epoch`, `roleBadge`, `editedAt`, `editedBy`, `editedByModerator`) on a synced ServerMessage. */
+export function sanitizeSyncedServerMessage(m: ServerMessage): ServerMessage {
+  const {
+    epoch: rawEpoch,
+    roleBadge: rawRoleBadge,
+    editedAt: rawEditedAt,
+    editedBy: rawEditedBy,
+    editedByModerator: rawEditedByModerator,
+    ...rest
+  } = m
+
+  const epoch =
+    typeof rawEpoch === 'number' && Number.isInteger(rawEpoch) && rawEpoch >= 1
+      ? rawEpoch
+      : undefined
+  const roleBadge =
+    rawRoleBadge &&
+    typeof rawRoleBadge === 'object' &&
+    typeof rawRoleBadge.id === 'string' &&
+    rawRoleBadge.id.trim().length > 0 &&
+    typeof rawRoleBadge.name === 'string' &&
+    rawRoleBadge.name.trim().length > 0 &&
+    typeof rawRoleBadge.color === 'string' &&
+    rawRoleBadge.color.trim().length > 0
+      ? {
+          id: rawRoleBadge.id.trim().slice(0, 32),
+          name: rawRoleBadge.name.trim().slice(0, 32),
+          color: rawRoleBadge.color.trim().slice(0, 24),
+        }
+      : undefined
+  const editedAt =
+    typeof rawEditedAt === 'number' && Number.isFinite(rawEditedAt) && rawEditedAt > 0
+      ? Math.trunc(rawEditedAt)
+      : undefined
+  const editedBy =
+    typeof rawEditedBy === 'string' && /^[0-9a-f]{64}$/i.test(rawEditedBy.trim())
+      ? rawEditedBy.trim().toLowerCase()
+      : undefined
+  const editedByModerator =
+    typeof rawEditedByModerator === 'boolean' ? rawEditedByModerator : undefined
+
+  return {
+    ...rest,
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(roleBadge ? { roleBadge } : {}),
+    ...(editedAt !== undefined ? { editedAt } : {}),
+    ...(editedBy !== undefined ? { editedBy } : {}),
+    ...(editedByModerator !== undefined ? { editedByModerator } : {}),
+  }
+}
+
+function mergeServerMessageReactions(
+  existing: ServerMessage['reactions'],
+  incoming: ServerMessage['reactions']
+): { reactions: ServerMessage['reactions']; changed: boolean } {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return { reactions: Array.isArray(existing) ? existing : [], changed: false }
+  }
+  const map = new Map<string, { emoji: string; pubkeys: Set<string>; reactedByMe: boolean }>()
+  for (const r of Array.isArray(existing) ? existing : []) {
+    if (!r || typeof r.emoji !== 'string' || !r.emoji) continue
+    map.set(r.emoji, {
+      emoji: r.emoji,
+      pubkeys: new Set(Array.isArray(r.pubkeys) ? r.pubkeys.map((p) => p.toLowerCase()) : []),
+      reactedByMe: Boolean(r.reactedByMe),
+    })
+  }
+  let changed = false
+  for (const r of incoming) {
+    if (!r || typeof r.emoji !== 'string' || !r.emoji) continue
+    const cur = map.get(r.emoji)
+    const incomingPks = Array.isArray(r.pubkeys) ? r.pubkeys.map((p) => p.toLowerCase()) : []
+    if (!cur) {
+      map.set(r.emoji, {
+        emoji: r.emoji,
+        pubkeys: new Set(incomingPks),
+        reactedByMe: Boolean(r.reactedByMe),
+      })
+      changed = true
+    } else {
+      for (const pk of incomingPks) {
+        if (!cur.pubkeys.has(pk)) {
+          cur.pubkeys.add(pk)
+          changed = true
+        }
+      }
+      if (r.reactedByMe && !cur.reactedByMe) {
+        cur.reactedByMe = true
+        changed = true
+      }
+    }
+  }
+  if (!changed) return { reactions: Array.isArray(existing) ? existing : [], changed: false }
+  const merged = Array.from(map.values()).map((entry) => ({
+    emoji: entry.emoji,
+    count: entry.pubkeys.size,
+    pubkeys: Array.from(entry.pubkeys),
+    reactedByMe: entry.reactedByMe,
+  }))
+  return { reactions: merged, changed: true }
+}
+
+/**
+ * Commutatively merges two copies of the same `ServerMessage` (matching `id`).
+ * Higher `editedAt` always wins for `content`, `editedAt`, `editedBy`, and `editedByModerator`,
+ * while preserving `epoch`, `roleBadge`, and reaction sets. Returns `null` when unchanged.
+ */
+export function mergeSyncedServerMessageRecord(
+  existingRaw: ServerMessage,
+  incomingRaw: ServerMessage
+): ServerMessage | null {
+  const existing = sanitizeSyncedServerMessage(existingRaw)
+  const incoming = sanitizeSyncedServerMessage(incomingRaw)
+
+  let changed = false
+  let content = existing.content
+  let editedAt = existing.editedAt
+  let editedBy = existing.editedBy
+  let editedByModerator = existing.editedByModerator
+
+  const localEditedAt = existing.editedAt ?? 0
+  const remoteEditedAt = incoming.editedAt ?? 0
+  const incomingEditWins =
+    remoteEditedAt > localEditedAt ||
+    (remoteEditedAt > 0 &&
+      remoteEditedAt === localEditedAt &&
+      (Boolean(incoming.editedByModerator) !== Boolean(existing.editedByModerator)
+        ? Boolean(incoming.editedByModerator)
+        : (incoming.editedBy ?? '') !== (existing.editedBy ?? '')
+          ? (incoming.editedBy ?? '') > (existing.editedBy ?? '')
+          : incoming.content > existing.content))
+
+  if (incomingEditWins) {
+    if (
+      content !== incoming.content ||
+      editedAt !== incoming.editedAt ||
+      editedBy !== incoming.editedBy ||
+      editedByModerator !== incoming.editedByModerator
+    ) {
+      content = incoming.content
+      editedAt = incoming.editedAt
+      editedBy = incoming.editedBy
+      editedByModerator = incoming.editedByModerator
+      changed = true
+    }
+  }
+
+  let epoch = existing.epoch
+  if (epoch === undefined && incoming.epoch !== undefined) {
+    epoch = incoming.epoch
+    changed = true
+  }
+
+  let roleBadge = existing.roleBadge
+  if (
+    incoming.roleBadge &&
+    (!existing.roleBadge ||
+      (incomingEditWins &&
+        (existing.roleBadge.id !== incoming.roleBadge.id ||
+          existing.roleBadge.name !== incoming.roleBadge.name ||
+          existing.roleBadge.color !== incoming.roleBadge.color)))
+  ) {
+    roleBadge = incoming.roleBadge
+    changed = true
+  }
+
+  const { reactions, changed: reactionsChanged } = mergeServerMessageReactions(
+    existing.reactions,
+    incoming.reactions
+  )
+  if (reactionsChanged) {
+    changed = true
+  }
+
+  if (!changed) return null
+
+  return sanitizeSyncedServerMessage({
+    ...existing,
+    content,
+    reactions,
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(roleBadge ? { roleBadge } : {}),
+    ...(editedAt !== undefined ? { editedAt } : {}),
+    ...(editedBy !== undefined ? { editedBy } : {}),
+    ...(editedByModerator !== undefined ? { editedByModerator } : {}),
+  })
+}
+
+/**
+ * Merges incoming synced `ServerMessage` items into an existing channel message list,
+ * adding missing IDs and applying higher-`editedAt` updates + v2 metadata preservation.
+ */
+export function mergeSyncedServerMessages(
+  existing: readonly ServerMessage[],
+  incoming: readonly ServerMessage[]
+): { merged: ServerMessage[]; changedCount: number } {
+  const byId = new Map<string, ServerMessage>()
+  for (const m of existing) {
+    if (!m || typeof m.id !== 'string' || !m.id) continue
+    byId.set(m.id, sanitizeSyncedServerMessage(m))
+  }
+
+  let changedCount = 0
+  for (const raw of incoming) {
+    if (!raw || typeof raw.id !== 'string' || !raw.id) continue
+    const clean = sanitizeSyncedServerMessage(raw)
+    const cur = byId.get(clean.id)
+    if (!cur) {
+      byId.set(clean.id, clean)
+      changedCount += 1
+    } else {
+      const updated = mergeSyncedServerMessageRecord(cur, clean)
+      if (updated) {
+        byId.set(clean.id, updated)
+        changedCount += 1
+      }
+    }
+  }
+
+  if (changedCount === 0) {
+    return { merged: [...existing], changedCount: 0 }
+  }
+
+  const merged = Array.from(byId.values()).sort(
+    (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+  )
+  return { merged, changedCount }
+}
+
+const serverVersionCache = new WeakMap<ServerMessage, string>()
+export function computeServerMessageVersion(m: ServerMessage): string {
+  const cached = serverVersionCache.get(m)
+  if (cached !== undefined) return cached
+  const reactions = (m.reactions ?? []).map((r) => [r.emoji, [...r.pubkeys].sort(), r.reactedByMe])
+  reactions.sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  const hash = sha256ShortHex(
+    JSON.stringify([
+      m.id,
+      m.epoch ?? 0,
+      m.roleBadge?.id ?? '',
+      m.roleBadge?.name ?? '',
+      m.roleBadge?.color ?? '',
+      m.editedAt ?? 0,
+      m.editedBy ?? '',
+      Boolean(m.editedByModerator),
+      m.editedAt ? m.content : '',
+      reactions,
+    ])
+  )
+  serverVersionCache.set(m, hash)
+  return hash
+}
+
+export function computeServerScopeDigest(messages: readonly ServerMessage[]): DeviceSyncScopeDigest {
+  return {
+    ...computeScopeDigest(messages),
+    versionsHash: sha256ShortHex(messages.map(computeServerMessageVersion).sort().join('|')),
+  }
+}
+
+const SERVER_EDIT_TOKEN_SEP = '@e:'
+
+export function encodeServerKnownToken(m: Pick<ServerMessage, 'id' | 'editedAt'>): string {
+  const editedAt =
+    typeof m.editedAt === 'number' && Number.isFinite(m.editedAt) && m.editedAt > 0
+      ? Math.trunc(m.editedAt)
+      : 0
+  return editedAt > 0 ? `${m.id}${SERVER_EDIT_TOKEN_SEP}${editedAt}` : m.id
+}
+
+export function parseServerKnownTokens(tokens: readonly string[]): Map<string, number> {
+  const map = new Map<string, number>()
+  for (const raw of tokens) {
+    if (typeof raw !== 'string' || !raw) continue
+    const sepIdx = raw.lastIndexOf(SERVER_EDIT_TOKEN_SEP)
+    if (sepIdx > 0) {
+      const id = raw.slice(0, sepIdx)
+      const parsedTs = Number.parseInt(raw.slice(sepIdx + SERVER_EDIT_TOKEN_SEP.length), 10)
+      const ts = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0
+      if ((map.get(id) ?? -1) < ts) {
+        map.set(id, ts)
+      }
+    } else if (!map.has(raw)) {
+      map.set(raw, 0)
+    }
+  }
+  return map
 }
 
 /** Request groups fit on the wire even when dozens of threads have full histories. */
@@ -1644,6 +2242,57 @@ export function fitCheckpointStateWithinBudget(
     }
 
     // Pure core CRDT state
+    if (utf8ByteLength(JSON.stringify(base)) <= maxBytes) {
+      return base
+    }
+
+    // Last-resort compaction for oversized v2 group caches only: trim bulky audit/edit logs first
+    // while keeping full roles, members, invites, and epochHistory intact.
+    const compactV2Servers = (stripFullState: boolean): Record<string, SyncedServerRecord> => {
+      const out: Record<string, SyncedServerRecord> = {}
+      for (const [id, rec] of Object.entries(base.servers)) {
+        if (rec.summary?.protocolVersion === 2 && rec.summary.v2State) {
+          if (stripFullState) {
+            const { v2State: _dropped, ...lightSummary } = rec.summary
+            void _dropped
+            out[id] = { ...rec, summary: lightSummary }
+          } else {
+            out[id] = {
+              ...rec,
+              summary: {
+                ...rec.summary,
+                v2State: {
+                  ...rec.summary.v2State,
+                  auditLog: rec.summary.v2State.auditLog.slice(-20),
+                  deletedMessageIds: rec.summary.v2State.deletedMessageIds.slice(-100),
+                  messageEdits: {},
+                },
+              },
+            }
+          }
+        } else {
+          out[id] = rec
+        }
+      }
+      return out
+    }
+
+    const trimmedV2Base: DeviceSyncCrdtState = {
+      ...base,
+      servers: compactV2Servers(false),
+    }
+    if (utf8ByteLength(JSON.stringify(trimmedV2Base)) <= maxBytes) {
+      return trimmedV2Base
+    }
+
+    const lightV2Base: DeviceSyncCrdtState = {
+      ...base,
+      servers: compactV2Servers(true),
+    }
+    if (utf8ByteLength(JSON.stringify(lightV2Base)) <= maxBytes) {
+      return lightV2Base
+    }
+
     return base
   }
 

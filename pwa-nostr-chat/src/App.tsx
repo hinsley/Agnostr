@@ -3198,6 +3198,9 @@ export function App() {
                       onReact={handleReact}
                       onReplyServer={handleReplyServer}
                       onReactServer={handleReactServer}
+                      canEditMessage={engine.servers.canEditMessage}
+                      canDeleteMessage={engine.servers.canDeleteMessage}
+                      onEditMessage={engine.servers.editMessage}
                       onInspectPeer={setInspectedPeer}
                       onStartDm={handleOpenDm}
                       onMentionPeer={handleMentionPeer}
@@ -3215,6 +3218,11 @@ export function App() {
                   <Composer
                     engine={engine}
                     externalDraftToken={externalDraftToken}
+                    isMutedInActiveServer={engine.servers.isMutedInActiveServer}
+                    canSendMessage={
+                      engine.activeView.type !== 'server' ||
+                      engine.servers.myPermissions.sendMessages
+                    }
                     onSent={(isEncrypted) => bitchatAudio.play(isEncrypted ? 'dm' : 'send')}
                   />
                 </main>
