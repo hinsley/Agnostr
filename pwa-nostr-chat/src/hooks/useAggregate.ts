@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent } from 'nostr-tools'
 import type {
   AggregateActiveSession,
+  AggregateAndroidHostState,
   AggregateComboName,
   AggregateDisplayInfo,
   AggregateEngine,
+  AggregateGuestInviteLink,
   AggregateHostDevice,
   AggregateHostUpdateState,
+  AggregateIncomingGuestInvite,
   AggregateInstallCommands,
   AggregateOs,
   AggregatePairingSession,
@@ -18,20 +21,24 @@ import type {
 import type { TurnServerConfig } from '../types/calls.ts'
 import type { ToastLevel } from '../types/protocol.ts'
 import {
+  AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY,
   AGGREGATE_DC_CONTROL,
   AGGREGATE_DC_POINTER,
   AGGREGATE_DEFAULT_RELAYS,
   AGGREGATE_DIR_HOST_TO_OWNER,
   AGGREGATE_DIR_OWNER_TO_HOST,
+  AGGREGATE_GUEST_INVITE_CAPABILITY,
   AGGREGATE_HOSTS_D_TAG,
   AGGREGATE_MAX_CLIPBOARD_LEN,
   AGGREGATE_MAX_TEXT_INPUT_LEN,
   AGGREGATE_PAIRING_TTL_MS,
   AGGREGATE_PRESENCE_TTL_MS,
   AGGREGATE_REMOTE_UPDATE_CAPABILITY,
+  AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY,
   AGGREGATE_SIGNAL_TAG,
   buildAggregateSignalTemplate,
   buildAuthorizedHostsSyncTemplate,
+  buildGuestInviteUrl,
   buildInstallCommands,
   buildManualUpdateCommand,
   clamp01,
@@ -42,6 +49,7 @@ import {
   deriveAggregateSessionKey,
   encryptAggregatePacket,
   extractSdpDtlsFingerprints,
+  generateGuestInviteSecret,
   generatePairToken,
   generateSessionId,
   generateSessionNonce,
@@ -56,6 +64,7 @@ import {
   PacketReplayGuard,
   parseAggregateSignalEvent,
   parseAuthorizedHostsSyncEvent,
+  parseGuestInviteFromUrlOrHash,
   sanitizeRemovedHosts,
   saveCachedAggregateSyncState,
   verifyPairingProof,
@@ -66,6 +75,12 @@ import {
   type CachedAggregateSyncState,
   type StoredAggregateHostRecord,
 } from '../lib/aggregateProtocol.ts'
+import {
+  AgnostrAggregateHost,
+  AndroidAggregateHostRuntime,
+  clearAndroidHostStorage,
+  isAndroidAggregateHostSupported,
+} from '../lib/androidAggregateHost.ts'
 import { normalizeRelayUrl } from '../lib/geoRelays.ts'
 import { decodePubkeyInput, encodeNpubSafe, type IdentityManager } from '../lib/identity.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
@@ -96,6 +111,7 @@ interface LivePresenceEntry {
 interface ActiveRtcRuntime {
   sessionId: string
   hostPubkey: string
+  relaysOverride?: string[]
   clientNonce: string
   conversationKey: Uint8Array
   aesKey: CryptoKey | null
@@ -186,6 +202,7 @@ function isDesktopBrowserDefault(): boolean {
 }
 
 const HOST_UPDATE_TIMEOUT_MS = 5 * 60 * 1000
+const GUEST_INVITE_ACK_TIMEOUT_MS = 12_000
 
 const INITIAL_SESSION_STATS: AggregateSessionStats = {
   rttMs: null,
@@ -195,6 +212,22 @@ const INITIAL_SESSION_STATS: AggregateSessionStats = {
   codec: null,
   dtlsFingerprintVerified: false,
   e2eeCipher: 'DTLS-SRTP + AES-256-GCM',
+}
+
+function makeInitialAndroidHostState(): AggregateAndroidHostState {
+  return {
+    supported: isAndroidAggregateHostSupported(),
+    enabled: false,
+    capturing: false,
+    accessibilityEnabled: false,
+    hostPubkey: null,
+    hostNpub: null,
+    deviceName: 'Android Phone',
+    width: 1080,
+    height: 2400,
+    activeClientCount: 0,
+    error: null,
+  }
 }
 
 function makeDefaultHostDevice(
@@ -227,6 +260,9 @@ function makeDefaultHostDevice(
     isLocalMachine,
     updateAvailable: Boolean(version && isNewerHostVersion(version, latestHostVersion)),
     supportsRemoteUpdate: capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
+    supportsGuestInvite: capabilities.includes(AGGREGATE_GUEST_INVITE_CAPABILITY),
+    screenRecordingMissing: capabilities.includes(AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY),
+    accessibilityMissing: capabilities.includes(AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY),
     updateState,
     lastSeenAt,
     addedAt: record.addedAt,
@@ -263,6 +299,14 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   }, [customRelays])
   const relaysRef = useRef<string[]>(relays)
   relaysRef.current = relays
+
+  const [extraGuestRelays, setExtraGuestRelays] = useState<string[]>([])
+  const signalRelays = useMemo(
+    () => Array.from(new Set([...relays, ...extraGuestRelays])).slice(0, 14),
+    [relays, extraGuestRelays]
+  )
+  const signalRelaysRef = useRef<string[]>(signalRelays)
+  signalRelaysRef.current = signalRelays
 
   const [active, setActive] = useState(false)
   const activeRef = useRef(false)
@@ -326,6 +370,25 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const activeSessionRef = useRef<AggregateActiveSession | null>(activeSession)
   activeSessionRef.current = activeSession
 
+  const [guestInvitesByHost, setGuestInvitesByHost] = useState<
+    Record<string, AggregateGuestInviteLink[]>
+  >({})
+  const guestInvitesByHostRef = useRef<Record<string, AggregateGuestInviteLink[]>>(
+    guestInvitesByHost
+  )
+  guestInvitesByHostRef.current = guestInvitesByHost
+  const guestInviteAckTimersRef = useRef<Map<string, number>>(new Map())
+
+  const [incomingGuestInvite, setIncomingGuestInvite] =
+    useState<AggregateIncomingGuestInvite | null>(null)
+  const incomingGuestInviteRef = useRef<AggregateIncomingGuestInvite | null>(incomingGuestInvite)
+  incomingGuestInviteRef.current = incomingGuestInvite
+
+  const [androidHost, setAndroidHost] = useState<AggregateAndroidHostState>(() =>
+    makeInitialAndroidHostState()
+  )
+  const androidHostRuntimeRef = useRef<AndroidAggregateHostRuntime | null>(null)
+
   const rtcRef = useRef<ActiveRtcRuntime | null>(null)
   const seenSignalIdsRef = useRef<Set<string>>(new Set())
   const seenSyncEventIdsRef = useRef<Set<string>>(new Set())
@@ -343,7 +406,8 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     async (
       targetPubkey: string,
       payload: AggregateSignalPayload,
-      deviceId?: string
+      deviceId?: string,
+      relaysOverride?: readonly string[]
     ): Promise<boolean> => {
       try {
         const material = identityManager.getMasterKeyMaterial()
@@ -354,7 +418,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           deviceId,
         })
         const signed = await identityManager.signEventWithMaterial(template, material)
-        const res = await relayPool.publish(relaysRef.current, signed)
+        const targetRelays =
+          relaysOverride && relaysOverride.length > 0
+            ? Array.from(new Set([...relaysOverride, ...relaysRef.current])).slice(0, 14)
+            : signalRelaysRef.current
+        const res = await relayPool.publish(targetRelays, signed)
         return res.acceptedRelays.length > 0 || res.sentCount > 0
       } catch {
         return false
@@ -424,13 +492,18 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (rt.pointerThrottleTimer !== null) window.clearTimeout(rt.pointerThrottleTimer)
 
       if (notifyPeer) {
-        void signAndPublishSignal(rt.hostPubkey, {
-          v: 1,
-          type: 'disconnect',
-          sessionId: rt.sessionId,
-          ...(reason ? { reason } : {}),
-          ts: Date.now(),
-        })
+        void signAndPublishSignal(
+          rt.hostPubkey,
+          {
+            v: 1,
+            type: 'disconnect',
+            sessionId: rt.sessionId,
+            ...(reason ? { reason } : {}),
+            ts: Date.now(),
+          },
+          undefined,
+          rt.relaysOverride
+        )
       }
 
       try {
@@ -562,6 +635,26 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
                 codec: 'jpeg-dc',
               },
             }
+          })
+          break
+        }
+        case 'displays': {
+          if (msg.displays.length === 0) break
+          const safeIdx = Math.max(0, Math.min(msg.displays.length - 1, msg.activeIndex))
+          setActiveSession((prev) =>
+            prev && prev.sessionId === rt.sessionId
+              ? { ...prev, displays: msg.displays, activeDisplayIndex: safeIdx }
+              : prev
+          )
+          setLivePresenceByPk((prev) => {
+            const existing = prev[rt.hostPubkey]
+            if (!existing) return prev
+            const next = {
+              ...prev,
+              [rt.hostPubkey]: { ...existing, displays: msg.displays },
+            }
+            livePresenceRef.current = next
+            return next
           })
           break
         }
@@ -1226,38 +1319,46 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     (reason?: string) => {
       teardownRtc(true, reason || 'Disconnected by viewer')
       setActiveSession(null)
+      if (!incomingGuestInviteRef.current) {
+        setExtraGuestRelays([])
+      }
     },
     [teardownRtc]
   )
 
-  const connectToHost = useCallback(
-    async (hostPubkey: string, displayIndex?: number): Promise<void> => {
-      const pk = hostPubkey.trim().toLowerCase()
+  const startRemoteSession = useCallback(
+    async (params: {
+      hostPubkey: string
+      hostName: string
+      hostOs?: AggregateOs
+      displays: AggregateDisplayInfo[]
+      displayIndex: number
+      qualityPreset: AggregateQualityPreset
+      isGuestSession?: boolean
+      viewOnly?: boolean
+      screenRecordingMissing?: boolean
+      accessibilityMissing?: boolean
+      inviteId?: string
+      inviteSecret?: string
+      relaysOverride?: string[]
+    }): Promise<void> => {
+      const pk = params.hostPubkey.trim().toLowerCase()
       if (!isHex64(pk)) return
 
-      if (localHostPubkeysRef.current.has(pk)) {
-        pushToastRef.current?.(
-          'info',
-          'This is this computer',
-          'Connect from your phone or another device instead.'
-        )
-        return
-      }
-
-      const record = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
-      const live = livePresenceRef.current[pk]
-      const hostName = record?.customLabel || live?.name || record?.name || encodeNpubSafe(pk).slice(0, 14)
-      const displays =
-        live?.displays && live.displays.length > 0
-          ? live.displays
-          : record?.displays ?? []
-      const desiredDisplayIdx = displayIndex ?? settingsRef.current.preferredDisplayByHost[pk] ?? 0
-      const safeDisplayIdx =
-        displays.length > 0
-          ? Math.max(0, Math.min(displays.length - 1, Math.trunc(desiredDisplayIdx)))
-          : 0
-      const qualityPreset: AggregateQualityPreset =
-        settingsRef.current.preferredQualityByHost[pk] ?? settingsRef.current.defaultQuality
+      const {
+        hostName,
+        hostOs,
+        displays,
+        displayIndex: safeDisplayIdx,
+        qualityPreset,
+        isGuestSession = false,
+        viewOnly = false,
+        screenRecordingMissing = false,
+        accessibilityMissing = false,
+        inviteId,
+        inviteSecret,
+        relaysOverride,
+      } = params
 
       const material = identityManager.getMasterKeyMaterial()
       if (!material.secretKey) {
@@ -1267,6 +1368,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           sessionId: generateSessionId(),
           hostPubkey: pk,
           hostName,
+          ...(hostOs ? { hostOs } : {}),
+          isGuestSession,
+          viewOnly,
+          screenRecordingMissing,
+          accessibilityMissing,
           phase: 'error',
           error: msg,
           activeDisplayIndex: safeDisplayIdx,
@@ -1299,6 +1405,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         sessionId,
         hostPubkey: pk,
         hostName,
+        ...(hostOs ? { hostOs } : {}),
+        isGuestSession,
+        viewOnly,
+        screenRecordingMissing,
+        accessibilityMissing,
         phase: 'signaling',
         activeDisplayIndex: safeDisplayIdx,
         displays,
@@ -1317,6 +1428,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const rt: ActiveRtcRuntime = {
         sessionId,
         hostPubkey: pk,
+        ...(relaysOverride && relaysOverride.length > 0 ? { relaysOverride } : {}),
         clientNonce,
         conversationKey,
         aesKey: null,
@@ -1367,13 +1479,18 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           rt.outboundIceTimer = null
           if (rt.closed || rt.outboundIceBuffer.length === 0) return
           const batch = rt.outboundIceBuffer.splice(0, 16)
-          void signAndPublishSignal(pk, {
-            v: 1,
-            type: 'ice',
-            sessionId,
-            candidates: batch,
-            ts: Date.now(),
-          })
+          void signAndPublishSignal(
+            pk,
+            {
+              v: 1,
+              type: 'ice',
+              sessionId,
+              candidates: batch,
+              ts: Date.now(),
+            },
+            undefined,
+            relaysOverride
+          )
           if (rt.outboundIceBuffer.length > 0) {
             rt.outboundIceTimer = window.setTimeout(flushOutboundIce, ICE_BATCH_FLUSH_MS)
           }
@@ -1634,17 +1751,24 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         await pc.setLocalDescription(offer)
         if (rt.closed || rtcRef.current !== rt) return
 
-        const sent = await signAndPublishSignal(pk, {
-          v: 1,
-          type: 'connect-offer',
-          sessionId,
-          sdp: offer.sdp ?? '',
-          clientNonce,
-          displayIndex: safeDisplayIdx,
-          maxFps,
-          maxBitrateKbps,
-          ts: Date.now(),
-        })
+        const sent = await signAndPublishSignal(
+          pk,
+          {
+            v: 1,
+            type: 'connect-offer',
+            sessionId,
+            sdp: offer.sdp ?? '',
+            clientNonce,
+            displayIndex: safeDisplayIdx,
+            maxFps,
+            maxBitrateKbps,
+            ...(inviteId ? { inviteId } : {}),
+            ...(inviteSecret ? { inviteSecret } : {}),
+            ts: Date.now(),
+          },
+          undefined,
+          relaysOverride
+        )
         if (!sent && !rt.closed && rtcRef.current === rt) {
           teardownRtc(false)
           setActiveSession((prev) =>
@@ -1677,6 +1801,484 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     ]
   )
 
+  const connectToHost = useCallback(
+    async (hostPubkey: string, displayIndex?: number): Promise<void> => {
+      const pk = hostPubkey.trim().toLowerCase()
+      if (!isHex64(pk)) return
+
+      if (localHostPubkeysRef.current.has(pk)) {
+        pushToastRef.current?.(
+          'info',
+          'This is this device',
+          'Connect from your phone or another device instead.'
+        )
+        return
+      }
+
+      const record = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
+      const live = livePresenceRef.current[pk]
+      const hostName =
+        record?.customLabel || live?.name || record?.name || encodeNpubSafe(pk).slice(0, 14)
+      const hostOs: AggregateOs =
+        live?.os && live.os !== 'unknown' ? live.os : (record?.os ?? 'unknown')
+      const displays =
+        live?.displays && live.displays.length > 0 ? live.displays : (record?.displays ?? [])
+      const capabilities =
+        live && live.capabilities.length > 0 ? live.capabilities : (record?.capabilities ?? [])
+      const desiredDisplayIdx = displayIndex ?? settingsRef.current.preferredDisplayByHost[pk] ?? 0
+      const safeDisplayIdx =
+        displays.length > 0
+          ? Math.max(0, Math.min(displays.length - 1, Math.trunc(desiredDisplayIdx)))
+          : 0
+      const qualityPreset: AggregateQualityPreset =
+        settingsRef.current.preferredQualityByHost[pk] ?? settingsRef.current.defaultQuality
+
+      await startRemoteSession({
+        hostPubkey: pk,
+        hostName,
+        hostOs,
+        displays,
+        displayIndex: safeDisplayIdx,
+        qualityPreset,
+        isGuestSession: false,
+        viewOnly: false,
+        screenRecordingMissing: capabilities.includes(AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY),
+        accessibilityMissing: capabilities.includes(AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY),
+      })
+    },
+    [startRemoteSession]
+  )
+
+  const clearGuestInviteAckTimer = useCallback((inviteId: string) => {
+    const tid = guestInviteAckTimersRef.current.get(inviteId)
+    if (tid !== undefined) {
+      window.clearTimeout(tid)
+      guestInviteAckTimersRef.current.delete(inviteId)
+    }
+  }, [])
+
+  const createGuestInvite = useCallback(
+    async (
+      hostPubkey: string,
+      opts?: { ttlMinutes?: number; viewOnly?: boolean }
+    ): Promise<AggregateGuestInviteLink | null> => {
+      if (!isHex64(hostPubkey)) return null
+      const pk = hostPubkey.trim().toLowerCase()
+      const ttlMin =
+        typeof opts?.ttlMinutes === 'number' && Number.isFinite(opts.ttlMinutes)
+          ? Math.max(1, Math.min(180, Math.trunc(opts.ttlMinutes)))
+          : 15
+      const viewOnly = Boolean(opts?.viewOnly)
+      const nowMs = Date.now()
+      const expiresAt = nowMs + ttlMin * 60_000
+      const { inviteId, inviteSecret, secretHash } = generateGuestInviteSecret()
+
+      const record = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
+      const live = livePresenceRef.current[pk]
+      const hostName =
+        record?.customLabel || live?.name || record?.name || encodeNpubSafe(pk).slice(0, 14)
+
+      const url = buildGuestInviteUrl({
+        hostPubkey: pk,
+        inviteId,
+        inviteSecret,
+        hostName,
+        expiresAt,
+        viewOnly,
+        relays: relaysRef.current,
+      })
+
+      const initialLink: AggregateGuestInviteLink = {
+        inviteId,
+        hostPubkey: pk,
+        hostName,
+        url,
+        expiresAt,
+        viewOnly,
+        status: 'creating',
+      }
+
+      setGuestInvitesByHost((prev) => {
+        const existing = (prev[pk] ?? []).filter(
+          (item) => item.status === 'claimed' || item.expiresAt > nowMs
+        )
+        const nextList = [initialLink, ...existing].slice(0, 8)
+        const next = { ...prev, [pk]: nextList }
+        guestInvitesByHostRef.current = next
+        return next
+      })
+
+      const sent = await signAndPublishSignal(pk, {
+        v: 1,
+        type: 'create-guest-invite',
+        inviteId,
+        secretHash,
+        expiresAt,
+        viewOnly,
+        label: hostName,
+        ts: nowMs,
+      })
+
+      if (!sent) {
+        const failedLink: AggregateGuestInviteLink = {
+          ...initialLink,
+          status: 'error',
+          error: 'Failed to send encrypted invite to Nostr relays.',
+        }
+        setGuestInvitesByHost((prev) => {
+          const list = (prev[pk] ?? []).map((item) =>
+            item.inviteId === inviteId ? failedLink : item
+          )
+          const next = { ...prev, [pk]: list }
+          guestInvitesByHostRef.current = next
+          return next
+        })
+        pushToastRef.current?.(
+          'error',
+          'Could not create one-time link',
+          'Failed to publish encrypted invite signal to relays.'
+        )
+        return failedLink
+      }
+
+      clearGuestInviteAckTimer(inviteId)
+      const tid = window.setTimeout(() => {
+        guestInviteAckTimersRef.current.delete(inviteId)
+        setGuestInvitesByHost((prev) => {
+          const curList = prev[pk] ?? []
+          const target = curList.find((item) => item.inviteId === inviteId)
+          if (!target || target.status !== 'creating') return prev
+          const nextList = curList.map((item) =>
+            item.inviteId === inviteId
+              ? {
+                  ...item,
+                  status: 'error' as const,
+                  error: 'Host did not confirm invite. Ensure the host is online and on v0.2.1+.',
+                }
+              : item
+          )
+          const next = { ...prev, [pk]: nextList }
+          guestInvitesByHostRef.current = next
+          return next
+        })
+      }, GUEST_INVITE_ACK_TIMEOUT_MS)
+      guestInviteAckTimersRef.current.set(inviteId, tid)
+
+      return initialLink
+    },
+    [clearGuestInviteAckTimer, signAndPublishSignal]
+  )
+
+  const revokeGuestInvite = useCallback(
+    async (hostPubkey: string, inviteId: string): Promise<void> => {
+      if (!isHex64(hostPubkey) || !inviteId.trim()) return
+      const pk = hostPubkey.trim().toLowerCase()
+      const cleanId = inviteId.trim()
+      clearGuestInviteAckTimer(cleanId)
+
+      setGuestInvitesByHost((prev) => {
+        const curList = prev[pk] ?? []
+        if (curList.length === 0) return prev
+        const nextList = curList.map((item) =>
+          item.inviteId === cleanId ? { ...item, status: 'revoked' as const } : item
+        )
+        const next = { ...prev, [pk]: nextList }
+        guestInvitesByHostRef.current = next
+        return next
+      })
+
+      await signAndPublishSignal(pk, {
+        v: 1,
+        type: 'revoke-guest-invite',
+        inviteId: cleanId,
+        ts: Date.now(),
+      })
+      pushToastRef.current?.(
+        'info',
+        'One-time link revoked',
+        'The guest invite can no longer be used.'
+      )
+    },
+    [clearGuestInviteAckTimer, signAndPublishSignal]
+  )
+
+  const disconnectGuestSession = useCallback(
+    async (hostPubkey: string, sessionId: string): Promise<void> => {
+      if (!isHex64(hostPubkey) || !sessionId.trim()) return
+      const pk = hostPubkey.trim().toLowerCase()
+      const cleanSessionId = sessionId.trim()
+
+      await signAndPublishSignal(pk, {
+        v: 1,
+        type: 'disconnect',
+        sessionId: cleanSessionId,
+        reason: 'Ended by owner',
+        ts: Date.now(),
+      })
+
+      setGuestInvitesByHost((prev) => {
+        const curList = prev[pk] ?? []
+        if (curList.length === 0) return prev
+        const nextList = curList.map((item) =>
+          item.sessionId === cleanSessionId ? { ...item, status: 'ended' as const } : item
+        )
+        const next = { ...prev, [pk]: nextList }
+        guestInvitesByHostRef.current = next
+        return next
+      })
+      pushToastRef.current?.('info', 'Guest session ended', 'Disconnected remote guest viewer.')
+    },
+    [signAndPublishSignal]
+  )
+
+  const applyIncomingGuestInvite = useCallback((parsed: AggregateIncomingGuestInvite) => {
+    incomingGuestInviteRef.current = parsed
+    setIncomingGuestInvite(parsed)
+    if (parsed.relays.length > 0) {
+      setExtraGuestRelays(parsed.relays)
+    }
+    setActive(true)
+  }, [])
+
+  const consumeGuestInviteUrl = useCallback(
+    (urlOrHash: string): { ok: boolean; error?: string } => {
+      const parsed = parseGuestInviteFromUrlOrHash(urlOrHash)
+      if (!parsed) {
+        return { ok: false, error: 'Invalid one-time remote access link.' }
+      }
+      if (Date.now() > parsed.expiresAt) {
+        return { ok: false, error: 'This one-time access link has expired.' }
+      }
+      applyIncomingGuestInvite(parsed)
+      return { ok: true }
+    },
+    [applyIncomingGuestInvite]
+  )
+
+  const dismissIncomingGuestInvite = useCallback(() => {
+    incomingGuestInviteRef.current = null
+    setIncomingGuestInvite(null)
+    if (!activeSessionRef.current?.isGuestSession) {
+      setExtraGuestRelays([])
+    }
+  }, [])
+
+  const connectWithGuestInvite = useCallback(
+    async (inviteArg?: AggregateIncomingGuestInvite): Promise<void> => {
+      const invite = inviteArg ?? incomingGuestInviteRef.current
+      if (!invite) return
+      if (Date.now() > invite.expiresAt) {
+        incomingGuestInviteRef.current = null
+        setIncomingGuestInvite(null)
+        pushToastRef.current?.(
+          'warning',
+          'Invite link expired',
+          'Ask the host owner to generate a fresh one-time link.'
+        )
+        return
+      }
+
+      const mergedRelays = Array.from(new Set([...invite.relays, ...relaysRef.current])).slice(0, 14)
+      setExtraGuestRelays(invite.relays)
+      setActive(true)
+      incomingGuestInviteRef.current = null
+      setIncomingGuestInvite(null)
+
+      await startRemoteSession({
+        hostPubkey: invite.hostPubkey,
+        hostName: invite.hostName,
+        displays: [],
+        displayIndex: 0,
+        qualityPreset: settingsRef.current.defaultQuality,
+        isGuestSession: true,
+        viewOnly: invite.viewOnly,
+        inviteId: invite.inviteId,
+        inviteSecret: invite.inviteSecret,
+        relaysOverride: mergedRelays,
+      })
+    },
+    [startRemoteSession]
+  )
+
+  const refreshAndroidHostStatus = useCallback(async (): Promise<void> => {
+    if (!isAndroidAggregateHostSupported()) {
+      setAndroidHost((prev) => (prev.supported ? { ...prev, supported: false } : prev))
+      return
+    }
+    try {
+      const st = await AgnostrAggregateHost.getStatus()
+      const runtime = androidHostRuntimeRef.current
+      setAndroidHost((prev) => ({
+        ...prev,
+        supported: Boolean(st.supported),
+        capturing: Boolean(st.capturing),
+        enabled: Boolean(runtime && st.capturing),
+        accessibilityEnabled: Boolean(st.accessibilityEnabled),
+        deviceName: prev.enabled ? prev.deviceName : st.deviceName || st.model || prev.deviceName,
+        width: st.width > 0 ? st.width : prev.width,
+        height: st.height > 0 ? st.height : prev.height,
+        hostPubkey: runtime?.hostPubkey ?? prev.hostPubkey,
+        hostNpub: runtime?.hostNpub ?? prev.hostNpub,
+      }))
+      runtime?.updateDeviceMeta({
+        width: st.width,
+        height: st.height,
+        accessibilityEnabled: Boolean(st.accessibilityEnabled),
+      })
+    } catch {
+      // Native plugin unavailable in web build
+    }
+  }, [])
+
+  const startAndroidHost = useCallback(
+    async (deviceName?: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!isAndroidAggregateHostSupported()) {
+        return {
+          ok: false,
+          error: 'Android screen hosting is only available inside the Agnostr Android app.',
+        }
+      }
+      if (!isHex64(myPubkeyRef.current)) {
+        return { ok: false, error: 'Identity keypair is not initialized yet.' }
+      }
+
+      try {
+        const status = await AgnostrAggregateHost.getStatus()
+        const finalName =
+          deviceName?.trim().slice(0, 64) ||
+          status.deviceName?.trim() ||
+          status.model?.trim() ||
+          'Android Phone'
+
+        const cap = await AgnostrAggregateHost.startCapture({
+          maxWidth: 720,
+          maxFps: 12,
+          jpegQuality: 62,
+        })
+
+        if (androidHostRuntimeRef.current) {
+          await androidHostRuntimeRef.current.stop()
+          androidHostRuntimeRef.current = null
+        }
+
+        const width = cap.width && cap.width > 0 ? cap.width : status.width || 1080
+        const height = cap.height && cap.height > 0 ? cap.height : status.height || 2400
+        const accessibilityEnabled =
+          typeof cap.accessibilityEnabled === 'boolean'
+            ? cap.accessibilityEnabled
+            : Boolean(status.accessibilityEnabled)
+
+        const runtime = new AndroidAggregateHostRuntime({
+          relayPool,
+          ownerPubkey: myPubkeyRef.current,
+          getRelays: () => relaysRef.current,
+          getTurnConfig: () => turnConfigRef.current,
+          deviceName: finalName,
+          width,
+          height,
+          accessibilityEnabled,
+          onStateChange: (patch) => {
+            setAndroidHost((prev) => ({
+              ...prev,
+              ...(typeof patch.capturing === 'boolean'
+                ? { capturing: patch.capturing, enabled: patch.capturing }
+                : {}),
+              ...(typeof patch.accessibilityEnabled === 'boolean'
+                ? { accessibilityEnabled: patch.accessibilityEnabled }
+                : {}),
+              ...(typeof patch.width === 'number' ? { width: patch.width } : {}),
+              ...(typeof patch.height === 'number' ? { height: patch.height } : {}),
+              ...(typeof patch.activeClientCount === 'number'
+                ? { activeClientCount: patch.activeClientCount }
+                : {}),
+              ...(patch.error !== undefined ? { error: patch.error } : {}),
+            }))
+            if (patch.capturing === false && androidHostRuntimeRef.current === runtime) {
+              androidHostRuntimeRef.current = null
+            }
+          },
+        })
+        androidHostRuntimeRef.current = runtime
+        await runtime.start()
+
+        // Sync this Android device to user's NIP-78 fleet and mark strictly device-local here
+        await authorizeHostInternal(runtime.hostPubkey, undefined, {
+          v: 1,
+          type: 'presence',
+          deviceId: runtime.deviceId,
+          name: finalName,
+          os: 'android',
+          arch: 'arm64',
+          version: LATEST_AGGREGATE_HOST_VERSION,
+          displays: [runtime.getDisplayInfo()],
+          capabilities: runtime.getCapabilities(),
+          busy: false,
+          ts: Date.now(),
+        })
+        setHostIsLocalMachine(runtime.hostPubkey, true)
+
+        setAndroidHost({
+          supported: true,
+          enabled: true,
+          capturing: true,
+          accessibilityEnabled,
+          hostPubkey: runtime.hostPubkey,
+          hostNpub: runtime.hostNpub,
+          deviceName: finalName,
+          width,
+          height,
+          activeClientCount: 0,
+          error: null,
+        })
+        pushToastRef.current?.(
+          'success',
+          'Android device is now hosting',
+          `${finalName} is ready for encrypted remote access from your other devices.`
+        )
+        return { ok: true }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Screen sharing permission was declined or unavailable.'
+        setAndroidHost((prev) => ({
+          ...prev,
+          enabled: false,
+          capturing: false,
+          error: msg,
+        }))
+        return { ok: false, error: msg }
+      }
+    },
+    [authorizeHostInternal, relayPool, setHostIsLocalMachine]
+  )
+
+  const stopAndroidHost = useCallback(async (): Promise<void> => {
+    const runtime = androidHostRuntimeRef.current
+    androidHostRuntimeRef.current = null
+    if (runtime) {
+      await runtime.stop()
+    } else if (isAndroidAggregateHostSupported()) {
+      await AgnostrAggregateHost.stopCapture().catch(() => {})
+    }
+    setAndroidHost((prev) => ({
+      ...prev,
+      enabled: false,
+      capturing: false,
+      activeClientCount: 0,
+      error: null,
+    }))
+  }, [])
+
+  const openAndroidAccessibilitySettings = useCallback(async (): Promise<void> => {
+    if (!isAndroidAggregateHostSupported()) return
+    try {
+      await AgnostrAggregateHost.openAccessibilitySettings()
+    } catch {
+      // Ignore error outside Android runtime
+    }
+  }, [])
+
   const handleParsedSignal = useCallback(
     async (senderPubkey: string, payload: AggregateSignalPayload) => {
       const nowMs = Date.now()
@@ -1700,14 +2302,23 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           return next
         })
 
-        // Refresh active session display list if connected to this host
-        if (
-          activeSessionRef.current?.hostPubkey === senderPubkey &&
-          payload.displays.length > 0
-        ) {
+        // Refresh active session display list & TCC warning flags if connected to this host
+        if (activeSessionRef.current?.hostPubkey === senderPubkey) {
+          const nextScreenMissing = payload.capabilities.includes(
+            AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY
+          )
+          const nextAxMissing = payload.capabilities.includes(
+            AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY
+          )
           setActiveSession((prev) =>
             prev && prev.hostPubkey === senderPubkey
-              ? { ...prev, displays: payload.displays }
+              ? {
+                  ...prev,
+                  hostOs: payload.os,
+                  screenRecordingMissing: nextScreenMissing,
+                  accessibilityMissing: nextAxMissing,
+                  ...(payload.displays.length > 0 ? { displays: payload.displays } : {}),
+                }
               : prev
           )
         }
@@ -1853,6 +2464,70 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         return
       }
 
+      if (payload.type === 'guest-invite-ack') {
+        clearGuestInviteAckTimer(payload.inviteId)
+        setGuestInvitesByHost((prev) => {
+          const curList = prev[senderPubkey]
+          if (!curList || curList.length === 0) return prev
+          let found = false
+          const nextList = curList.map((item) => {
+            if (item.inviteId !== payload.inviteId) return item
+            found = true
+            return {
+              ...item,
+              expiresAt: payload.expiresAt || item.expiresAt,
+              status: payload.ok ? ('active' as const) : ('error' as const),
+              ...(payload.error ? { error: payload.error } : { error: undefined }),
+            }
+          })
+          if (!found) return prev
+          const next = { ...prev, [senderPubkey]: nextList }
+          guestInvitesByHostRef.current = next
+          return next
+        })
+        if (!payload.ok) {
+          pushToastRef.current?.(
+            'error',
+            'Guest invite rejected by host',
+            payload.error || 'Unable to register one-time access link.'
+          )
+        }
+        return
+      }
+
+      if (payload.type === 'guest-invite-status') {
+        clearGuestInviteAckTimer(payload.inviteId)
+        setGuestInvitesByHost((prev) => {
+          const curList = prev[senderPubkey]
+          if (!curList || curList.length === 0) return prev
+          let found = false
+          const nextList = curList.map((item) => {
+            if (item.inviteId !== payload.inviteId) return item
+            found = true
+            return {
+              ...item,
+              status: payload.status,
+              ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+              ...(payload.guestPubkey ? { guestPubkey: payload.guestPubkey } : {}),
+            }
+          })
+          if (!found) return prev
+          const next = { ...prev, [senderPubkey]: nextList }
+          guestInvitesByHostRef.current = next
+          return next
+        })
+        if (payload.status === 'claimed') {
+          pushToastRef.current?.(
+            'info',
+            'Guest connected via one-time link',
+            'A guest claimed your single-use link. You can end their session anytime.'
+          )
+        } else if (payload.status === 'ended') {
+          pushToastRef.current?.('info', 'Guest session ended', 'The remote guest disconnected.')
+        }
+        return
+      }
+
       const rt = rtcRef.current
       if (!rt || rt.closed || rt.hostPubkey !== senderPubkey) return
 
@@ -1904,10 +2579,27 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             }
           }
 
+          if (payload.displays && payload.displays.length > 0) {
+            setLivePresenceByPk((prev) => {
+              const existing = prev[senderPubkey]
+              if (!existing) return prev
+              const next = {
+                ...prev,
+                [senderPubkey]: { ...existing, displays: payload.displays! },
+              }
+              livePresenceRef.current = next
+              return next
+            })
+          }
+
           setActiveSession((prev) => {
             if (!prev || prev.sessionId !== rt.sessionId) return prev
             const mergedDisplays =
-              prev.displays.length > 0 ? prev.displays : [payload.activeDisplay]
+              payload.displays && payload.displays.length > 0
+                ? payload.displays
+                : prev.displays.length > 0
+                  ? prev.displays
+                  : [payload.activeDisplay]
             const activeIdx = mergedDisplays.findIndex(
               (d) => d.id === payload.activeDisplay.id
             )
@@ -1977,8 +2669,26 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           )
           return
         }
+        if (payload.reason === 'invite-invalid' || payload.reason === 'invite-expired') {
+          teardownRtc(false)
+          setActiveSession(null)
+          if (!incomingGuestInviteRef.current) {
+            setExtraGuestRelays([])
+          }
+          pushToastRef.current?.(
+            payload.reason === 'invite-expired' ? 'warning' : 'error',
+            payload.reason === 'invite-expired'
+              ? 'One-time invite expired'
+              : 'One-time invite invalid or already used',
+            'Single-use links expire automatically and can only be claimed once. Ask the owner for a new link.'
+          )
+          return
+        }
         teardownRtc(false)
         setActiveSession(null)
+        if (!incomingGuestInviteRef.current) {
+          setExtraGuestRelays([])
+        }
         pushToastRef.current?.(
           'info',
           'Remote session ended',
@@ -1989,6 +2699,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [
       armHostUpdateTimeout,
       authorizeHostInternal,
+      clearGuestInviteAckTimer,
       clearHostUpdateState,
       clearHostUpdateTimer,
       scheduleInitialKeyframeNudges,
@@ -2004,8 +2715,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const safeIdx = Math.max(0, Math.min(15, Math.trunc(index)))
       setActiveSession((prev) => (prev ? { ...prev, activeDisplayIndex: safeIdx } : prev))
       sendEncryptedMessage({ t: 'ds', index: safeIdx }, 'control')
-      const activeHostPk = activeSessionRef.current?.hostPubkey
-      if (activeHostPk && isHex64(activeHostPk)) {
+      const curSession = activeSessionRef.current
+      const activeHostPk = curSession?.hostPubkey
+      if (activeHostPk && isHex64(activeHostPk) && !curSession?.isGuestSession) {
         void setHostPreferredDisplay(activeHostPk, safeIdx)
       }
     },
@@ -2018,10 +2730,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       setActiveSession((prev) => (prev ? { ...prev, quality: preset } : prev))
       sendEncryptedMessage({ t: 'q', fps: maxFps, bitrateKbps: maxBitrateKbps }, 'control')
 
-      // Persist both per-host preferred quality (when connected) and global defaultQuality atomically
+      // Persist both per-host preferred quality (for owner's hosts) and global defaultQuality atomically
       const nowMs = Date.now()
       const cur = settingsRef.current
-      const activeHostPk = activeSessionRef.current?.hostPubkey?.trim().toLowerCase()
+      const curSession = activeSessionRef.current
+      const activeHostPk = !curSession?.isGuestSession
+        ? curSession?.hostPubkey?.trim().toLowerCase()
+        : undefined
       const nextDefaultTs = Math.max(nowMs, cur.fieldUpdatedAt.defaultQuality + 1)
       const nextPrefQual = { ...cur.preferredQualityByHost }
       const nextPrefQualTs = { ...cur.preferredQualityUpdatedAt }
@@ -2055,6 +2770,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendPointerMove = useCallback(
     (xNorm: number, yNorm: number) => {
+      if (activeSessionRef.current?.viewOnly) return
       const rt = rtcRef.current
       if (!rt || rt.closed || !rt.aesKey) return
       const x = clamp01(xNorm)
@@ -2073,7 +2789,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (rt.pointerThrottleTimer === null) {
         rt.pointerThrottleTimer = window.setTimeout(() => {
           rt.pointerThrottleTimer = null
-          if (rt.closed || !rt.queuedPointerMove) return
+          if (rt.closed || !rt.queuedPointerMove || activeSessionRef.current?.viewOnly) return
           const next = rt.queuedPointerMove
           rt.queuedPointerMove = null
           rt.lastPointerSentAt = performance.now()
@@ -2086,6 +2802,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendPointerButton = useCallback(
     (type: 'down' | 'up', button: 0 | 1 | 2, xNorm: number, yNorm: number) => {
+      if (activeSessionRef.current?.viewOnly) return
       sendEncryptedMessage(
         {
           t: type === 'down' ? 'md' : 'mu',
@@ -2101,6 +2818,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendWheel = useCallback(
     (dx: number, dy: number) => {
+      if (activeSessionRef.current?.viewOnly) return
       if (!Number.isFinite(dx) && !Number.isFinite(dy)) return
       sendEncryptedMessage(
         {
@@ -2126,6 +2844,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         meta?: boolean
       }
     ) => {
+      if (activeSessionRef.current?.viewOnly) return
       sendEncryptedMessage(
         {
           t: type === 'down' ? 'kd' : 'ku',
@@ -2144,6 +2863,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendText = useCallback(
     (text: string) => {
+      if (activeSessionRef.current?.viewOnly) return
       if (typeof text !== 'string' || text.length === 0) return
       const safe = text.slice(0, AGGREGATE_MAX_TEXT_INPUT_LEN)
       if (!safe) return
@@ -2154,6 +2874,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendCombo = useCallback(
     (name: AggregateComboName) => {
+      if (activeSessionRef.current?.viewOnly) return
       sendEncryptedMessage({ t: 'combo', name }, 'control')
     },
     [sendEncryptedMessage]
@@ -2161,6 +2882,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendClipboard = useCallback(
     (text: string) => {
+      if (activeSessionRef.current?.viewOnly) return
       if (typeof text !== 'string' || text.length === 0) return
       sendEncryptedMessage(
         { t: 'cb', text: text.slice(0, AGGREGATE_MAX_CLIPBOARD_LEN) },
@@ -2187,6 +2909,17 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     if (prevPubkeyRef.current === myPubkey) return
     prevPubkeyRef.current = myPubkey
     teardownRtc(false)
+    if (androidHostRuntimeRef.current) {
+      const rt = androidHostRuntimeRef.current
+      androidHostRuntimeRef.current = null
+      void rt.stop()
+      setAndroidHost((prev) => ({
+        ...prev,
+        enabled: false,
+        capturing: false,
+        activeClientCount: 0,
+      }))
+    }
     setActiveSession(null)
     pairingSessionRef.current = null
     setPairingSession(null)
@@ -2198,6 +2931,12 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       window.clearTimeout(timerId)
     }
     updateTimersRef.current.clear()
+    for (const timerId of guestInviteAckTimersRef.current.values()) {
+      window.clearTimeout(timerId)
+    }
+    guestInviteAckTimersRef.current.clear()
+    guestInvitesByHostRef.current = {}
+    setGuestInvitesByHost({})
     hostUpdateStatesRef.current = {}
     setHostUpdateStates({})
     seenSignalIdsRef.current.clear()
@@ -2214,15 +2953,57 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setLivePresenceByPk({})
   }, [myPubkey, teardownRtc])
 
-  // Subscribe to ephemeral kind:25058 signaling when Aggregate is active OR user has saved hosts (for badge)
-  const shouldListenPresence = active || authorizedRecords.length > 0
+  // Parse one-time guest invite links from URL hash/query on boot & hashchange, immediately scrubbing secret from URL
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const checkLocationForInvite = () => {
+      const rawHash = window.location.hash || ''
+      const rawSearch = window.location.search || ''
+      const parsed =
+        parseGuestInviteFromUrlOrHash(rawHash) ?? parseGuestInviteFromUrlOrHash(rawSearch)
+      if (!parsed) return
+      applyIncomingGuestInvite(parsed)
+      try {
+        window.history.replaceState(window.history.state, '', '#aggregate')
+      } catch {
+        // Ignore history restrictions in sandboxed webviews
+      }
+    }
+    checkLocationForInvite()
+    window.addEventListener('hashchange', checkLocationForInvite)
+    return () => {
+      window.removeEventListener('hashchange', checkLocationForInvite)
+    }
+  }, [applyIncomingGuestInvite])
+
+  // Probe native Android host capability/permissions on mount and when returning from Android Settings
+  useEffect(() => {
+    if (!isAndroidAggregateHostSupported()) return
+    void refreshAndroidHostStatus()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAndroidHostStatus()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [refreshAndroidHostStatus])
+
+  // Subscribe to ephemeral kind:25058 signaling when Aggregate is active, user has saved hosts, or a guest invite/session is active
+  const shouldListenPresence =
+    active ||
+    authorizedRecords.length > 0 ||
+    Boolean(incomingGuestInvite) ||
+    Boolean(activeSession)
   useEffect(() => {
     if (!shouldListenPresence || !isHex64(myPubkey)) return
 
     const subId = `agg-sig-${myPubkey.slice(0, 10)}`
     const unsub = relayPool.subscribe(
       subId,
-      relays,
+      signalRelays,
       [
         {
           kinds: [KIND_AGGREGATE_SIGNAL],
@@ -2261,7 +3042,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       unsub()
       window.clearInterval(sweepTimer)
     }
-  }, [shouldListenPresence, myPubkey, relays, relayPool, identityManager, handleParsedSignal])
+  }, [shouldListenPresence, myPubkey, signalRelays, relayPool, identityManager, handleParsedSignal])
 
   // Permanent live multi-device NIP-78 (kind:30078) sync for authorized hosts, tombstones & settings
   useEffect(() => {
@@ -2530,6 +3311,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   // Panic wipe / full reset
   const resetAll = useCallback(() => {
     teardownRtc(true, 'Panic wipe')
+    if (androidHostRuntimeRef.current) {
+      const rt = androidHostRuntimeRef.current
+      androidHostRuntimeRef.current = null
+      void rt.stop()
+    }
     if (refreshTimerRef.current !== null) {
       window.clearTimeout(refreshTimerRef.current)
       refreshTimerRef.current = null
@@ -2542,6 +3328,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       window.clearTimeout(timerId)
     }
     updateTimersRef.current.clear()
+    for (const timerId of guestInviteAckTimersRef.current.values()) {
+      window.clearTimeout(timerId)
+    }
+    guestInviteAckTimersRef.current.clear()
     syncSubCancelRef.current?.()
     syncSubCancelRef.current = null
     seenSignalIdsRef.current.clear()
@@ -2550,6 +3340,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     syncUpdatedAtRef.current = 0
     clearCachedAggregateSyncState()
     clearLocalHostPubkeys()
+    clearAndroidHostStorage()
     const freshSettings = createDefaultAggregateSettings()
     authorizedRecordsRef.current = []
     removedHostsRef.current = {}
@@ -2557,6 +3348,8 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     localHostPubkeysRef.current = new Set()
     livePresenceRef.current = {}
     hostUpdateStatesRef.current = {}
+    guestInvitesByHostRef.current = {}
+    incomingGuestInviteRef.current = null
     pairingSessionRef.current = null
     activeSessionRef.current = null
     setActive(false)
@@ -2566,6 +3359,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setLocalHostPubkeys([])
     setLivePresenceByPk({})
     setHostUpdateStates({})
+    setGuestInvitesByHost({})
+    setIncomingGuestInvite(null)
+    setExtraGuestRelays([])
+    setAndroidHost(makeInitialAndroidHostState())
     setPairingSession(null)
     setActiveSession(null)
   }, [teardownRtc])
@@ -2573,8 +3370,14 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   // Unmount cleanup
   useEffect(() => {
     const timers = updateTimersRef.current
+    const inviteTimers = guestInviteAckTimersRef.current
     return () => {
       teardownRtc(false)
+      if (androidHostRuntimeRef.current) {
+        const rt = androidHostRuntimeRef.current
+        androidHostRuntimeRef.current = null
+        void rt.stop()
+      }
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current)
       }
@@ -2586,6 +3389,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         window.clearTimeout(timerId)
       }
       timers.clear()
+      for (const timerId of inviteTimers.values()) {
+        window.clearTimeout(timerId)
+      }
+      inviteTimers.clear()
       syncSubCancelRef.current?.()
     }
   }, [teardownRtc])
@@ -2638,6 +3445,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           live.version && isNewerHostVersion(live.version, latestHostVersion)
         ),
         supportsRemoteUpdate: live.capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
+        supportsGuestInvite: live.capabilities.includes(AGGREGATE_GUEST_INVITE_CAPABILITY),
+        screenRecordingMissing: live.capabilities.includes(
+          AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY
+        ),
+        accessibilityMissing: live.capabilities.includes(
+          AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY
+        ),
         updateState: hostUpdateStates[live.hostPubkey] ?? null,
         lastSeenAt: live.lastSeenAt,
         addedAt: live.lastSeenAt,
@@ -2678,6 +3492,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       settings,
       activeSession,
       pairingSession,
+      guestInvitesByHost,
+      incomingGuestInvite,
+      androidHost,
       refreshing,
       refreshHosts,
       startPairing,
@@ -2689,6 +3506,16 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       updateSettings,
       setHostPreferredDisplay,
       setHostPreferredQuality,
+      createGuestInvite,
+      revokeGuestInvite,
+      disconnectGuestSession,
+      connectWithGuestInvite,
+      consumeGuestInviteUrl,
+      dismissIncomingGuestInvite,
+      startAndroidHost,
+      stopAndroidHost,
+      openAndroidAccessibilitySettings,
+      refreshAndroidHostStatus,
       setHostIsLocalMachine,
       updateHost,
       updateAllOutdatedHosts,
@@ -2722,6 +3549,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       settings,
       activeSession,
       pairingSession,
+      guestInvitesByHost,
+      incomingGuestInvite,
+      androidHost,
       refreshing,
       refreshHosts,
       startPairing,
@@ -2733,6 +3563,16 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       updateSettings,
       setHostPreferredDisplay,
       setHostPreferredQuality,
+      createGuestInvite,
+      revokeGuestInvite,
+      disconnectGuestSession,
+      connectWithGuestInvite,
+      consumeGuestInviteUrl,
+      dismissIncomingGuestInvite,
+      startAndroidHost,
+      stopAndroidHost,
+      openAndroidAccessibilitySettings,
+      refreshAndroidHostStatus,
       setHostIsLocalMachine,
       updateHost,
       updateAllOutdatedHosts,

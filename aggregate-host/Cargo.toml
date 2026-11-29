@@ -1,6 +1,6 @@
 [package]
 name = "aggregate-host"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "End-to-end encrypted peer-to-peer remote desktop host daemon for Agnostr Aggregate"
 license = "MIT"
@@ -45,6 +45,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webrtc = "0.12"
 xcap = "0.6"
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xkb", "xtest"] }
+xkeysym = "0.2"
 
 [profile.release]
 lto = "thin"

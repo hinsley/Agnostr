@@ -1,4 +1,4 @@
-export type AggregateOs = 'macos' | 'linux' | 'windows' | 'unknown'
+export type AggregateOs = 'macos' | 'linux' | 'windows' | 'android' | 'unknown'
 export type AggregateQualityPreset = 'auto' | 'crisp' | 'balanced' | 'low'
 export type AggregateScaleMode = 'fit' | 'actual'
 export type AggregateTouchMode = 'trackpad' | 'direct'
@@ -16,6 +16,9 @@ export type AggregateComboName =
   | 'ctrl-c'
   | 'ctrl-v'
   | 'esc'
+  | 'android-back'
+  | 'android-home'
+  | 'android-recents'
 
 export type AggregateHostUpdatePhase =
   | 'idle'
@@ -61,6 +64,9 @@ export interface AggregateHostDevice {
   isLocalMachine: boolean
   updateAvailable: boolean
   supportsRemoteUpdate: boolean
+  supportsGuestInvite: boolean
+  screenRecordingMissing: boolean
+  accessibilityMissing: boolean
   updateState: AggregateHostUpdateState | null
   lastSeenAt: number
   addedAt: number
@@ -89,6 +95,11 @@ export interface AggregateActiveSession {
   sessionId: string
   hostPubkey: string
   hostName: string
+  hostOs?: AggregateOs
+  isGuestSession?: boolean
+  viewOnly?: boolean
+  screenRecordingMissing?: boolean
+  accessibilityMissing?: boolean
   phase: AggregateConnectionPhase
   error?: string
   activeDisplayIndex: number
@@ -99,6 +110,44 @@ export interface AggregateActiveSession {
   fallbackFrameSize: { width: number; height: number } | null
   stats: AggregateSessionStats
   startedAt: number
+}
+
+export interface AggregateGuestInviteLink {
+  inviteId: string
+  hostPubkey: string
+  hostName: string
+  url: string
+  expiresAt: number
+  viewOnly: boolean
+  status: 'creating' | 'active' | 'claimed' | 'ended' | 'revoked' | 'error'
+  guestPubkey?: string
+  sessionId?: string
+  error?: string
+}
+
+export interface AggregateIncomingGuestInvite {
+  v: 1
+  hostPubkey: string
+  inviteId: string
+  inviteSecret: string
+  hostName: string
+  expiresAt: number
+  viewOnly: boolean
+  relays: string[]
+}
+
+export interface AggregateAndroidHostState {
+  supported: boolean
+  enabled: boolean
+  capturing: boolean
+  accessibilityEnabled: boolean
+  hostPubkey: string | null
+  hostNpub: string | null
+  deviceName: string
+  width: number
+  height: number
+  activeClientCount: number
+  error: string | null
 }
 
 export interface AggregateInstallCommands {
@@ -152,6 +201,9 @@ export interface AggregateEngine {
   settings: AggregateSyncedSettings
   activeSession: AggregateActiveSession | null
   pairingSession: AggregatePairingSession | null
+  guestInvitesByHost: Record<string, AggregateGuestInviteLink[]>
+  incomingGuestInvite: AggregateIncomingGuestInvite | null
+  androidHost: AggregateAndroidHostState
   refreshing: boolean
   refreshHosts: () => void
   startPairing: (suggestedName?: string, isThisComputer?: boolean) => AggregatePairingSession
@@ -164,6 +216,19 @@ export interface AggregateEngine {
   updateSettings: (patch: AggregateSettingsPatch) => Promise<void>
   setHostPreferredDisplay: (hostPubkey: string, displayIndex: number) => Promise<void>
   setHostPreferredQuality: (hostPubkey: string, preset: AggregateQualityPreset) => Promise<void>
+  createGuestInvite: (
+    hostPubkey: string,
+    opts?: { ttlMinutes?: number; viewOnly?: boolean }
+  ) => Promise<AggregateGuestInviteLink | null>
+  revokeGuestInvite: (hostPubkey: string, inviteId: string) => Promise<void>
+  disconnectGuestSession: (hostPubkey: string, sessionId: string) => Promise<void>
+  connectWithGuestInvite: (invite?: AggregateIncomingGuestInvite) => Promise<void>
+  consumeGuestInviteUrl: (urlOrHash: string) => { ok: boolean; error?: string }
+  dismissIncomingGuestInvite: () => void
+  startAndroidHost: (deviceName?: string) => Promise<{ ok: boolean; error?: string }>
+  stopAndroidHost: () => Promise<void>
+  openAndroidAccessibilitySettings: () => Promise<void>
+  refreshAndroidHostStatus: () => Promise<void>
   updateHost: (hostPubkey: string) => Promise<{
     ok: boolean
     mode: 'remote' | 'manual'

@@ -4,4 +4,10 @@
     <string name="title_activity_main">Agnostr</string>
     <string name="package_name">com.agnostr.app</string>
     <string name="custom_url_scheme">com.agnostr.app</string>
+    <string name="aggregate_accessibility_label">Agnostr Remote Control</string>
+    <string name="aggregate_accessibility_description">Allows authorized Agnostr sessions to send touch, scroll, and keyboard input while screen sharing is active.</string>
+    <string name="aggregate_notif_channel_name">Agnostr Aggregate Host</string>
+    <string name="aggregate_notif_title">Sharing screen via Aggregate</string>
+    <string name="aggregate_notif_body">Remote host session is active.</string>
+    <string name="aggregate_notif_stop">Stop Sharing</string>
 </resources>

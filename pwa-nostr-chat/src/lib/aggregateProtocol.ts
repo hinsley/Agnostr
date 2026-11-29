@@ -4,6 +4,7 @@ import type {
   AggregateComboName,
   AggregateDisplayInfo,
   AggregateHostUpdatePhase,
+  AggregateIncomingGuestInvite,
   AggregateInstallCommands,
   AggregateOs,
   AggregateQualityPreset,
@@ -14,10 +15,19 @@ import type {
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
 
 /** Latest aggregate-host daemon version bundled with this client */
-export const LATEST_AGGREGATE_HOST_VERSION = '0.2.0'
+export const LATEST_AGGREGATE_HOST_VERSION = '0.2.1'
 
 /** Capability advertised by aggregate-host v0.2.0+ when encrypted remote self-update is supported */
 export const AGGREGATE_REMOTE_UPDATE_CAPABILITY = 'remote-update'
+
+/** Capability advertised by hosts that support single-use E2EE guest invite links */
+export const AGGREGATE_GUEST_INVITE_CAPABILITY = 'guest-invite'
+
+/** Capability flag advertised by macOS hosts when Screen Recording TCC permission is missing */
+export const AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY = 'screen-recording-missing'
+
+/** Capability flag advertised by macOS hosts when Accessibility TCC permission is missing */
+export const AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY = 'accessibility-missing'
 
 /** Ephemeral Nostr event kind for Aggregate remote-desktop signaling */
 export const KIND_AGGREGATE_SIGNAL = 25058
@@ -92,7 +102,7 @@ export interface AggregatePresencePayload {
   type: 'presence'
   deviceId: string
   name: string
-  os: 'macos' | 'linux' | 'windows'
+  os: 'macos' | 'linux' | 'windows' | 'android'
   arch: string
   version: string
   displays: AggregateDisplayInfo[]
@@ -117,6 +127,8 @@ export interface AggregateConnectOfferPayload {
   displayIndex: number
   maxFps: number
   maxBitrateKbps: number
+  inviteId?: string
+  inviteSecret?: string
   ts: number
 }
 
@@ -127,6 +139,7 @@ export interface AggregateConnectAnswerPayload {
   sdp: string
   hostNonce: string
   activeDisplay: AggregateDisplayInfo
+  displays?: AggregateDisplayInfo[]
   codec: 'h264' | 'vp8' | 'jpeg-dc'
   ts: number
 }
@@ -168,6 +181,44 @@ export interface AggregateUpdateStatusSignal {
   ts: number
 }
 
+export interface AggregateCreateGuestInviteSignal {
+  v: 1
+  type: 'create-guest-invite'
+  inviteId: string
+  secretHash: string
+  expiresAt: number
+  viewOnly?: boolean
+  label?: string
+  ts: number
+}
+
+export interface AggregateGuestInviteAckSignal {
+  v: 1
+  type: 'guest-invite-ack'
+  inviteId: string
+  ok: boolean
+  expiresAt: number
+  error?: string
+  ts: number
+}
+
+export interface AggregateRevokeGuestInviteSignal {
+  v: 1
+  type: 'revoke-guest-invite'
+  inviteId: string
+  ts: number
+}
+
+export interface AggregateGuestInviteStatusSignal {
+  v: 1
+  type: 'guest-invite-status'
+  inviteId: string
+  status: 'claimed' | 'ended' | 'revoked'
+  sessionId?: string
+  guestPubkey?: string
+  ts: number
+}
+
 export type AggregateSignalPayload =
   | AggregatePresencePayload
   | AggregatePingHostsPayload
@@ -177,6 +228,10 @@ export type AggregateSignalPayload =
   | AggregateDisconnectPayload
   | AggregateUpdateHostSignal
   | AggregateUpdateStatusSignal
+  | AggregateCreateGuestInviteSignal
+  | AggregateGuestInviteAckSignal
+  | AggregateRevokeGuestInviteSignal
+  | AggregateGuestInviteStatusSignal
 
 export type AggregateControlMessage =
   | { t: 'mm'; x: number; y: number }
@@ -195,6 +250,7 @@ export type AggregateControlMessage =
   | { t: 'combo'; name: AggregateComboName }
   | { t: 'cb'; text: string }
   | { t: 'ds'; index: number }
+  | { t: 'displays'; displays: AggregateDisplayInfo[]; activeIndex: number }
   | { t: 'q'; fps: number; bitrateKbps: number }
   | { t: 'ping' | 'pong'; ts: number }
   | { t: 'frame'; w: number; h: number; mime: 'image/jpeg'; b64: string; ts: number }
@@ -287,6 +343,176 @@ export function verifyPairingProof(
     diff |= expected.charCodeAt(i) ^ actual.charCodeAt(i)
   }
   return diff === 0
+}
+
+/**
+ * Computes SHA-256 hex digest of a 64-hex guest invite secret (UTF-8 lowercase hex string),
+ * matching the native aggregate-host daemon and Android host runtime byte-for-byte.
+ */
+export function computeGuestInviteSecretHash(inviteSecret: string): string {
+  return bytesToHex(sha256(textEncoder.encode(inviteSecret.trim().toLowerCase())))
+}
+
+/** Constant-time verification of a 64-hex guest invite secret against its 64-hex SHA-256 hash. */
+export function verifyGuestInviteSecret(inviteSecret: string, expectedSecretHash: string): boolean {
+  if (!isHex64(inviteSecret) || !isHex64(expectedSecretHash)) return false
+  const actual = computeGuestInviteSecretHash(inviteSecret)
+  const expected = expectedSecretHash.trim().toLowerCase()
+  if (actual.length !== expected.length) return false
+  let diff = 0
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= expected.charCodeAt(i) ^ actual.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+/**
+ * Generates a fresh 256-bit single-use guest invite secret, its SHA-256 secretHash,
+ * and its 16-hex inviteId (`secretHash.slice(0, 16)`).
+ */
+export function generateGuestInviteSecret(): {
+  inviteId: string
+  inviteSecret: string
+  secretHash: string
+} {
+  const inviteSecret = generateRandomHex(32)
+  const secretHash = computeGuestInviteSecretHash(inviteSecret)
+  const inviteId = secretHash.slice(0, 16)
+  return { inviteId, inviteSecret, secretHash }
+}
+
+function base64UrlEncodeUtf8(input: string): string {
+  const bytes = textEncoder.encode(input)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function base64UrlDecodeUtf8(token: string): string | null {
+  try {
+    const clean = token.trim().replace(/-/g, '+').replace(/_/g, '/')
+    if (!clean || clean.length > 8192 || !/^[A-Za-z0-9+/=]+$/.test(clean)) return null
+    const padLen = (4 - (clean.length % 4)) % 4
+    const padded = clean + '='.repeat(padLen)
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return textDecoder.decode(bytes)
+  } catch {
+    return null
+  }
+}
+
+function sanitizeRelayList(rawRelays: readonly unknown[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of rawRelays) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().replace(/\/+$/, '')
+    if (!RELAY_URL_REGEX.test(clean) || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+export function buildGuestInviteUrl(params: {
+  origin?: string
+  hostPubkey: string
+  inviteId: string
+  inviteSecret: string
+  hostName: string
+  expiresAt: number
+  viewOnly: boolean
+  relays: readonly string[]
+}): string {
+  const fallbackOrigin =
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    /^https?:\/\//i.test(window.location.origin)
+      ? window.location.origin
+      : 'https://agnostr.com'
+  const baseOrigin = (params.origin?.trim() || fallbackOrigin).replace(/\/+$/, '')
+  const cleanRelays = sanitizeRelayList(params.relays)
+  const payload: {
+    v: 1
+    h: string
+    i: string
+    s: string
+    n: string
+    e: number
+    vo?: 1
+    r: string[]
+  } = {
+    v: 1,
+    h: params.hostPubkey.trim().toLowerCase(),
+    i: params.inviteId.trim().slice(0, 64),
+    s: params.inviteSecret.trim().toLowerCase(),
+    n: (params.hostName.trim() || 'Remote Device').slice(0, 64),
+    e: Math.trunc(params.expiresAt),
+    ...(params.viewOnly ? { vo: 1 as const } : {}),
+    r: cleanRelays.length > 0 ? cleanRelays : [...AGGREGATE_DEFAULT_RELAYS],
+  }
+  const encoded = base64UrlEncodeUtf8(JSON.stringify(payload))
+  return `${baseOrigin}/#aggregate?invite=${encoded}`
+}
+
+export function parseGuestInviteFromUrlOrHash(raw: string): AggregateIncomingGuestInvite | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 8192) return null
+
+  let token = ''
+  // Extract `invite=` parameter from hash fragment, query string, or full URL
+  const inviteParamMatch = trimmed.match(/(?:[?#&]|^)invite=([A-Za-z0-9_-]+)/)
+  if (inviteParamMatch?.[1]) {
+    token = inviteParamMatch[1]
+  } else if (/^[A-Za-z0-9_-]{24,}$/.test(trimmed)) {
+    token = trimmed
+  } else {
+    return null
+  }
+
+  const decodedJson = base64UrlDecodeUtf8(token)
+  if (!decodedJson) return null
+
+  try {
+    const parsed = JSON.parse(decodedJson) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const r = parsed as Record<string, unknown>
+    if (r.v !== 1) return null
+    if (typeof r.h !== 'string' || !isHex64(r.h)) return null
+    if (typeof r.s !== 'string' || !isHex64(r.s)) return null
+    if (typeof r.i !== 'string' || !r.i.trim() || r.i.trim().length > 64) return null
+    if (typeof r.e !== 'number' || !Number.isFinite(r.e) || r.e <= 0) return null
+
+    const hostPubkey = r.h.trim().toLowerCase()
+    const inviteSecret = r.s.trim().toLowerCase()
+    const inviteId = r.i.trim().slice(0, 64)
+    const hostName =
+      typeof r.n === 'string' && r.n.trim() ? r.n.trim().slice(0, 64) : 'Remote Device'
+    const expiresAt = Math.trunc(r.e)
+    const viewOnly = r.vo === 1 || r.vo === true
+    const cleanRelays = Array.isArray(r.r) ? sanitizeRelayList(r.r) : []
+
+    return {
+      v: 1,
+      hostPubkey,
+      inviteId,
+      inviteSecret,
+      hostName,
+      expiresAt,
+      viewOnly,
+      relays: cleanRelays.length > 0 ? cleanRelays : [...AGGREGATE_DEFAULT_RELAYS],
+    }
+  } catch {
+    return null
+  }
 }
 
 export function getQualityParams(preset: AggregateQualityPreset): {
@@ -579,7 +805,7 @@ function sanitizeDisplays(raw: unknown): AggregateDisplayInfo[] {
 }
 
 function sanitizeOs(raw: unknown): AggregateOs {
-  if (raw === 'macos' || raw === 'linux' || raw === 'windows') return raw
+  if (raw === 'macos' || raw === 'linux' || raw === 'windows' || raw === 'android') return raw
   return 'unknown'
 }
 
@@ -632,7 +858,10 @@ function parseControlMessage(raw: unknown): AggregateControlMessage | null {
         r.name !== 'alt-tab' &&
         r.name !== 'ctrl-c' &&
         r.name !== 'ctrl-v' &&
-        r.name !== 'esc'
+        r.name !== 'esc' &&
+        r.name !== 'android-back' &&
+        r.name !== 'android-home' &&
+        r.name !== 'android-recents'
       ) {
         return null
       }
@@ -643,6 +872,15 @@ function parseControlMessage(raw: unknown): AggregateControlMessage | null {
     case 'ds':
       if (typeof r.index !== 'number' || !Number.isFinite(r.index)) return null
       return { t: 'ds', index: Math.max(0, Math.min(15, Math.trunc(r.index))) }
+    case 'displays': {
+      if (!Array.isArray(r.displays)) return null
+      const displays = sanitizeDisplays(r.displays)
+      const activeIndex =
+        typeof r.activeIndex === 'number' && Number.isFinite(r.activeIndex)
+          ? Math.max(0, Math.min(15, Math.trunc(r.activeIndex)))
+          : 0
+      return { t: 'displays', displays, activeIndex }
+    }
     case 'q':
       if (typeof r.fps !== 'number' || typeof r.bitrateKbps !== 'number') return null
       return {
@@ -698,7 +936,10 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
 
   switch (r.type) {
     case 'presence': {
-      const os = r.os === 'macos' || r.os === 'linux' || r.os === 'windows' ? r.os : null
+      const os =
+        r.os === 'macos' || r.os === 'linux' || r.os === 'windows' || r.os === 'android'
+          ? r.os
+          : null
       if (!os) return null
       const deviceId =
         typeof r.deviceId === 'string' && r.deviceId.trim()
@@ -745,6 +986,14 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
       ) {
         return null
       }
+      const inviteId =
+        typeof r.inviteId === 'string' && r.inviteId.trim()
+          ? r.inviteId.trim().slice(0, 64)
+          : undefined
+      const inviteSecret =
+        typeof r.inviteSecret === 'string' && isHex64(r.inviteSecret)
+          ? r.inviteSecret.trim().toLowerCase()
+          : undefined
       return {
         v: 1,
         type: 'connect-offer',
@@ -763,6 +1012,8 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
           typeof r.maxBitrateKbps === 'number' && Number.isFinite(r.maxBitrateKbps)
             ? Math.max(250, Math.min(20_000, Math.trunc(r.maxBitrateKbps)))
             : 3500,
+        ...(inviteId ? { inviteId } : {}),
+        ...(inviteSecret ? { inviteSecret } : {}),
         ts,
       }
     }
@@ -782,6 +1033,7 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
           height: 1080,
           isPrimary: true,
         }
+      const displays = Array.isArray(r.displays) ? sanitizeDisplays(r.displays) : undefined
       const codec =
         r.codec === 'h264' || r.codec === 'vp8' || r.codec === 'jpeg-dc' ? r.codec : 'h264'
       return {
@@ -791,6 +1043,7 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
         sdp: r.sdp,
         hostNonce: r.hostNonce.trim().slice(0, 128),
         activeDisplay,
+        ...(displays && displays.length > 0 ? { displays } : {}),
         codec,
         ts,
       }
@@ -870,6 +1123,88 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
         currentVersion,
         ...(targetVersion ? { targetVersion } : {}),
         ...(message ? { message } : {}),
+        ts,
+      }
+    }
+    case 'create-guest-invite': {
+      if (
+        typeof r.inviteId !== 'string' ||
+        typeof r.secretHash !== 'string' ||
+        typeof r.expiresAt !== 'number' ||
+        !Number.isFinite(r.expiresAt)
+      ) {
+        return null
+      }
+      const inviteId = r.inviteId.trim().slice(0, 64)
+      if (!inviteId || !isHex64(r.secretHash)) return null
+      const secretHash = r.secretHash.trim().toLowerCase()
+      const label =
+        typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 64) : undefined
+      return {
+        v: 1,
+        type: 'create-guest-invite',
+        inviteId,
+        secretHash,
+        expiresAt: Math.trunc(r.expiresAt),
+        ...(typeof r.viewOnly === 'boolean' ? { viewOnly: r.viewOnly } : {}),
+        ...(label ? { label } : {}),
+        ts,
+      }
+    }
+    case 'guest-invite-ack': {
+      if (
+        typeof r.inviteId !== 'string' ||
+        typeof r.ok !== 'boolean' ||
+        typeof r.expiresAt !== 'number' ||
+        !Number.isFinite(r.expiresAt)
+      ) {
+        return null
+      }
+      const inviteId = r.inviteId.trim().slice(0, 64)
+      if (!inviteId) return null
+      const error =
+        typeof r.error === 'string' && r.error.trim() ? r.error.trim().slice(0, 240) : undefined
+      return {
+        v: 1,
+        type: 'guest-invite-ack',
+        inviteId,
+        ok: r.ok,
+        expiresAt: Math.trunc(r.expiresAt),
+        ...(error ? { error } : {}),
+        ts,
+      }
+    }
+    case 'revoke-guest-invite': {
+      if (typeof r.inviteId !== 'string') return null
+      const inviteId = r.inviteId.trim().slice(0, 64)
+      if (!inviteId) return null
+      return {
+        v: 1,
+        type: 'revoke-guest-invite',
+        inviteId,
+        ts,
+      }
+    }
+    case 'guest-invite-status': {
+      if (typeof r.inviteId !== 'string' || typeof r.status !== 'string') return null
+      const inviteId = r.inviteId.trim().slice(0, 64)
+      if (!inviteId) return null
+      if (r.status !== 'claimed' && r.status !== 'ended' && r.status !== 'revoked') return null
+      const sessionId =
+        typeof r.sessionId === 'string' && r.sessionId.trim()
+          ? r.sessionId.trim().slice(0, 96)
+          : undefined
+      const guestPubkey =
+        typeof r.guestPubkey === 'string' && isHex64(r.guestPubkey)
+          ? r.guestPubkey.trim().toLowerCase()
+          : undefined
+      return {
+        v: 1,
+        type: 'guest-invite-status',
+        inviteId,
+        status: r.status,
+        ...(sessionId ? { sessionId } : {}),
+        ...(guestPubkey ? { guestPubkey } : {}),
         ts,
       }
     }
@@ -989,7 +1324,17 @@ export async function parseAggregateSignalEvent(
   if (!event || event.kind !== KIND_AGGREGATE_SIGNAL || !isHex64(event.pubkey)) {
     return null
   }
-  if (!verifyEvent(event)) {
+  if (
+    !verifyEvent({
+      id: event.id,
+      pubkey: event.pubkey,
+      created_at: event.created_at,
+      kind: event.kind,
+      tags: event.tags,
+      content: event.content,
+      sig: event.sig,
+    })
+  ) {
     return null
   }
 

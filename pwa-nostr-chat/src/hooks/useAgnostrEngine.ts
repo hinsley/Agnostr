@@ -614,7 +614,10 @@ export function useAgnostrEngine(): AgnostrEngine {
         lowerHash.startsWith('dm=') ||
         lowerHash === 'agora' ||
         lowerHash.startsWith('agora=') ||
-        lowerHash.startsWith('post=')
+        lowerHash.startsWith('post=') ||
+        lowerHash === 'aggregate' ||
+        lowerHash.startsWith('aggregate/') ||
+        lowerHash.startsWith('aggregate?')
       ) {
         return
       }
@@ -638,7 +641,10 @@ export function useAgnostrEngine(): AgnostrEngine {
         lowerHash.startsWith('dm=') ||
         lowerHash === 'agora' ||
         lowerHash.startsWith('agora=') ||
-        lowerHash.startsWith('post=')
+        lowerHash.startsWith('post=') ||
+        lowerHash === 'aggregate' ||
+        lowerHash.startsWith('aggregate/') ||
+        lowerHash.startsWith('aggregate?')
       ) {
         return
       }

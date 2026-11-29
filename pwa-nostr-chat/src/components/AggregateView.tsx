@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  AlertTriangle,
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronUp,
@@ -8,10 +10,13 @@ import {
   Copy,
   CornerDownLeft,
   Download,
+  Eye,
   Hand,
+  Home,
   KeyRound,
   Keyboard,
   Laptop,
+  Link2,
   Lock,
   Maximize2,
   Minimize2,
@@ -28,6 +33,8 @@ import {
   Share2,
   ShieldCheck,
   Sliders,
+  Smartphone,
+  Square,
   Terminal,
   Trash2,
   Wifi,
@@ -36,6 +43,7 @@ import {
 import type { AgnostrEngine } from '../types/protocol.ts'
 import type {
   AggregateComboName,
+  AggregateGuestInviteLink,
   AggregateHostDevice,
   AggregateHostUpdatePhase,
   AggregateHostUpdateState,
@@ -80,6 +88,18 @@ const SPECIAL_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hin
   { id: 'esc', label: 'Escape', hint: 'Esc' },
 ]
 
+const ANDROID_NAV_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hint: string }> = [
+  { id: 'android-back', label: 'Back', hint: 'Android Back' },
+  { id: 'android-home', label: 'Home', hint: 'Android Home' },
+  { id: 'android-recents', label: 'Recents', hint: 'App Switcher' },
+]
+
+const GUEST_INVITE_TTLS: ReadonlyArray<{ minutes: number; label: string }> = [
+  { minutes: 10, label: '10 min' },
+  { minutes: 15, label: '15 min' },
+  { minutes: 60, label: '1 hour' },
+]
+
 const MIN_LOCAL_ZOOM = 1.0
 const MAX_LOCAL_ZOOM = 5.0
 const EDGE_PAN_BAND_PX = 44
@@ -116,9 +136,21 @@ function formatOsLabel(os: AggregateOs): string {
       return 'Linux'
     case 'windows':
       return 'Windows'
+    case 'android':
+      return 'Android'
     default:
       return 'Desktop'
   }
+}
+
+function formatGuestInviteStatus(invite: AggregateGuestInviteLink, nowMs: number): string {
+  if (invite.status === 'creating') return 'Creating link…'
+  if (invite.status === 'claimed') return 'Guest connected'
+  if (invite.status === 'ended') return 'Session ended'
+  if (invite.status === 'revoked') return 'Revoked'
+  if (invite.status === 'error') return 'Error'
+  if (invite.expiresAt <= nowMs) return 'Expired'
+  return 'Waiting for guest…'
 }
 
 function formatTransportLabel(
@@ -749,6 +781,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const textBoxInputRef = useRef<HTMLInputElement | null>(null)
 
   const isTouchPrimary = isTouchClient || isMobileViewport
+  const isViewOnly = Boolean(session.viewOnly)
+  const isAndroidHost = session.hostOs === 'android'
   const touchMode: AggregateTouchMode = isTouchPrimary
     ? aggregate.settings.mobileTouchMode
     : aggregate.settings.desktopTouchMode
@@ -758,6 +792,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [textBoxOpen, setTextBoxOpen] = useState(false)
   const [textBoxDraft, setTextBoxDraft] = useState('')
+  const [permWarnDismissed, setPermWarnDismissed] = useState(false)
   const [dragLock, setDragLock] = useState(false)
   const [modifiers, setModifiers] = useState<ModifierLatchState>({
     ctrl: false,
@@ -766,7 +801,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     shift: false,
   })
   const [openMenu, setOpenMenu] = useState<
-    null | 'stats' | 'combos' | 'clipboard' | 'overflow'
+    null | 'stats' | 'displays' | 'combos' | 'clipboard' | 'overflow'
   >(null)
   const [clipboardDraft, setClipboardDraft] = useState('')
   const [zoomState, setZoomState] = useState<{ scale: number; panX: number; panY: number }>({
@@ -1019,6 +1054,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const schedulePointerMove = useCallback(
     (xNorm: number, yNorm: number) => {
+      if (isViewOnly) return
       const nx = clamp(xNorm, 0, 1)
       const ny = clamp(yNorm, 0, 1)
       cursorRef.current = { x: nx, y: ny }
@@ -1043,7 +1079,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         })
       }
     },
-    [aggregate]
+    [aggregate, isViewOnly]
   )
 
   const clearLatchedModifiers = useCallback(() => {
@@ -1232,6 +1268,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (session.phase !== 'connected') return
     if (e.pointerType === 'mouse') {
+      if (isViewOnly) return
       stageRef.current?.focus({ preventScroll: true })
       const pt = clientPointToNormalized(e.clientX, e.clientY)
       if (!pt) return
@@ -1241,7 +1278,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       return
     }
 
-    // Touch / Pen gesture handling
+    // Touch / Pen gesture handling (pinch-zoom & local pan still allowed in View-Only mode)
     e.preventDefault()
     try {
       e.currentTarget.setPointerCapture(e.pointerId)
@@ -1264,31 +1301,33 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       g.longPressTriggered = false
       g.longPressDragActive = false
 
-      const startClientX = e.clientX
-      const startClientY = e.clientY
-      g.longPressTimer = window.setTimeout(() => {
-        if (g.kind !== 'one' || g.totalMove > 10) return
-        g.longPressTriggered = true
-        if (touchModeRef.current === 'direct') {
-          // Direct mode long-press => Right Click at exact touch location
-          const pt = clientPointToNormalized(startClientX, startClientY)
-          if (pt) {
-            schedulePointerMove(pt.x, pt.y)
-            aggregate.sendPointerButton('down', 2, pt.x, pt.y)
-            aggregate.sendPointerButton('up', 2, pt.x, pt.y)
+      if (!isViewOnly) {
+        const startClientX = e.clientX
+        const startClientY = e.clientY
+        g.longPressTimer = window.setTimeout(() => {
+          if (g.kind !== 'one' || g.totalMove > 10) return
+          g.longPressTriggered = true
+          if (touchModeRef.current === 'direct') {
+            // Direct mode long-press => Right Click at exact touch location
+            const pt = clientPointToNormalized(startClientX, startClientY)
+            if (pt) {
+              schedulePointerMove(pt.x, pt.y)
+              aggregate.sendPointerButton('down', 2, pt.x, pt.y)
+              aggregate.sendPointerButton('up', 2, pt.x, pt.y)
+              triggerCursorPulse()
+            }
+          } else {
+            // Trackpad mode long-press => Click & Hold Drag until lift
+            g.longPressDragActive = true
+            const { x, y } = cursorRef.current
+            aggregate.sendPointerButton('down', 0, x, y)
             triggerCursorPulse()
           }
-        } else {
-          // Trackpad mode long-press => Click & Hold Drag until lift
-          g.longPressDragActive = true
-          const { x, y } = cursorRef.current
-          aggregate.sendPointerButton('down', 0, x, y)
-          triggerCursorPulse()
-        }
-      }, 390)
+        }, 390)
+      }
     } else if (touches.length >= 2) {
       clearLongPressTimer()
-      if (g.longPressDragActive) {
+      if (g.longPressDragActive && !isViewOnly) {
         const { x, y } = cursorRef.current
         aggregate.sendPointerButton('up', 0, x, y)
         g.longPressDragActive = false
@@ -1310,8 +1349,10 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (session.phase !== 'connected') return
     if (e.pointerType === 'mouse') {
-      const pt = clientPointToNormalized(e.clientX, e.clientY)
-      if (pt) schedulePointerMove(pt.x, pt.y)
+      if (!isViewOnly) {
+        const pt = clientPointToNormalized(e.clientX, e.clientY)
+        if (pt) schedulePointerMove(pt.x, pt.y)
+      }
 
       if (zoomRef.current.scale > 1.02 && stageRef.current) {
         const sr = stageRef.current.getBoundingClientRect()
@@ -1346,7 +1387,17 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       g.totalMove += Math.hypot(dx, dy)
       if (g.totalMove > 10) clearLongPressTimer()
 
-      if (touchModeRef.current === 'trackpad') {
+      if (isViewOnly) {
+        if (zoomRef.current.scale > 1.02) {
+          const next = clampPan(
+            zoomRef.current.scale,
+            zoomRef.current.panX + dx,
+            zoomRef.current.panY + dy
+          )
+          zoomRef.current = next
+          setZoomState(next)
+        }
+      } else if (touchModeRef.current === 'trackpad') {
         const stageW = stageSizeRef.current.width || stageRef.current?.clientWidth || 360
         const stageH = stageSizeRef.current.height || stageRef.current?.clientHeight || 600
         const frameW = frameDimsRef.current.width > 0 ? frameDimsRef.current.width : stageW
@@ -1404,7 +1455,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         const next = clampPan(targetScale, zoomRef.current.panX + dMidX, zoomRef.current.panY + dMidY)
         zoomRef.current = next
         setZoomState(next)
-      } else if (Math.abs(dMidX) + Math.abs(dMidY) > 1.5) {
+      } else if (!isViewOnly && Math.abs(dMidX) + Math.abs(dMidY) > 1.5) {
         // Two-finger smooth scroll wheel (or pan when zoomed if primarily horizontal/zoomed)
         aggregate.sendWheel(-dMidX * 1.4, -dMidY * 1.8)
       }
@@ -1414,6 +1465,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (session.phase !== 'connected') return
     if (e.pointerType === 'mouse') {
+      if (isViewOnly) return
       const pt = clientPointToNormalized(e.clientX, e.clientY)
       if (!pt) return
       const btn: 0 | 1 | 2 = e.button === 2 ? 2 : e.button === 1 ? 1 : 0
@@ -1432,6 +1484,11 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
     const g = gestureRef.current
     clearLongPressTimer()
+
+    if (isViewOnly) {
+      if (activeTouchesRef.current.size === 0) g.kind = 'none'
+      return
+    }
 
     if (g.kind === 'one' && activeTouchesRef.current.size === 0) {
       const elapsed = Date.now() - g.startedAt
@@ -1470,14 +1527,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   }
 
   const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (session.phase !== 'connected') return
+    if (session.phase !== 'connected' || isViewOnly) return
     e.preventDefault()
     aggregate.sendWheel(e.deltaX, e.deltaY)
   }
 
   // Desktop hardware keyboard capture when stage is focused
   const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (session.phase !== 'connected') return
+    if (session.phase !== 'connected' || isViewOnly) return
     const activeTag = (document.activeElement as HTMLElement | null)?.tagName
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
     e.preventDefault()
@@ -1494,7 +1551,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   }
 
   const handleStageKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (session.phase !== 'connected') return
+    if (session.phase !== 'connected' || isViewOnly) return
     const activeTag = (document.activeElement as HTMLElement | null)?.tagName
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
     e.preventDefault()
@@ -1661,7 +1718,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const handleSendClipboard = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!clipboardDraft) return
+    if (!clipboardDraft || isViewOnly) return
     onPlaySound?.('click')
     aggregate.sendClipboard(clipboardDraft)
     setClipboardDraft('')
@@ -1670,8 +1727,15 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   }
 
   const handleSendQuickKey = (key: string, code: string) => {
+    if (isViewOnly) return
     onPlaySound?.('click')
     sendKeyTapWithLatchedMods(key, code)
+  }
+
+  const handleSendAndroidNav = (combo: 'android-back' | 'android-home' | 'android-recents') => {
+    if (isViewOnly) return
+    onPlaySound?.('click')
+    aggregate.sendCombo(combo)
   }
 
   const phaseHeadline =
@@ -1685,9 +1749,16 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             ? 'Connection failed'
             : ''
 
-  const showVirtualCursor = session.phase === 'connected' && touchMode === 'trackpad'
-  const showTouchBar = isTouchClient || isMobileViewport || touchMode === 'trackpad'
+  const showVirtualCursor =
+    !isViewOnly && session.phase === 'connected' && touchMode === 'trackpad'
+  const showTouchBar =
+    !isViewOnly && (isTouchClient || isMobileViewport || touchMode === 'trackpad' || isAndroidHost)
   const hasStreamOrFrame = Boolean(session.remoteStream || session.fallbackFrameDataUrl)
+  const availableCombos = isAndroidHost ? [...ANDROID_NAV_COMBOS, ...SPECIAL_COMBOS] : SPECIAL_COMBOS
+  const showViewerPermWarn =
+    !permWarnDismissed &&
+    session.hostOs === 'macos' &&
+    Boolean(session.screenRecordingMissing || session.accessibilityMissing)
 
   return (
     <div
@@ -1709,6 +1780,13 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             aria-hidden="true"
           />
           <span className="ag-agg-viewer-host truncate">{session.hostName}</span>
+
+          {session.isGuestSession && (
+            <span className="ag-agg-guest-pill" title="Connected via single-use guest invite">
+              {isViewOnly ? <Eye size={11} aria-hidden="true" /> : <Link2 size={11} aria-hidden="true" />}
+              <span>{isViewOnly ? 'View Only' : 'Guest'}</span>
+            </span>
+          )}
 
           {/* E2EE P2P Security & Stats Pill */}
           <div className="ag-agg-popover-anchor">
@@ -1765,59 +1843,154 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         </div>
 
         <div className="ag-agg-viewer-controls">
+          {/* Dedicated Multi-Monitor Switcher List (Desktop AND Mobile) */}
+          {session.displays.length > 0 && (
+            <div className="ag-agg-popover-anchor">
+              <button
+                type="button"
+                className={`ag-agg-ctrl-btn ag-agg-displays-btn${openMenu === 'displays' ? ' active' : ''}`}
+                onClick={() => setOpenMenu((m) => (m === 'displays' ? null : 'displays'))}
+                aria-expanded={openMenu === 'displays'}
+                aria-haspopup="menu"
+                aria-label={`Select display (${activeDisplay?.name || `Display ${session.activeDisplayIndex + 1}`})`}
+                title={
+                  session.displays.length > 1
+                    ? `Displays (${session.activeDisplayIndex + 1}/${session.displays.length})`
+                    : activeDisplay?.name || 'Display 1'
+                }
+              >
+                <Monitor size={14} aria-hidden="true" />
+                <span className="ag-agg-ctrl-label">Display</span>
+                <span className="ag-agg-displays-badge tabular">
+                  {session.displays.length > 1
+                    ? `${session.activeDisplayIndex + 1}/${session.displays.length}`
+                    : '1'}
+                </span>
+              </button>
+              {openMenu === 'displays' && (
+                <div
+                  className="ag-agg-popover ag-agg-popover-right ag-agg-displays-pop"
+                  role="menu"
+                  aria-label="Displays and monitors"
+                >
+                  <div className="ag-agg-popover-title">
+                    <Monitor size={13} aria-hidden="true" />
+                    <span>Displays / Monitors</span>
+                  </div>
+                  <div className="ag-agg-displays-list">
+                    {session.displays.map((d, idx) => {
+                      const isSelected = idx === session.activeDisplayIndex
+                      return (
+                        <button
+                          key={`${d.id}-${idx}`}
+                          type="button"
+                          role="menuitem"
+                          aria-current={isSelected ? 'true' : undefined}
+                          className={`ag-agg-display-item${isSelected ? ' active' : ''}`}
+                          onClick={() => {
+                            onPlaySound?.('click')
+                            aggregate.selectDisplay(idx)
+                            setOpenMenu(null)
+                          }}
+                        >
+                          <span className="ag-agg-display-item-main">
+                            <span className="ag-agg-display-item-top">
+                              <strong className="truncate">
+                                {idx + 1}. {d.name || `Display ${idx + 1}`}
+                              </strong>
+                              {d.isPrimary && <span className="ag-agg-primary-pill">Primary</span>}
+                            </span>
+                            <span className="ag-agg-display-item-res tabular">
+                              {d.width}×{d.height}
+                            </span>
+                          </span>
+                          {isSelected && (
+                            <Check size={14} className="ag-agg-display-check" aria-hidden="true" />
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Touch / Trackpad Mode Toggle */}
-          <button
-            type="button"
-            className={`ag-agg-ctrl-btn${touchMode === 'trackpad' ? ' active' : ''}`}
-            onClick={handleToggleTouchMode}
-            title={
-              touchMode === 'trackpad'
-                ? 'Trackpad mode (drag moves virtual cursor) — tap for Direct Touch'
-                : 'Direct mode (tap clicks exact spot) — tap for Trackpad'
-            }
-            aria-label={`Switch pointer mode (current: ${touchMode})`}
-          >
-            {touchMode === 'trackpad' ? <MousePointer2 size={14} /> : <Hand size={14} />}
-            <span className="ag-agg-ctrl-label">
-              {touchMode === 'trackpad' ? 'Trackpad' : 'Direct'}
-            </span>
-          </button>
+          {!isViewOnly && (
+            <button
+              type="button"
+              className={`ag-agg-ctrl-btn${touchMode === 'trackpad' ? ' active' : ''}`}
+              onClick={handleToggleTouchMode}
+              title={
+                touchMode === 'trackpad'
+                  ? 'Trackpad mode (drag moves virtual cursor) — tap for Direct Touch'
+                  : 'Direct mode (tap clicks exact spot) — tap for Trackpad'
+              }
+              aria-label={`Switch pointer mode (current: ${touchMode})`}
+            >
+              {touchMode === 'trackpad' ? <MousePointer2 size={14} /> : <Hand size={14} />}
+              <span className="ag-agg-ctrl-label">
+                {touchMode === 'trackpad' ? 'Trackpad' : 'Direct'}
+              </span>
+            </button>
+          )}
 
           {/* Buffered Keyboard Text-Box Toggle (Always reachable on mobile & touch) */}
-          <button
-            type="button"
-            className={`ag-agg-ctrl-btn${textBoxOpen ? ' active' : ''}`}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleToggleKeyboard}
-            aria-pressed={textBoxOpen}
-            title="Toggle buffered text keyboard"
-            aria-label="Toggle keyboard"
-          >
-            <Keyboard size={14} />
-            <span className="ag-agg-ctrl-label">Keys</span>
-          </button>
+          {!isViewOnly && (
+            <button
+              type="button"
+              className={`ag-agg-ctrl-btn${textBoxOpen ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleToggleKeyboard}
+              aria-pressed={textBoxOpen}
+              title="Toggle buffered text keyboard"
+              aria-label="Toggle keyboard"
+            >
+              <Keyboard size={14} />
+              <span className="ag-agg-ctrl-label">Keys</span>
+            </button>
+          )}
+
+          {/* Quick Android Nav Keys on Desktop Viewer Bar */}
+          {!isMobileViewport && isAndroidHost && !isViewOnly && (
+            <div className="ag-agg-android-nav-group" role="group" aria-label="Android navigation">
+              <button
+                type="button"
+                className="ag-agg-ctrl-btn"
+                onClick={() => handleSendAndroidNav('android-back')}
+                title="Android Back"
+                aria-label="Android Back"
+              >
+                <ArrowLeft size={13} />
+                <span className="ag-agg-ctrl-label">Back</span>
+              </button>
+              <button
+                type="button"
+                className="ag-agg-ctrl-btn"
+                onClick={() => handleSendAndroidNav('android-home')}
+                title="Android Home"
+                aria-label="Android Home"
+              >
+                <Home size={13} />
+                <span className="ag-agg-ctrl-label">Home</span>
+              </button>
+              <button
+                type="button"
+                className="ag-agg-ctrl-btn"
+                onClick={() => handleSendAndroidNav('android-recents')}
+                title="Android Recents"
+                aria-label="Android Recents"
+              >
+                <Square size={12} />
+                <span className="ag-agg-ctrl-label">Recents</span>
+              </button>
+            </div>
+          )}
 
           {/* Desktop Controls (collapsed into overflow menu on <= 640px mobile) */}
           {!isMobileViewport && (
             <>
-              {session.displays.length > 1 && (
-                <select
-                  className="ag-agg-ctrl-select"
-                  value={session.activeDisplayIndex}
-                  onChange={(e) => {
-                    onPlaySound?.('click')
-                    aggregate.selectDisplay(Number(e.target.value))
-                  }}
-                  aria-label="Select remote display"
-                >
-                  {session.displays.map((d, idx) => (
-                    <option key={d.id} value={idx}>
-                      {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
-                    </option>
-                  ))}
-                </select>
-              )}
-
               <select
                 className="ag-agg-ctrl-select"
                 value={session.quality}
@@ -1834,74 +2007,78 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 ))}
               </select>
 
-              <div className="ag-agg-popover-anchor">
-                <button
-                  type="button"
-                  className={`ag-agg-ctrl-btn${openMenu === 'combos' ? ' active' : ''}`}
-                  onClick={() => setOpenMenu((m) => (m === 'combos' ? null : 'combos'))}
-                  aria-expanded={openMenu === 'combos'}
-                  title="Send special key combinations"
-                >
-                  <KeyRound size={14} />
-                  <span className="ag-agg-ctrl-label">Combos</span>
-                </button>
-                {openMenu === 'combos' && (
-                  <div className="ag-agg-popover ag-agg-popover-right" role="menu">
-                    <div className="ag-agg-popover-title">Special Keys</div>
-                    <div className="ag-agg-menu-list">
-                      {SPECIAL_COMBOS.map((combo) => (
-                        <button
-                          key={combo.id}
-                          type="button"
-                          role="menuitem"
-                          className="ag-agg-menu-item"
-                          onClick={() => {
-                            onPlaySound?.('click')
-                            aggregate.sendCombo(combo.id)
-                            setOpenMenu(null)
-                          }}
-                        >
-                          <span>{combo.label}</span>
-                          <span className="ag-agg-menu-hint">{combo.hint}</span>
-                        </button>
-                      ))}
-                    </div>
+              {!isViewOnly && (
+                <>
+                  <div className="ag-agg-popover-anchor">
+                    <button
+                      type="button"
+                      className={`ag-agg-ctrl-btn${openMenu === 'combos' ? ' active' : ''}`}
+                      onClick={() => setOpenMenu((m) => (m === 'combos' ? null : 'combos'))}
+                      aria-expanded={openMenu === 'combos'}
+                      title="Send special key combinations"
+                    >
+                      <KeyRound size={14} />
+                      <span className="ag-agg-ctrl-label">Combos</span>
+                    </button>
+                    {openMenu === 'combos' && (
+                      <div className="ag-agg-popover ag-agg-popover-right" role="menu">
+                        <div className="ag-agg-popover-title">Special Keys</div>
+                        <div className="ag-agg-menu-list">
+                          {availableCombos.map((combo) => (
+                            <button
+                              key={combo.id}
+                              type="button"
+                              role="menuitem"
+                              className="ag-agg-menu-item"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                aggregate.sendCombo(combo.id)
+                                setOpenMenu(null)
+                              }}
+                            >
+                              <span>{combo.label}</span>
+                              <span className="ag-agg-menu-hint">{combo.hint}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
 
-              <div className="ag-agg-popover-anchor">
-                <button
-                  type="button"
-                  className={`ag-agg-ctrl-btn${openMenu === 'clipboard' ? ' active' : ''}`}
-                  onClick={() => setOpenMenu((m) => (m === 'clipboard' ? null : 'clipboard'))}
-                  aria-expanded={openMenu === 'clipboard'}
-                  title="Send text to remote clipboard"
-                >
-                  <ClipboardPaste size={14} />
-                </button>
-                {openMenu === 'clipboard' && (
-                  <div className="ag-agg-popover ag-agg-popover-right" role="dialog" aria-label="Send clipboard">
-                    <div className="ag-agg-popover-title">Send to Remote Clipboard</div>
-                    <form className="ag-agg-clip-form" onSubmit={handleSendClipboard}>
-                      <textarea
-                        className="ag-agg-clip-input"
-                        rows={3}
-                        value={clipboardDraft}
-                        onChange={(e) => setClipboardDraft(e.target.value)}
-                        placeholder="Paste or type text to sync…"
-                      />
-                      <button
-                        type="submit"
-                        className="ag-agg-btn primary sm"
-                        disabled={!clipboardDraft}
-                      >
-                        Send Clipboard
-                      </button>
-                    </form>
+                  <div className="ag-agg-popover-anchor">
+                    <button
+                      type="button"
+                      className={`ag-agg-ctrl-btn${openMenu === 'clipboard' ? ' active' : ''}`}
+                      onClick={() => setOpenMenu((m) => (m === 'clipboard' ? null : 'clipboard'))}
+                      aria-expanded={openMenu === 'clipboard'}
+                      title="Send text to remote clipboard"
+                    >
+                      <ClipboardPaste size={14} />
+                    </button>
+                    {openMenu === 'clipboard' && (
+                      <div className="ag-agg-popover ag-agg-popover-right" role="dialog" aria-label="Send clipboard">
+                        <div className="ag-agg-popover-title">Send to Remote Clipboard</div>
+                        <form className="ag-agg-clip-form" onSubmit={handleSendClipboard}>
+                          <textarea
+                            className="ag-agg-clip-input"
+                            rows={3}
+                            value={clipboardDraft}
+                            onChange={(e) => setClipboardDraft(e.target.value)}
+                            placeholder="Paste or type text to sync…"
+                          />
+                          <button
+                            type="submit"
+                            className="ag-agg-btn primary sm"
+                            disabled={!clipboardDraft}
+                          >
+                            Send Clipboard
+                          </button>
+                        </form>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                </>
+              )}
 
               <button
                 type="button"
@@ -1924,7 +2101,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             </>
           )}
 
-          {/* Mobile Overflow Menu (Display, Quality, Combos, Clipboard, Fit, Fullscreen) */}
+          {/* Mobile Overflow Menu (Quality, Combos, Clipboard, Fit, Fullscreen) */}
           {isMobileViewport && (
             <div className="ag-agg-popover-anchor">
               <button
@@ -1939,22 +2116,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
               </button>
               {openMenu === 'overflow' && (
                 <div className="ag-agg-popover ag-agg-popover-right ag-agg-overflow-pop" role="dialog">
-                  {session.displays.length > 1 && (
-                    <label className="ag-agg-ov-row">
-                      <span>Display</span>
-                      <select
-                        className="ag-agg-ctrl-select"
-                        value={session.activeDisplayIndex}
-                        onChange={(e) => aggregate.selectDisplay(Number(e.target.value))}
-                      >
-                        {session.displays.map((d, idx) => (
-                          <option key={d.id} value={idx}>
-                            {d.name || `Display ${idx + 1}`}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
                   <label className="ag-agg-ov-row">
                     <span>Quality</span>
                     <select
@@ -1971,41 +2132,45 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                       ))}
                     </select>
                   </label>
-                  <div className="ag-agg-ov-section">
-                    <span className="ag-agg-ov-label">Special Keys</span>
-                    <div className="ag-agg-ov-chips">
-                      {SPECIAL_COMBOS.map((combo) => (
+                  {!isViewOnly && (
+                    <>
+                      <div className="ag-agg-ov-section">
+                        <span className="ag-agg-ov-label">Special Keys</span>
+                        <div className="ag-agg-ov-chips">
+                          {availableCombos.map((combo) => (
+                            <button
+                              key={combo.id}
+                              type="button"
+                              className="ag-agg-ov-chip"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                aggregate.sendCombo(combo.id)
+                                setOpenMenu(null)
+                              }}
+                            >
+                              {combo.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <form className="ag-agg-clip-form" onSubmit={handleSendClipboard}>
+                        <input
+                          type="text"
+                          className="ag-agg-input"
+                          value={clipboardDraft}
+                          onChange={(e) => setClipboardDraft(e.target.value)}
+                          placeholder="Send text to clipboard…"
+                        />
                         <button
-                          key={combo.id}
-                          type="button"
-                          className="ag-agg-ov-chip"
-                          onClick={() => {
-                            onPlaySound?.('click')
-                            aggregate.sendCombo(combo.id)
-                            setOpenMenu(null)
-                          }}
+                          type="submit"
+                          className="ag-agg-btn primary sm"
+                          disabled={!clipboardDraft}
                         >
-                          {combo.label}
+                          Send
                         </button>
-                      ))}
-                    </div>
-                  </div>
-                  <form className="ag-agg-clip-form" onSubmit={handleSendClipboard}>
-                    <input
-                      type="text"
-                      className="ag-agg-input"
-                      value={clipboardDraft}
-                      onChange={(e) => setClipboardDraft(e.target.value)}
-                      placeholder="Send text to clipboard…"
-                    />
-                    <button
-                      type="submit"
-                      className="ag-agg-btn primary sm"
-                      disabled={!clipboardDraft}
-                    >
-                      Send
-                    </button>
-                  </form>
+                      </form>
+                    </>
+                  )}
                   <div className="ag-agg-ov-actions">
                     <button
                       type="button"
@@ -2051,6 +2216,28 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           </button>
         </div>
       </header>
+
+      {/* macOS Missing Screen Recording / Accessibility Permission Warning Banner */}
+      {showViewerPermWarn && (
+        <div className="ag-agg-viewer-perm-banner" role="status" aria-live="polite">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span className="ag-agg-viewer-perm-copy">
+            {session.screenRecordingMissing && session.accessibilityMissing
+              ? 'Screen Recording and Accessibility permissions are off on this Mac — enable Aggregate Host in System Settings → Privacy & Security (both Screen & System Audio Recording and Accessibility), then run aggregate-host restart-service.'
+              : session.screenRecordingMissing
+                ? 'Screen Recording permission is off on this Mac — macOS only shares the empty desktop wallpaper until Aggregate Host is enabled in System Settings → Privacy & Security → Screen & System Audio Recording, then run aggregate-host restart-service.'
+                : 'Accessibility permission is off on this Mac — mouse & keyboard control require enabling Aggregate Host in System Settings → Privacy & Security → Accessibility, then running aggregate-host restart-service.'}
+          </span>
+          <button
+            type="button"
+            className="ag-agg-viewer-perm-close"
+            onClick={() => setPermWarnDismissed(true)}
+            aria-label="Dismiss permission warning"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       {/* Interactive Full-Bleed Remote Desktop Stage */}
       <div
@@ -2193,7 +2380,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                   : `Securing direct P2P WebRTC stream to ${session.hostName} with DTLS-SRTP + AES-256-GCM.`}
               </p>
               <div className="ag-agg-overlay-actions">
-                {session.phase === 'error' && (
+                {session.phase === 'error' && !session.isGuestSession && (
                   <button
                     type="button"
                     className="ag-agg-btn primary"
@@ -2223,7 +2410,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       </div>
 
       {/* Visible Buffered Text-Box Keyboard Bar (Phone types into box, submits cleanly to remote host) */}
-      {textBoxOpen && (
+      {textBoxOpen && !isViewOnly && (
         <div
           className="ag-agg-quicktext-bar"
           role="region"
@@ -2330,6 +2517,41 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                   <span>Enter</span>
                 </button>
 
+                {isAndroidHost && (
+                  <>
+                    <button
+                      type="button"
+                      className="ag-agg-touch-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSendAndroidNav('android-back')}
+                      aria-label="Android Back"
+                    >
+                      <ArrowLeft size={12} aria-hidden="true" />
+                      <span>Back</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ag-agg-touch-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSendAndroidNav('android-home')}
+                      aria-label="Android Home"
+                    >
+                      <Home size={12} aria-hidden="true" />
+                      <span>Home</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ag-agg-touch-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSendAndroidNav('android-recents')}
+                      aria-label="Android Recents"
+                    >
+                      <Square size={11} aria-hidden="true" />
+                      <span>Recents</span>
+                    </button>
+                  </>
+                )}
+
                 <button
                   type="button"
                   className="ag-agg-touch-btn"
@@ -2429,6 +2651,299 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 }
 
 /* ==========================================================================
+   Sub-component 3: One-Time Guest Access Link Modal (Owner Share + Revoke)
+   ========================================================================== */
+interface GuestInviteModalProps {
+  host: AggregateHostDevice | null
+  engine: AgnostrEngine
+  onClose: () => void
+  onPlaySound?: (cue: SoundCue) => void
+}
+
+const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
+  host,
+  engine,
+  onClose,
+  onPlaySound,
+}) => {
+  const { aggregate } = engine
+  const [ttlMinutes, setTtlMinutes] = useState<number>(15)
+  const [viewOnly, setViewOnly] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
+
+  useBackHandler(Boolean(host), onClose)
+
+  useEffect(() => {
+    if (!host) return
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.clearInterval(tick)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [host, onClose])
+
+  if (!host || typeof document === 'undefined') return null
+
+  const displayName = host.customLabel || host.name
+  const invites = aggregate.guestInvitesByHost[host.hostPubkey] ?? []
+  const canGenerate = host.online && host.supportsGuestInvite && !creating
+
+  const handleGenerate = async () => {
+    if (!canGenerate) return
+    onPlaySound?.('click')
+    setCreating(true)
+    try {
+      await aggregate.createGuestInvite(host.hostPubkey, { ttlMinutes, viewOnly })
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const handleCopyInvite = async (invite: AggregateGuestInviteLink) => {
+    const ok = await copyTextSafe(invite.url)
+    if (ok) {
+      onPlaySound?.('click')
+      setCopiedId(invite.inviteId)
+      engine.pushToast('success', 'One-time link copied')
+      window.setTimeout(() => setCopiedId((cur) => (cur === invite.inviteId ? null : cur)), 2000)
+    } else {
+      engine.pushToast('error', 'Clipboard copy failed')
+    }
+  }
+
+  const handleShareInvite = async (invite: AggregateGuestInviteLink) => {
+    if (typeof navigator === 'undefined' || !navigator.share) return
+    try {
+      await navigator.share({
+        title: `One-time Aggregate invite for ${displayName}`,
+        text: invite.url,
+      })
+    } catch {
+      // User dismissed share sheet
+    }
+  }
+
+  const modalEl = (
+    <div
+      className="ag-agg-modal-backdrop"
+      role="presentation"
+      data-no-swipe="true"
+      onClick={onClose}
+    >
+      <div
+        className="ag-agg-modal ag-agg-guest-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`One-Time Guest Link for ${displayName}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="ag-agg-modal-head">
+          <div className="ag-agg-modal-title-wrap">
+            <span className="ag-agg-modal-icon" aria-hidden="true">
+              <Link2 size={17} />
+            </span>
+            <div>
+              <h2 className="ag-agg-modal-title">One-Time Guest Link</h2>
+              <p className="ag-agg-modal-sub">
+                Grant single-use E2EE remote access to <strong>{displayName}</strong> — works with
+                any Nostr key and burns automatically on first connection.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="ag-agg-icon-btn"
+            onClick={onClose}
+            aria-label="Close guest link modal"
+          >
+            <X size={16} />
+          </button>
+        </header>
+
+        <div className="ag-agg-modal-body">
+          {!host.online ? (
+            <div className="ag-agg-perm-warn" role="note">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>
+                {displayName} is currently offline. Bring it online to generate a one-time guest
+                link.
+              </span>
+            </div>
+          ) : !host.supportsGuestInvite ? (
+            <div className="ag-agg-perm-warn" role="note">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>
+                Update {displayName} to Aggregate Host v{aggregate.latestHostVersion} to enable
+                one-time guest access links.
+              </span>
+            </div>
+          ) : null}
+
+          <section className="ag-agg-install-card">
+            <div className="ag-agg-guest-form-row">
+              <div className="ag-agg-guest-field">
+                <span className="ag-agg-field-label">Expires in</span>
+                <div className="ag-agg-os-tabs" role="group" aria-label="Link expiration">
+                  {GUEST_INVITE_TTLS.map((opt) => (
+                    <button
+                      key={opt.minutes}
+                      type="button"
+                      aria-pressed={ttlMinutes === opt.minutes}
+                      className={`ag-agg-os-tab${ttlMinutes === opt.minutes ? ' active' : ''}`}
+                      onClick={() => {
+                        onPlaySound?.('click')
+                        setTtlMinutes(opt.minutes)
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="ag-agg-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={viewOnly}
+                  onChange={(e) => setViewOnly(e.target.checked)}
+                />
+                <span>View Only (disable mouse/keyboard)</span>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className="ag-agg-btn primary"
+              disabled={!canGenerate}
+              onClick={() => void handleGenerate()}
+            >
+              {creating ? (
+                <RefreshCw size={14} className="ag-spin" aria-hidden="true" />
+              ) : (
+                <Link2 size={14} aria-hidden="true" />
+              )}
+              <span>{creating ? 'Generating…' : 'Generate One-Time Link'}</span>
+            </button>
+          </section>
+
+          {invites.length > 0 && (
+            <div className="ag-agg-invite-list">
+              {invites.map((invite) => {
+                const isExpired = invite.status === 'active' && invite.expiresAt <= nowMs
+                const isWaiting = invite.status === 'active' && !isExpired
+                const isClaimed = invite.status === 'claimed'
+                const statusLabel = formatGuestInviteStatus(invite, nowMs)
+                const statusClass = isClaimed
+                  ? 'is-claimed'
+                  : isWaiting
+                    ? 'is-active'
+                    : invite.status === 'error'
+                      ? 'is-error'
+                      : 'is-muted'
+
+                return (
+                  <div key={invite.inviteId} className="ag-agg-invite-item">
+                    <div className="ag-agg-invite-head">
+                      <div className="ag-agg-invite-badges">
+                        <span className={`ag-agg-invite-status ${statusClass}`}>{statusLabel}</span>
+                        <span className="ag-agg-meta-chip">
+                          {invite.viewOnly ? 'View Only' : 'Full Control'}
+                        </span>
+                        {(isWaiting || invite.status === 'creating') && (
+                          <span className="ag-agg-meta-chip mono tabular">
+                            {formatCountdown(invite.expiresAt, nowMs)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="ag-agg-invite-actions">
+                        {(isWaiting || invite.status === 'creating') && (
+                          <>
+                            <button
+                              type="button"
+                              className="ag-agg-btn primary sm"
+                              onClick={() => void handleCopyInvite(invite)}
+                            >
+                              {copiedId === invite.inviteId ? (
+                                <Check size={12} />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                              <span>{copiedId === invite.inviteId ? 'Copied' : 'Copy Link'}</span>
+                            </button>
+                            {typeof navigator !== 'undefined' &&
+                              typeof navigator.share === 'function' && (
+                                <button
+                                  type="button"
+                                  className="ag-agg-btn sm"
+                                  onClick={() => void handleShareInvite(invite)}
+                                  aria-label="Share one-time link"
+                                >
+                                  <Share2 size={12} />
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              className="ag-agg-btn danger sm"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                void aggregate.revokeGuestInvite(host.hostPubkey, invite.inviteId)
+                              }}
+                            >
+                              Revoke Link
+                            </button>
+                          </>
+                        )}
+                        {isClaimed && invite.sessionId && (
+                          <button
+                            type="button"
+                            className="ag-agg-btn danger sm"
+                            onClick={() => {
+                              onPlaySound?.('click')
+                              void aggregate.disconnectGuestSession(
+                                host.hostPubkey,
+                                invite.sessionId!
+                              )
+                            }}
+                          >
+                            <Power size={12} />
+                            <span>End Guest Session</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {(isWaiting || invite.status === 'creating') && (
+                      <pre className="ag-agg-code mono ag-agg-invite-url">
+                        <code>{invite.url}</code>
+                      </pre>
+                    )}
+
+                    {invite.status === 'error' && invite.error && (
+                      <p className="ag-agg-form-error">{invite.error}</p>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+
+  return createPortal(modalEl, document.body)
+}
+
+/* ==========================================================================
    Main Export: AggregateView (Devices Dashboard + Installer + Live Viewer)
    ========================================================================== */
 export const AggregateView: React.FC<AggregateViewProps> = ({
@@ -2449,11 +2964,41 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   const [copiedNpubPk, setCopiedNpubPk] = useState<string | null>(null)
   const [manualUpgradeHost, setManualUpgradeHost] = useState<AggregateHostDevice | null>(null)
   const [copiedManualUpgrade, setCopiedManualUpgrade] = useState(false)
+  const [guestInviteHostPk, setGuestInviteHostPk] = useState<string | null>(null)
+  const [joinLinkOpen, setJoinLinkOpen] = useState(false)
+  const [joinLinkDraft, setJoinLinkDraft] = useState('')
+  const [joinLinkError, setJoinLinkError] = useState<string | null>(null)
+  const [androidDeviceName, setAndroidDeviceName] = useState<string>(
+    () => aggregate.androidHost.deviceName || 'My Android Phone'
+  )
+  const [androidDeviceNameEdited, setAndroidDeviceNameEdited] = useState(false)
+  const [androidHostBusy, setAndroidHostBusy] = useState(false)
+  const [dashboardNowMs, setDashboardNowMs] = useState<number>(() => Date.now())
 
   const isTouchClient = useMemo(
     () => isMobileViewport || detectCoarsePointer(),
     [isMobileViewport]
   )
+
+  useEffect(() => {
+    if (!androidDeviceNameEdited && aggregate.androidHost.deviceName) {
+      setAndroidDeviceName(aggregate.androidHost.deviceName)
+    }
+  }, [aggregate.androidHost.deviceName, androidDeviceNameEdited])
+
+  const hasLiveInviteTimers = Boolean(
+    aggregate.incomingGuestInvite ||
+      Object.values(aggregate.guestInvitesByHost).some((list) =>
+        list.some((i) => i.status === 'active' || i.status === 'creating')
+      )
+  )
+
+  useEffect(() => {
+    if (!hasLiveInviteTimers) return
+    setDashboardNowMs(Date.now())
+    const tick = window.setInterval(() => setDashboardNowMs(Date.now()), 1000)
+    return () => window.clearInterval(tick)
+  }, [hasLiveInviteTimers])
 
   useBackHandler(Boolean(manualUpgradeHost), () => setManualUpgradeHost(null))
 
@@ -2593,6 +3138,43 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     }
   }
 
+  const handleJoinLinkSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    const raw = joinLinkDraft.trim()
+    if (!raw) return
+    const res = aggregate.consumeGuestInviteUrl(raw)
+    if (res.ok) {
+      onPlaySound?.('click')
+      setJoinLinkDraft('')
+      setJoinLinkError(null)
+      setJoinLinkOpen(false)
+    } else {
+      setJoinLinkError(res.error || 'Invalid or expired one-time invite link.')
+    }
+  }
+
+  const handleToggleAndroidHost = async () => {
+    if (androidHostBusy) return
+    onPlaySound?.('click')
+    setAndroidHostBusy(true)
+    try {
+      if (aggregate.androidHost.capturing) {
+        await aggregate.stopAndroidHost()
+      } else {
+        const res = await aggregate.startAndroidHost(androidDeviceName.trim() || undefined)
+        if (!res.ok && res.error) {
+          engine.pushToast('error', 'Android hosting failed', res.error)
+        }
+      }
+    } finally {
+      setAndroidHostBusy(false)
+    }
+  }
+
+  const guestInviteHost = guestInviteHostPk
+    ? aggregate.hosts.find((h) => h.hostPubkey === guestInviteHostPk) ?? null
+    : null
+
   // Full-stage P2P Remote Desktop Viewer when a session is active
   if (aggregate.activeSession) {
     return (
@@ -2626,6 +3208,21 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
         </div>
 
         <div className="ag-agg-header-actions">
+          <button
+            type="button"
+            className={`ag-agg-btn${joinLinkOpen ? ' active' : ''}`}
+            onClick={() => {
+              onPlaySound?.('click')
+              setJoinLinkOpen((v) => !v)
+              setJoinLinkError(null)
+            }}
+            aria-expanded={joinLinkOpen}
+            title="Connect using a one-time guest link"
+          >
+            <Link2 size={14} aria-hidden="true" />
+            <span>Join Link</span>
+          </button>
+
           <button
             type="button"
             className="ag-agg-btn"
@@ -2662,6 +3259,249 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
       {/* 2. Scrollable Devices Dashboard */}
       <div className="ag-agg-scroll">
         <div className="ag-agg-container">
+          {/* Paste One-Time Invite Link Card */}
+          {joinLinkOpen && (
+            <section className="ag-agg-manual-card" aria-label="Join via one-time link">
+              <div className="ag-agg-manual-head">
+                <h3>Join via One-Time Link</h3>
+                <button
+                  type="button"
+                  className="ag-agg-icon-btn"
+                  onClick={() => {
+                    setJoinLinkOpen(false)
+                    setJoinLinkError(null)
+                  }}
+                  aria-label="Close join link form"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <form className="ag-agg-manual-form" onSubmit={handleJoinLinkSubmit}>
+                <input
+                  type="text"
+                  className="ag-agg-input mono"
+                  value={joinLinkDraft}
+                  onChange={(e) => {
+                    setJoinLinkDraft(e.target.value)
+                    if (joinLinkError) setJoinLinkError(null)
+                  }}
+                  placeholder="Paste https://agnostr.com/#aggregate?invite=… or token"
+                  aria-label="One-time guest invite link"
+                  autoFocus
+                  required
+                />
+                <button
+                  type="submit"
+                  className="ag-agg-btn primary"
+                  disabled={!joinLinkDraft.trim()}
+                >
+                  <Link2 size={14} />
+                  <span>Open Invite</span>
+                </button>
+              </form>
+              {joinLinkError && <p className="ag-agg-form-error">{joinLinkError}</p>}
+            </section>
+          )}
+
+          {/* Incoming One-Time Guest Invite Card */}
+          {aggregate.incomingGuestInvite && (() => {
+            const invite = aggregate.incomingGuestInvite
+            const isExpired = invite.expiresAt <= dashboardNowMs
+            return (
+              <section
+                className="ag-agg-incoming-invite"
+                role="region"
+                aria-label="One-Time Remote Access Invite"
+              >
+                <div className="ag-agg-incoming-invite-left">
+                  <span className="ag-agg-update-banner-icon" aria-hidden="true">
+                    <Link2 size={16} />
+                  </span>
+                  <div className="ag-agg-incoming-invite-copy">
+                    <div className="ag-agg-incoming-invite-head">
+                      <strong>One-Time Remote Access Invite</strong>
+                      <span className="ag-agg-local-badge">
+                        {invite.viewOnly ? 'View Only' : 'Full Control'}
+                      </span>
+                      <span className="ag-agg-meta-chip mono tabular">
+                        {isExpired ? 'Expired' : formatCountdown(invite.expiresAt, dashboardNowMs)}
+                      </span>
+                    </div>
+                    <span className="ag-agg-incoming-invite-host">
+                      Host: <strong>{invite.hostName}</strong>
+                    </span>
+                    <span className="ag-agg-incoming-invite-sub">
+                      Single-use · Works with any Nostr key · Double E2EE (DTLS-SRTP + AES-256-GCM)
+                    </span>
+                  </div>
+                </div>
+                <div className="ag-agg-update-banner-actions">
+                  <button
+                    type="button"
+                    className="ag-agg-btn primary sm"
+                    disabled={isExpired}
+                    onClick={() => {
+                      onPlaySound?.('click')
+                      void aggregate.connectWithGuestInvite(invite)
+                    }}
+                  >
+                    <Play size={13} aria-hidden="true" />
+                    <span>{isExpired ? 'Expired' : 'Connect Now'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ag-agg-btn sm"
+                    onClick={() => {
+                      onPlaySound?.('click')
+                      aggregate.dismissIncomingGuestInvite()
+                    }}
+                  >
+                    <X size={13} aria-hidden="true" />
+                    <span>Dismiss</span>
+                  </button>
+                </div>
+              </section>
+            )
+          })()}
+
+          {/* Share This Android Device Card (Capacitor Android Host Runtime) */}
+          {aggregate.androidHost.supported && (
+            <section className="ag-agg-android-host-card" aria-label="Share This Android Device">
+              <div className="ag-agg-android-host-head">
+                <div className="ag-agg-android-host-title-wrap">
+                  <span className="ag-agg-device-icon" aria-hidden="true">
+                    <Smartphone size={18} />
+                  </span>
+                  <div>
+                    <div className="ag-agg-device-title-row">
+                      <h2 className="ag-agg-device-name">Share This Android Device</h2>
+                      <span
+                        className={`ag-agg-android-status-pill${
+                          aggregate.androidHost.capturing ? ' is-live' : ''
+                        }`}
+                      >
+                        <span
+                          className={`ag-agg-status-dot${
+                            aggregate.androidHost.capturing ? ' online' : ' offline'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span>{aggregate.androidHost.capturing ? 'Hosting Active' : 'Ready'}</span>
+                      </span>
+                      {aggregate.androidHost.capturing &&
+                        aggregate.androidHost.activeClientCount > 0 && (
+                          <span className="ag-agg-local-badge tabular">
+                            {aggregate.androidHost.activeClientCount} connected
+                          </span>
+                        )}
+                    </div>
+                    <p className="ag-agg-android-host-sub">
+                      Once enabled, any of your other devices — or someone with a 1-time link — can
+                      view and control this Android phone end-to-end encrypted.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="ag-agg-android-host-controls">
+                <label className="ag-agg-field">
+                  <span className="ag-agg-field-label">Device Name</span>
+                  <input
+                    type="text"
+                    className="ag-agg-input"
+                    value={androidDeviceName}
+                    onChange={(e) => {
+                      setAndroidDeviceName(e.target.value)
+                      setAndroidDeviceNameEdited(true)
+                    }}
+                    maxLength={48}
+                    placeholder="My Android Phone"
+                    disabled={aggregate.androidHost.capturing}
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  className={`ag-agg-btn ${aggregate.androidHost.capturing ? 'danger' : 'primary'}`}
+                  disabled={androidHostBusy}
+                  onClick={() => void handleToggleAndroidHost()}
+                >
+                  {androidHostBusy ? (
+                    <RefreshCw size={14} className="ag-spin" aria-hidden="true" />
+                  ) : aggregate.androidHost.capturing ? (
+                    <Power size={14} aria-hidden="true" />
+                  ) : (
+                    <Play size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    {aggregate.androidHost.capturing
+                      ? 'Stop Hosting'
+                      : 'Start Hosting This Phone'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="ag-agg-android-perms">
+                <div className="ag-agg-android-perm-row">
+                  <span className="ag-agg-android-perm-label">Screen Capture</span>
+                  <span
+                    className={`ag-agg-android-perm-state${
+                      aggregate.androidHost.capturing ? ' is-ok' : ''
+                    }`}
+                  >
+                    {aggregate.androidHost.capturing
+                      ? aggregate.androidHost.width > 0 && aggregate.androidHost.height > 0
+                        ? `Active (${aggregate.androidHost.width}×${aggregate.androidHost.height})`
+                        : 'Active'
+                      : 'Starts on tap'}
+                  </span>
+                </div>
+
+                <div className="ag-agg-android-perm-row">
+                  <span className="ag-agg-android-perm-label">
+                    Remote Touch Control (Accessibility)
+                  </span>
+                  <div className="ag-agg-android-perm-right">
+                    <span
+                      className={`ag-agg-android-perm-state${
+                        aggregate.androidHost.accessibilityEnabled ? ' is-ok' : ' is-warn'
+                      }`}
+                    >
+                      {aggregate.androidHost.accessibilityEnabled ? 'Enabled' : 'Not enabled'}
+                    </span>
+                    {!aggregate.androidHost.accessibilityEnabled && (
+                      <button
+                        type="button"
+                        className="ag-agg-btn sm"
+                        onClick={() => {
+                          onPlaySound?.('click')
+                          void aggregate.openAndroidAccessibilitySettings()
+                        }}
+                      >
+                        Enable in Settings
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ag-agg-icon-btn"
+                      onClick={() => {
+                        onPlaySound?.('click')
+                        void aggregate.refreshAndroidHostStatus()
+                      }}
+                      aria-label="Refresh Android permission status"
+                      title="Refresh permission status"
+                    >
+                      <RefreshCw size={13} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {aggregate.androidHost.error && (
+                <p className="ag-agg-form-error">{aggregate.androidHost.error}</p>
+              )}
+            </section>
+          )}
           {/* Aggregate Host Update Notification Banner */}
           {aggregate.outdatedHostCount > 0 && (
             <section
@@ -2874,6 +3714,17 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   )
                   const isRenaming = renamingPk === host.hostPubkey
                   const isConfirmingRemove = confirmRemovePk === host.hostPubkey
+                  const isAndroidCard = host.os === 'android'
+                  const localSelfLabel = isAndroidCard ? 'This Device' : 'This Computer'
+                  const hostInvites = aggregate.guestInvitesByHost[host.hostPubkey] ?? []
+                  const hasClaimedGuest = hostInvites.some((i) => i.status === 'claimed')
+                  const hasActiveInvite = hostInvites.some(
+                    (i) => i.status === 'active' && i.expiresAt > dashboardNowMs
+                  )
+                  const showMacPermWarn =
+                    host.os === 'macos' &&
+                    host.online &&
+                    Boolean(host.screenRecordingMissing || host.accessibilityMissing)
 
                   return (
                     <article
@@ -2884,7 +3735,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                     >
                       <div className="ag-agg-device-top">
                         <div className="ag-agg-device-icon" aria-hidden="true">
-                          <Monitor size={18} />
+                          {isAndroidCard ? <Smartphone size={18} /> : <Monitor size={18} />}
                         </div>
 
                         <div className="ag-agg-device-head-copy">
@@ -2922,7 +3773,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                               <h3 className="ag-agg-device-name truncate">{displayName}</h3>
                               <span className="ag-agg-os-badge">{formatOsLabel(host.os)}</span>
                               {host.isLocalMachine && (
-                                <span className="ag-agg-local-badge">This Computer</span>
+                                <span className="ag-agg-local-badge">{localSelfLabel}</span>
                               )}
                             </div>
                           )}
@@ -3003,7 +3854,25 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                         ) : host.version ? (
                           <span className="ag-agg-meta-chip mono">v{host.version}</span>
                         ) : null}
+                        {hasClaimedGuest ? (
+                          <span className="ag-agg-local-badge">Guest connected</span>
+                        ) : hasActiveInvite ? (
+                          <span className="ag-agg-meta-chip">1-time link active</span>
+                        ) : null}
                       </div>
+
+                      {showMacPermWarn && (
+                        <div className="ag-agg-perm-warn" role="status">
+                          <AlertTriangle size={14} aria-hidden="true" />
+                          <span>
+                            {host.screenRecordingMissing && host.accessibilityMissing
+                              ? 'Screen Recording and Accessibility permissions are off on this Mac — enable Aggregate Host in System Settings → Privacy & Security (both Screen & System Audio Recording and Accessibility), then run aggregate-host restart-service.'
+                              : host.screenRecordingMissing
+                                ? 'Screen Recording permission is off on this Mac — macOS only shares the empty desktop wallpaper until Aggregate Host is enabled in System Settings → Privacy & Security → Screen & System Audio Recording, then run aggregate-host restart-service.'
+                                : 'Accessibility permission is off on this Mac — mouse & keyboard control require enabling Aggregate Host in System Settings → Privacy & Security → Accessibility, then running aggregate-host restart-service.'}
+                          </span>
+                        </div>
+                      )}
 
                       {host.updateState && isActiveUpdatePhase(host.updateState.phase) && (
                         <div className="ag-agg-update-progress" role="status" aria-live="polite">
@@ -3092,8 +3961,9 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                               aria-label={`Display for ${displayName}`}
                             >
                               {host.displays.map((d, idx) => (
-                                <option key={d.id} value={idx}>
-                                  {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
+                                <option key={`${d.id}-${idx}`} value={idx}>
+                                  {idx + 1}. {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
+                                  {d.isPrimary ? ' · Primary' : ''}
                                 </option>
                               ))}
                             </select>
@@ -3105,19 +3975,25 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                             disabled={host.isLocalMachine || !host.online || host.busy}
                             title={
                               host.isLocalMachine
-                                ? 'You cannot remote-control a computer from itself. Connect from another device.'
+                                ? isAndroidCard
+                                  ? 'You cannot remote-control a device from itself. Connect from another device.'
+                                  : 'You cannot remote-control a computer from itself. Connect from another device.'
                                 : undefined
                             }
                             onClick={() => handleConnect(host.hostPubkey)}
                           >
                             {host.isLocalMachine ? (
-                              <Laptop size={13} aria-hidden="true" />
+                              isAndroidCard ? (
+                                <Smartphone size={13} aria-hidden="true" />
+                              ) : (
+                                <Laptop size={13} aria-hidden="true" />
+                              )
                             ) : (
                               <Play size={13} aria-hidden="true" />
                             )}
                             <span>
                               {host.isLocalMachine
-                                ? 'This Computer'
+                                ? localSelfLabel
                                 : host.online
                                   ? host.busy
                                     ? 'Busy'
@@ -3125,6 +4001,21 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                   : 'Offline'}
                             </span>
                           </button>
+
+                          <button
+                            type="button"
+                            className="ag-agg-btn sm ag-agg-share-link-btn"
+                            onClick={() => {
+                              onPlaySound?.('click')
+                              setGuestInviteHostPk(host.hostPubkey)
+                            }}
+                            title={`Generate a one-time guest access link for ${displayName}`}
+                            aria-label={`Share one-time link for ${displayName}`}
+                          >
+                            <Link2 size={13} aria-hidden="true" />
+                            <span>Share Link</span>
+                          </button>
+
                           {host.updateAvailable && (
                             <button
                               type="button"
@@ -3164,7 +4055,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                 aggregate.setHostIsLocalMachine(host.hostPubkey, false)
                               }}
                             >
-                              Not this computer?
+                              {isAndroidCard ? 'Not this device?' : 'Not this computer?'}
                             </button>
                           )}
                         </div>
@@ -3238,6 +4129,14 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
         isTouchClient={isTouchClient}
         onClose={() => setSetupOpen(false)}
         onConnectHost={handleConnect}
+        onPlaySound={onPlaySound}
+      />
+
+      {/* One-Time Guest Access Link Modal */}
+      <GuestInviteModal
+        host={guestInviteHost}
+        engine={engine}
+        onClose={() => setGuestInviteHostPk(null)}
         onPlaySound={onPlaySound}
       />
 

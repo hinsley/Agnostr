@@ -130,6 +130,12 @@
   border-color: var(--border-strong);
 }
 
+.ag-agg-btn.active {
+  background-color: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-default));
+  color: var(--accent);
+}
+
 .ag-agg-btn.primary {
   background-color: var(--accent);
   border-color: var(--accent);
@@ -432,6 +438,193 @@
 }
 
 /* Computers Grid */
+.ag-agg-incoming-invite {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.78rem;
+  flex-wrap: wrap;
+  padding: 0.9rem 1rem;
+  border-radius: var(--radius-lg);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent-soft) 72%, var(--bg-surface)) 0%,
+    var(--bg-surface) 80%
+  );
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-subtle));
+  min-width: 0;
+}
+
+.ag-agg-incoming-invite-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.68rem;
+  flex: 1 1 250px;
+  min-width: 0;
+}
+
+.ag-agg-incoming-invite-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-agg-incoming-invite-head {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+  flex-wrap: wrap;
+}
+
+.ag-agg-incoming-invite-head strong {
+  font-size: 13.5px;
+  font-weight: 750;
+  color: var(--text-primary);
+}
+
+.ag-agg-incoming-invite-host {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.ag-agg-incoming-invite-sub {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+/* Share This Android Device Card */
+.ag-agg-android-host-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  padding: 0.98rem 1.05rem;
+  border-radius: var(--radius-lg);
+  background-color: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border-subtle));
+  min-width: 0;
+}
+
+.ag-agg-android-host-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.7rem;
+  min-width: 0;
+}
+
+.ag-agg-android-host-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.68rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-agg-android-host-title-wrap > div {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-agg-android-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  height: 21px;
+  padding: 0 0.5rem;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-agg-android-status-pill.is-live {
+  color: var(--status-ok);
+  background-color: var(--status-ok-soft);
+  border-color: color-mix(in srgb, var(--status-ok) 36%, transparent);
+}
+
+.ag-agg-android-host-sub {
+  margin: 0.24rem 0 0;
+  font-size: 12px;
+  line-height: 1.44;
+  color: var(--text-secondary);
+}
+
+.ag-agg-android-host-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.62rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ag-agg-android-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 0.48rem;
+  padding: 0.66rem 0.78rem;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.ag-agg-android-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.6rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ag-agg-android-perm-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ag-agg-android-perm-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  flex-wrap: wrap;
+}
+
+.ag-agg-android-perm-state {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 0.5rem;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.ag-agg-android-perm-state.is-ok {
+  color: var(--status-ok);
+  background-color: var(--status-ok-soft);
+  border-color: color-mix(in srgb, var(--status-ok) 34%, transparent);
+}
+
+.ag-agg-android-perm-state.is-warn {
+  color: var(--status-warn);
+  background-color: var(--status-warn-soft);
+  border-color: color-mix(in srgb, var(--status-warn) 38%, transparent);
+}
+
 .ag-agg-update-banner {
   display: flex;
   align-items: center;
@@ -688,6 +881,31 @@
   white-space: nowrap;
 }
 
+.ag-agg-perm-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.48rem;
+  padding: 0.56rem 0.72rem;
+  border-radius: var(--radius-md);
+  background-color: var(--status-warn-soft);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 42%, transparent);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.44;
+  min-width: 0;
+}
+
+.ag-agg-perm-warn svg {
+  color: var(--status-warn);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ag-agg-perm-warn span {
+  min-width: 0;
+  word-break: break-word;
+}
+
 .ag-agg-update-progress {
   display: flex;
   align-items: center;
@@ -774,6 +992,11 @@
 .ag-agg-connect-btn {
   flex: 1 1 110px;
   height: 32px;
+}
+
+.ag-agg-share-link-btn {
+  height: 32px;
+  flex-shrink: 0;
 }
 
 .ag-agg-remove-confirm {
@@ -1137,6 +1360,131 @@
   color: var(--text-secondary);
 }
 
+/* 3b. One-Time Guest Access Link Modal */
+.ag-agg-guest-modal {
+  width: min(580px, 100%);
+}
+
+.ag-agg-guest-form-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.72rem 0.9rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ag-agg-guest-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  min-width: 0;
+}
+
+.ag-agg-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 34px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ag-agg-checkbox-row input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ag-agg-invite-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.ag-agg-invite-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.52rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.ag-agg-invite-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ag-agg-invite-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.ag-agg-invite-status {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 0.5rem;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ag-agg-invite-status.is-active {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+}
+
+.ag-agg-invite-status.is-claimed {
+  color: var(--status-ok);
+  background-color: var(--status-ok-soft);
+  border: 1px solid color-mix(in srgb, var(--status-ok) 36%, transparent);
+}
+
+.ag-agg-invite-status.is-error {
+  color: var(--status-danger);
+  background-color: var(--status-danger-soft);
+  border: 1px solid color-mix(in srgb, var(--status-danger) 36%, transparent);
+}
+
+.ag-agg-invite-status.is-muted {
+  color: var(--text-muted);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.ag-agg-invite-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.ag-agg-invite-url {
+  user-select: all;
+  -webkit-user-select: all;
+  font-size: 11px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
 /* 4. Full-Stage P2P Remote Desktop Viewer */
 .ag-agg-viewer {
   position: relative;
@@ -1178,6 +1526,23 @@
   font-weight: 700;
   color: #f8fafc;
   max-width: 180px;
+  min-width: 0;
+}
+
+.ag-agg-guest-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  height: 24px;
+  padding: 0 0.5rem;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 700;
+  color: #fcd34d;
+  background-color: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.38);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ag-agg-e2ee-pill {
@@ -1265,6 +1630,165 @@
   color: #f8fafc;
   font-size: 12px;
   max-width: 150px;
+}
+
+/* Dedicated Multi-Monitor Switcher + Android Nav Group + Viewer Permission Banner */
+.ag-agg-displays-btn {
+  padding: 0 0.52rem;
+}
+
+.ag-agg-displays-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 0.32rem;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 750;
+  color: #f8fafc;
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.ag-agg-displays-btn.active .ag-agg-displays-badge {
+  background-color: rgba(0, 0, 0, 0.28);
+}
+
+.ag-agg-displays-pop {
+  width: min(296px, calc(100vw - 16px));
+  max-height: min(340px, calc(var(--ag-vvh, 100dvh) - 108px));
+  overflow-y: auto;
+}
+
+.ag-agg-displays-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.ag-agg-display-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  padding: 0.5rem 0.58rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: rgba(255, 255, 255, 0.04);
+  color: #f8fafc;
+  text-align: left;
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+
+.ag-agg-display-item:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.ag-agg-display-item.active {
+  background-color: color-mix(in srgb, var(--accent) 22%, rgba(255, 255, 255, 0.04));
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+}
+
+.ag-agg-display-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-agg-display-item-top {
+  display: flex;
+  align-items: center;
+  gap: 0.36rem;
+  min-width: 0;
+}
+
+.ag-agg-display-item-top strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #f8fafc;
+  min-width: 0;
+}
+
+.ag-agg-display-item-res {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.ag-agg-primary-pill {
+  padding: 0.04rem 0.38rem;
+  border-radius: var(--radius-full);
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #34d399;
+  background-color: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  flex-shrink: 0;
+}
+
+.ag-agg-display-check {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ag-agg-android-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  padding-left: 0.28rem;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.ag-agg-viewer-perm-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.48rem 0.75rem;
+  background-color: rgba(245, 158, 11, 0.16);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.36);
+  color: #fef3c7;
+  font-size: 12px;
+  line-height: 1.42;
+  z-index: 11;
+  min-width: 0;
+}
+
+.ag-agg-viewer-perm-banner svg {
+  color: #fbbf24;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ag-agg-viewer-perm-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.ag-agg-viewer-perm-close {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fde68a;
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.ag-agg-viewer-perm-close:hover {
+  background-color: rgba(251, 191, 36, 0.2);
+  color: #ffffff;
 }
 
 /* Viewer Popovers */
@@ -1764,25 +2288,40 @@
 
 /* 5. Daylight Theme Refinements */
 [data-theme='daylight'] .ag-agg-device-card,
+[data-theme='daylight'] .ag-agg-android-host-card,
 [data-theme='daylight'] .ag-agg-manual-card,
 [data-theme='daylight'] .ag-agg-modal {
   background-color: #ffffff;
 }
 
 [data-theme='daylight'] .ag-agg-install-card,
-[data-theme='daylight'] .ag-agg-pair-status {
+[data-theme='daylight'] .ag-agg-pair-status,
+[data-theme='daylight'] .ag-agg-android-perms,
+[data-theme='daylight'] .ag-agg-invite-item {
   background-color: #f8fafc;
 }
 
-[data-theme='daylight'] .ag-agg-update-banner {
+[data-theme='daylight'] .ag-agg-update-banner,
+[data-theme='daylight'] .ag-agg-incoming-invite {
   background-color: color-mix(in srgb, var(--accent) 10%, #ffffff);
   border-color: color-mix(in srgb, var(--accent) 30%, var(--border-default));
+}
+
+[data-theme='daylight'] .ag-agg-perm-warn {
+  background-color: #fffbeb;
+  border-color: #f59e0b;
+  color: #78350f;
 }
 
 /* 6. Mobile Responsive (<= 640px — 390px zero horizontal overflow) */
 @media (max-width: 640px) {
   .ag-agg-header {
     padding: 0.72rem 0.8rem;
+  }
+
+  .ag-agg-header-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
 
   .ag-agg-scroll {
@@ -1794,8 +2333,39 @@
     display: none;
   }
 
+  .ag-agg-viewer-bar {
+    padding: max(0.36rem, env(safe-area-inset-top, 0px)) 0.45rem 0.36rem;
+    gap: 0.32rem;
+  }
+
+  .ag-agg-viewer-left {
+    gap: 0.32rem;
+  }
+
   .ag-agg-viewer-host {
-    max-width: 110px;
+    max-width: 92px;
+  }
+
+  .ag-agg-guest-pill,
+  .ag-agg-e2ee-pill {
+    padding: 0 0.42rem;
+    font-size: 10.5px;
+  }
+
+  .ag-agg-viewer-controls {
+    gap: 0.24rem;
+  }
+
+  .ag-agg-ctrl-btn {
+    padding: 0 0.42rem;
+  }
+
+  .ag-agg-displays-btn {
+    padding: 0 0.4rem;
+  }
+
+  .ag-agg-android-host-controls > .ag-agg-btn {
+    width: 100%;
   }
 
   .ag-agg-modal-backdrop {

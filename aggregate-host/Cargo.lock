@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aggregate-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -75,7 +75,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webrtc",
+ "x11rb",
  "xcap",
+ "xkeysym",
  "zeroize",
 ]
 

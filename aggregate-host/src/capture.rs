@@ -16,6 +16,7 @@ pub struct DisplayBounds {
     pub info: DisplayInfo,
     pub x: i32,
     pub y: i32,
+    pub native_id: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -25,36 +26,281 @@ pub struct CapturedFrame {
     pub rgba: Vec<u8>,
 }
 
+/// Deterministic primary-first display ordering:
+/// index 0 is always `is_primary == true`, followed by remaining displays sorted by `(x, y, native_id)`.
+pub(crate) fn sort_and_reindex_displays(mut displays: Vec<DisplayBounds>) -> Vec<DisplayBounds> {
+    displays.sort_by(|a, b| {
+        b.info
+            .is_primary
+            .cmp(&a.info.is_primary)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.native_id.cmp(&b.native_id))
+    });
+    for (idx, disp) in displays.iter_mut().enumerate() {
+        disp.info.id = idx;
+    }
+    displays
+}
+
+/// Converts a CoreGraphics 32bpp pixel buffer (respecting `bytes_per_row` stride and `bitmap_info`)
+/// into a tightly-packed RGBA8 buffer (`width * height * 4` bytes).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn convert_cg_pixels_to_rgba(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    bitmap_info: u32,
+) -> Option<Vec<u8>> {
+    let row_bytes = width.checked_mul(4)?;
+    if width == 0 || height == 0 || bytes_per_row < row_bytes {
+        return None;
+    }
+    let min_len = bytes_per_row.checked_mul(height)?;
+    if raw.len() < min_len {
+        return None;
+    }
+
+    const K_CG_BITMAP_ALPHA_INFO_MASK: u32 = 0x1F;
+    const K_CG_BITMAP_BYTE_ORDER_MASK: u32 = 0x7000;
+    const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
+    const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
+
+    let alpha_info = bitmap_info & K_CG_BITMAP_ALPHA_INFO_MASK;
+    let byte_order = bitmap_info & K_CG_BITMAP_BYTE_ORDER_MASK;
+    // AlphaFirst = 2 (premultiplied), 4 (non-premultiplied), 6 (noneSkipFirst)
+    let alpha_first = matches!(alpha_info, 2 | 4 | 6);
+
+    let mut out = vec![0u8; row_bytes.checked_mul(height)?];
+    for y in 0..height {
+        let src_row = &raw[y * bytes_per_row..y * bytes_per_row + row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+
+        if byte_order == K_CG_BITMAP_BYTE_ORDER_32_BIG {
+            if alpha_first {
+                // Big-endian ARGB -> RGBA
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[1];
+                    dst[1] = src[2];
+                    dst[2] = src[3];
+                    dst[3] = 255;
+                }
+            } else {
+                // Big-endian RGBA -> RGBA
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+        } else if byte_order == K_CG_BITMAP_BYTE_ORDER_32_LITTLE || byte_order == 0 {
+            if alpha_first || byte_order == K_CG_BITMAP_BYTE_ORDER_32_LITTLE {
+                // Standard macOS 32-bit little-endian BGRA -> RGBA
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                }
+            } else {
+                // Fallback RGBA
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+        } else {
+            // Default to BGRA -> RGBA for unrecognized macOS framebuffer orders
+            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+    }
+
+    Some(out)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_cg {
+    use image::RgbaImage;
+    use std::ffi::c_void;
+
+    use super::convert_cg_pixels_to_rgba;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_NULL_WINDOW_ID: u32 = 0;
+    const K_CG_WINDOW_IMAGE_DEFAULT: u32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCreateImage(display: u32) -> *mut c_void;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGWindowListCreateImage(
+            screen_bounds: CGRect,
+            list_option: u32,
+            window_id: u32,
+            image_option: u32,
+        ) -> *mut c_void;
+        fn CGImageGetWidth(image: *mut c_void) -> usize;
+        fn CGImageGetHeight(image: *mut c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *mut c_void) -> usize;
+        fn CGImageGetBitsPerPixel(image: *mut c_void) -> usize;
+        fn CGImageGetBitmapInfo(image: *mut c_void) -> u32;
+        fn CGImageGetDataProvider(image: *mut c_void) -> *mut c_void;
+        fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDataGetBytePtr(the_data: *mut c_void) -> *const u8;
+        fn CFDataGetLength(the_data: *mut c_void) -> isize;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct CgImageGuard(*mut c_void);
+
+    impl Drop for CgImageGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 was returned by CGDisplayCreateImage or CGWindowListCreateImage.
+                unsafe { CGImageRelease(self.0) };
+            }
+        }
+    }
+
+    struct CfDataGuard(*mut c_void);
+
+    impl Drop for CfDataGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 was returned by CGDataProviderCopyData with +1 retain count.
+                unsafe { CFRelease(self.0.cast()) };
+            }
+        }
+    }
+
+    /// Captures the exact active macOS Space framebuffer for `display_id` via
+    /// `CGDisplayCreateImage`, falling back to `CGWindowListCreateImage` with
+    /// `kCGWindowListOptionOnScreenOnly` (never `OptionAll`).
+    pub fn capture_active_space_display(display_id: u32) -> Option<RgbaImage> {
+        if display_id == 0 {
+            return None;
+        }
+        // SAFETY: Standard CoreGraphics C APIs; returned CGImageRef and CFDataRef are
+        // strictly released via RAII guards before returning.
+        unsafe {
+            let mut img_ptr = CGDisplayCreateImage(display_id);
+            if img_ptr.is_null() {
+                let bounds = CGDisplayBounds(display_id);
+                if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                    img_ptr = CGWindowListCreateImage(
+                        bounds,
+                        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+                        K_CG_NULL_WINDOW_ID,
+                        K_CG_WINDOW_IMAGE_DEFAULT,
+                    );
+                }
+            }
+            if img_ptr.is_null() {
+                return None;
+            }
+            let _img_guard = CgImageGuard(img_ptr);
+
+            let width = CGImageGetWidth(img_ptr);
+            let height = CGImageGetHeight(img_ptr);
+            let bpp = CGImageGetBitsPerPixel(img_ptr);
+            let bytes_per_row = CGImageGetBytesPerRow(img_ptr);
+            let bitmap_info = CGImageGetBitmapInfo(img_ptr);
+            if width == 0 || height == 0 || bpp != 32 {
+                return None;
+            }
+
+            let provider = CGImageGetDataProvider(img_ptr);
+            if provider.is_null() {
+                return None;
+            }
+            let data_ptr = CGDataProviderCopyData(provider);
+            if data_ptr.is_null() {
+                return None;
+            }
+            let _data_guard = CfDataGuard(data_ptr);
+
+            let raw_len = CFDataGetLength(data_ptr);
+            let raw_ptr = CFDataGetBytePtr(data_ptr);
+            if raw_len <= 0 || raw_ptr.is_null() {
+                return None;
+            }
+            let raw_slice = std::slice::from_raw_parts(raw_ptr, raw_len as usize);
+            let rgba = convert_cg_pixels_to_rgba(raw_slice, width, height, bytes_per_row, bitmap_info)?;
+            RgbaImage::from_raw(width as u32, height as u32, rgba)
+        }
+    }
+}
+
 pub fn list_displays() -> Vec<DisplayBounds> {
     match xcap::Monitor::all() {
-        Ok(monitors) if !monitors.is_empty() => monitors
-            .into_iter()
-            .enumerate()
-            .map(|(idx, m)| {
-                let width = m.width().unwrap_or(1280).max(1);
-                let height = m.height().unwrap_or(720).max(1);
-                let x = m.x().unwrap_or(0);
-                let y = m.y().unwrap_or(0);
-                let is_primary = m.is_primary().unwrap_or(idx == 0);
-                let raw_name = m.name().unwrap_or_else(|_| format!("Display {}", idx + 1));
-                let name = if raw_name.trim().is_empty() {
-                    format!("Display {}", idx + 1)
-                } else {
-                    raw_name
-                };
-                DisplayBounds {
-                    info: DisplayInfo {
-                        id: idx,
-                        name,
-                        width,
-                        height,
-                        is_primary,
-                    },
-                    x,
-                    y,
-                }
-            })
-            .collect(),
+        Ok(monitors) if !monitors.is_empty() => {
+            let raw: Vec<DisplayBounds> = monitors
+                .into_iter()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let native_id = m.id().unwrap_or(idx as u32);
+                    let width = m.width().unwrap_or(1280).max(1);
+                    let height = m.height().unwrap_or(720).max(1);
+                    let x = m.x().unwrap_or(0);
+                    let y = m.y().unwrap_or(0);
+                    let is_primary = m.is_primary().unwrap_or(idx == 0);
+                    let raw_name = m.name().unwrap_or_else(|_| format!("Display {}", idx + 1));
+                    let name = if raw_name.trim().is_empty() {
+                        format!("Display {}", idx + 1)
+                    } else {
+                        raw_name
+                    };
+                    DisplayBounds {
+                        info: DisplayInfo {
+                            id: idx,
+                            name,
+                            width,
+                            height,
+                            is_primary,
+                        },
+                        x,
+                        y,
+                        native_id,
+                    }
+                })
+                .collect();
+            sort_and_reindex_displays(raw)
+        }
         _ => vec![DisplayBounds {
             info: DisplayInfo {
                 id: 0,
@@ -65,6 +311,7 @@ pub fn list_displays() -> Vec<DisplayBounds> {
             },
             x: 0,
             y: 0,
+            native_id: 0,
         }],
     }
 }
@@ -95,14 +342,36 @@ pub fn capture_display_rgba(display_index: usize, max_width: u32) -> Result<Capt
         }
     }
 
-    let monitors = xcap::Monitor::all().map_err(|e| anyhow!("Display enumeration failed: {e}"))?;
-    if monitors.is_empty() {
+    let sorted = list_displays();
+    if sorted.is_empty() {
         return Err(anyhow!("No active displays detected"));
     }
-    let idx = display_index.min(monitors.len() - 1);
-    let img: RgbaImage = monitors[idx]
-        .capture_image()
-        .map_err(|e| anyhow!("Screen capture failed (check OS screen recording permissions): {e}"))?;
+    let idx = display_index.min(sorted.len() - 1);
+    let target_native_id = sorted[idx].native_id;
+
+    #[cfg(target_os = "macos")]
+    let cg_img: Option<RgbaImage> = macos_cg::capture_active_space_display(target_native_id);
+    #[cfg(not(target_os = "macos"))]
+    let cg_img: Option<RgbaImage> = None;
+
+    let img: RgbaImage = match cg_img {
+        Some(frame_img) => frame_img,
+        None => {
+            let monitors =
+                xcap::Monitor::all().map_err(|e| anyhow!("Display enumeration failed: {e}"))?;
+            if monitors.is_empty() {
+                return Err(anyhow!("No active displays detected"));
+            }
+            let mon = monitors
+                .iter()
+                .find(|m| m.id().ok() == Some(target_native_id))
+                .or_else(|| monitors.get(idx.min(monitors.len() - 1)))
+                .ok_or_else(|| anyhow!("Target display not found"))?;
+            mon.capture_image().map_err(|e| {
+                anyhow!("Screen capture failed (check OS screen recording permissions): {e}")
+            })?
+        }
+    };
 
     let (src_w, src_h) = img.dimensions();
     let target_w = src_w.min(max_width.max(320)) & !1;
@@ -267,5 +536,81 @@ fn rgba_to_i420(rgba: &[u8], w: usize, h: usize, out: &mut [u8]) {
             u_plane[uv_row + col / 2] = u.clamp(0, 255) as u8;
             v_plane[uv_row + col / 2] = v.clamp(0, 255) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_and_reindex_places_primary_first_then_xy_native_id() {
+        let unsorted = vec![
+            DisplayBounds {
+                info: DisplayInfo {
+                    id: 0,
+                    name: "Right".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: false,
+                },
+                x: 2560,
+                y: 0,
+                native_id: 20,
+            },
+            DisplayBounds {
+                info: DisplayInfo {
+                    id: 1,
+                    name: "Left".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: false,
+                },
+                x: -1920,
+                y: 0,
+                native_id: 30,
+            },
+            DisplayBounds {
+                info: DisplayInfo {
+                    id: 2,
+                    name: "Main".to_string(),
+                    width: 2560,
+                    height: 1600,
+                    is_primary: true,
+                },
+                x: 0,
+                y: 0,
+                native_id: 10,
+            },
+        ];
+
+        let sorted = sort_and_reindex_displays(unsorted);
+        assert_eq!(sorted[0].info.name, "Main");
+        assert_eq!(sorted[0].info.id, 0);
+        assert!(sorted[0].info.is_primary);
+        assert_eq!(sorted[1].info.name, "Left");
+        assert_eq!(sorted[1].info.id, 1);
+        assert_eq!(sorted[2].info.name, "Right");
+        assert_eq!(sorted[2].info.id, 2);
+    }
+
+    #[test]
+    fn cg_pixel_conversion_handles_stride_and_bgra_to_rgba() {
+        // 2x2 image, 32bpp, bytes_per_row = 12 (4 bytes padding per row)
+        // Row 0: pixel(0,0)=BGRA(10,20,30,255), pixel(1,0)=BGRA(40,50,60,0), pad(99,99,99,99)
+        // Row 1: pixel(0,1)=BGRA(70,80,90,128), pixel(1,1)=BGRA(100,110,120,255), pad(88,88,88,88)
+        let raw: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 0, 99, 99, 99, 99,
+            70, 80, 90, 128, 100, 110, 120, 255, 88, 88, 88, 88,
+        ];
+        // kCGBitmapByteOrder32Little (2<<12 = 0x2000) | kCGImageAlphaPremultipliedFirst (2)
+        let rgba = convert_cg_pixels_to_rgba(&raw, 2, 2, 12, 0x2002).unwrap();
+        assert_eq!(
+            rgba,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255,
+                90, 80, 70, 255, 120, 110, 100, 255,
+            ]
+        );
     }
 }

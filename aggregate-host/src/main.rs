@@ -9,6 +9,8 @@ mod updater;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -21,6 +23,114 @@ use crate::nostr_signal::{now_unix_ms, NostrSignalPool, SignalPayload};
 use crate::rtc::{ActiveRtcSession, OfferParams};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_PENDING_GUEST_INVITES: usize = 16;
+
+fn sha256_hex_lowercase(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone)]
+struct PendingGuestInvite {
+    invite_id: String,
+    secret_hash: String,
+    expires_at: u64,
+    view_only: bool,
+    #[allow(dead_code)]
+    label: Option<String>,
+}
+
+/// Strictly RAM-only store for pending single-use guest invites (never persisted to disk).
+#[derive(Debug, Default)]
+struct GuestInviteStore {
+    pending: HashMap<String, PendingGuestInvite>,
+}
+
+impl GuestInviteStore {
+    fn prune_expired(&mut self, now_ms: u64) {
+        self.pending.retain(|_, inv| inv.expires_at > now_ms);
+    }
+
+    fn insert(
+        &mut self,
+        invite_id: String,
+        secret_hash: String,
+        expires_at: u64,
+        view_only: bool,
+        label: Option<String>,
+        now_ms: u64,
+    ) -> std::result::Result<(), String> {
+        self.prune_expired(now_ms);
+        let clean_id = invite_id.trim().to_string();
+        if clean_id.is_empty() || clean_id.len() > 64 {
+            return Err("Invalid inviteId".to_string());
+        }
+        let clean_hash = secret_hash.trim().to_ascii_lowercase();
+        if clean_hash.len() != 64 || !clean_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Invalid secretHash (expected 64-char hex SHA-256)".to_string());
+        }
+        if expires_at <= now_ms {
+            return Err("Invite expiry timestamp is already in the past".to_string());
+        }
+        if !self.pending.contains_key(&clean_id) && self.pending.len() >= MAX_PENDING_GUEST_INVITES {
+            return Err(format!(
+                "Maximum of {MAX_PENDING_GUEST_INVITES} concurrent pending guest invites reached"
+            ));
+        }
+        self.pending.insert(
+            clean_id.clone(),
+            PendingGuestInvite {
+                invite_id: clean_id,
+                secret_hash: clean_hash,
+                expires_at,
+                view_only,
+                label,
+            },
+        );
+        Ok(())
+    }
+
+    fn revoke(&mut self, invite_id: &str) -> bool {
+        self.pending.remove(invite_id.trim()).is_some()
+    }
+
+    /// Verifies and atomically consumes (burns) a pending single-use guest invite.
+    fn claim_atomic(
+        &mut self,
+        invite_id: &str,
+        invite_secret: &str,
+        now_ms: u64,
+    ) -> std::result::Result<PendingGuestInvite, &'static str> {
+        let clean_id = invite_id.trim();
+        let Some(existing) = self.pending.get(clean_id) else {
+            return Err("invite-invalid");
+        };
+        if now_ms > existing.expires_at {
+            self.pending.remove(clean_id);
+            return Err("invite-expired");
+        }
+        let normalized_secret = invite_secret.trim().to_ascii_lowercase();
+        if normalized_secret.is_empty() {
+            return Err("invite-invalid");
+        }
+        let candidate_hash = sha256_hex_lowercase(normalized_secret.as_bytes());
+        if !constant_time_eq_bytes(candidate_hash.as_bytes(), existing.secret_hash.as_bytes()) {
+            return Err("invite-invalid");
+        }
+        // Atomically burn on first valid connect (strict single-use!)
+        self.pending.remove(clean_id).ok_or("invite-invalid")
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -109,6 +219,25 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
         .pair_token
         .as_deref()
         .map(|token| compute_pair_proof(token, &cfg.host_pubkey));
+    #[allow(unused_mut)]
+    let mut capabilities = vec![
+        "video".to_string(),
+        "input".to_string(),
+        "clipboard".to_string(),
+        "multi-display".to_string(),
+        "remote-update".to_string(),
+        "guest-invite".to_string(),
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        let (screen_ok, ax_ok) = service::check_os_permissions();
+        if !screen_ok {
+            capabilities.push("screen-recording-missing".to_string());
+        }
+        if !ax_ok {
+            capabilities.push("accessibility-missing".to_string());
+        }
+    }
     SignalPayload::Presence {
         v: 1,
         device_id: cfg.device_id.clone(),
@@ -117,13 +246,7 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
         arch: std::env::consts::ARCH.to_string(),
         version: VERSION.to_string(),
         displays: list_display_infos(),
-        capabilities: vec![
-            "video".to_string(),
-            "input".to_string(),
-            "clipboard".to_string(),
-            "multi-display".to_string(),
-            "remote-update".to_string(),
-        ],
+        capabilities,
         busy,
         pair_proof,
         ts: now_unix_ms(),
@@ -165,6 +288,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
     presence_tick.tick().await;
 
     let mut active_session: Option<ActiveRtcSession> = None;
+    let mut guest_invites = GuestInviteStore::default();
 
     loop {
         tokio::select! {
@@ -174,8 +298,10 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
             }
             _ = presence_tick.tick() => {
                 service::write_daemon_permission_status(cfg_path);
+                guest_invites.prune_expired(now_unix_ms());
                 if let Some(ref sess) = active_session {
                     if !sess.is_alive() {
+                        sess.notify_guest_ended_once("ended");
                         sess.close().await;
                         active_session = None;
                     }
@@ -183,11 +309,113 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                 publish_presence(&pool, &cfg, active_session.is_some());
             }
             incoming = inbound_rx.recv() => {
-                let Some(payload) = incoming else { break };
-                match payload {
+                let Some(inbound) = incoming else { break };
+                match inbound.payload {
                     SignalPayload::PingHosts { .. } => {
+                        if !inbound.is_owner {
+                            continue;
+                        }
                         let busy = active_session.as_ref().map(|s| s.is_alive()).unwrap_or(false);
                         publish_presence(&pool, &cfg, busy);
+                    }
+                    SignalPayload::CreateGuestInvite {
+                        invite_id,
+                        secret_hash,
+                        expires_at,
+                        view_only,
+                        label,
+                        ..
+                    } => {
+                        if !inbound.is_owner {
+                            continue;
+                        }
+                        let now_ms = now_unix_ms();
+                        let ack = match guest_invites.insert(
+                            invite_id.clone(),
+                            secret_hash,
+                            expires_at,
+                            view_only.unwrap_or(false),
+                            label,
+                            now_ms,
+                        ) {
+                            Ok(()) => {
+                                info!(
+                                    invite_id = %invite_id,
+                                    view_only = view_only.unwrap_or(false),
+                                    expires_at,
+                                    "Registered RAM-only single-use guest invite"
+                                );
+                                SignalPayload::GuestInviteAck {
+                                    v: 1,
+                                    invite_id,
+                                    ok: true,
+                                    expires_at,
+                                    error: None,
+                                    ts: now_ms,
+                                }
+                            }
+                            Err(err) => {
+                                warn!(invite_id = %invite_id, error = %err, "Rejected create-guest-invite request");
+                                SignalPayload::GuestInviteAck {
+                                    v: 1,
+                                    invite_id,
+                                    ok: false,
+                                    expires_at,
+                                    error: Some(err),
+                                    ts: now_ms,
+                                }
+                            }
+                        };
+                        if let Err(err) = pool.publish_payload(&ack, vec![]) {
+                            warn!(error = %err, "Failed to publish guest-invite-ack");
+                        }
+                    }
+                    SignalPayload::RevokeGuestInvite { invite_id, .. } => {
+                        if !inbound.is_owner {
+                            continue;
+                        }
+                        let removed_pending = guest_invites.revoke(&invite_id);
+                        let mut terminated_active = false;
+                        if let Some(ref sess) = active_session {
+                            if sess.guest_invite_id.as_deref() == Some(invite_id.trim()) {
+                                info!(
+                                    invite_id = %invite_id,
+                                    session_id = %sess.session_id,
+                                    "Owner revoked active guest session"
+                                );
+                                let _ = pool.publish_payload_to(
+                                    &sess.peer_pubkey,
+                                    &SignalPayload::Disconnect {
+                                        v: 1,
+                                        session_id: sess.session_id.clone(),
+                                        reason: Some("revoked".to_string()),
+                                        ts: now_unix_ms(),
+                                    },
+                                    vec![],
+                                );
+                                sess.notify_guest_ended_once("revoked");
+                                sess.close().await;
+                                active_session = None;
+                                terminated_active = true;
+                                publish_presence(&pool, &cfg, false);
+                            }
+                        }
+                        if !terminated_active {
+                            if removed_pending {
+                                info!(invite_id = %invite_id, "Owner revoked pending guest invite");
+                            }
+                            let _ = pool.publish_payload(
+                                &SignalPayload::GuestInviteStatus {
+                                    v: 1,
+                                    invite_id,
+                                    status: "revoked".to_string(),
+                                    session_id: None,
+                                    guest_pubkey: None,
+                                    ts: now_unix_ms(),
+                                },
+                                vec![],
+                            );
+                        }
                     }
                     SignalPayload::ConnectOffer {
                         session_id,
@@ -196,56 +424,170 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         display_index,
                         max_fps,
                         max_bitrate_kbps,
+                        invite_id,
+                        invite_secret,
                         ..
                     } => {
                         service::write_daemon_permission_status(cfg_path);
-                        info!(session_id = %session_id, display_index, max_fps, max_bitrate_kbps, "Accepted verified owner connect-offer");
+                        let (view_only, claimed_invite_id) = if inbound.is_owner {
+                            info!(
+                                session_id = %session_id,
+                                display_index,
+                                max_fps,
+                                max_bitrate_kbps,
+                                "Accepted verified owner connect-offer"
+                            );
+                            (false, None)
+                        } else {
+                            let inv_id = invite_id.as_deref().unwrap_or("");
+                            let inv_sec = invite_secret.as_deref().unwrap_or("");
+                            match guest_invites.claim_atomic(inv_id, inv_sec, now_unix_ms()) {
+                                Ok(inv) => {
+                                    info!(
+                                        session_id = %session_id,
+                                        invite_id = %inv.invite_id,
+                                        guest = %inbound.sender_pubkey,
+                                        view_only = inv.view_only,
+                                        "Claimed and burned single-use guest invite"
+                                    );
+                                    (inv.view_only, Some(inv.invite_id))
+                                }
+                                Err(reason) => {
+                                    warn!(
+                                        session_id = %session_id,
+                                        guest = %inbound.sender_pubkey,
+                                        reason,
+                                        "Rejected non-owner connect-offer"
+                                    );
+                                    let _ = pool.publish_payload_to(
+                                        &inbound.sender_pubkey,
+                                        &SignalPayload::Disconnect {
+                                            v: 1,
+                                            session_id,
+                                            reason: Some(reason.to_string()),
+                                            ts: now_unix_ms(),
+                                        },
+                                        vec![],
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
+
                         if let Some(prev) = active_session.take() {
+                            if !prev.peer_pubkey.eq_ignore_ascii_case(&inbound.sender_pubkey) {
+                                let _ = pool.publish_payload_to(
+                                    &prev.peer_pubkey,
+                                    &SignalPayload::Disconnect {
+                                        v: 1,
+                                        session_id: prev.session_id.clone(),
+                                        reason: Some("replaced".to_string()),
+                                        ts: now_unix_ms(),
+                                    },
+                                    vec![],
+                                );
+                            }
+                            prev.notify_guest_ended_once("ended");
                             prev.close().await;
                         }
+
                         match ActiveRtcSession::accept_offer(OfferParams {
                             session_id: session_id.clone(),
+                            peer_pubkey: inbound.sender_pubkey.clone(),
                             offer_sdp: sdp,
                             client_nonce,
                             display_index,
                             max_fps,
                             max_bitrate_kbps,
-                            conversation_key,
+                            conversation_key: inbound.conversation_key,
                             ice_servers: cfg.ice_servers.clone(),
                             signal_pool: pool.clone(),
+                            view_only,
+                            guest_invite_id: claimed_invite_id.clone(),
                         })
                         .await
                         {
                             Ok(sess) => {
+                                if let Some(ref inv_id) = sess.guest_invite_id {
+                                    let _ = pool.publish_payload(
+                                        &SignalPayload::GuestInviteStatus {
+                                            v: 1,
+                                            invite_id: inv_id.clone(),
+                                            status: "claimed".to_string(),
+                                            session_id: Some(sess.session_id.clone()),
+                                            guest_pubkey: Some(sess.peer_pubkey.clone()),
+                                            ts: now_unix_ms(),
+                                        },
+                                        vec![],
+                                    );
+                                }
                                 active_session = Some(sess);
                                 publish_presence(&pool, &cfg, true);
                             }
                             Err(err) => {
                                 warn!(session_id = %session_id, error = %err, "Failed to establish WebRTC session");
-                                let _ = pool.publish_payload(
+                                let _ = pool.publish_payload_to(
+                                    &inbound.sender_pubkey,
                                     &SignalPayload::Disconnect {
                                         v: 1,
-                                        session_id,
+                                        session_id: session_id.clone(),
                                         reason: Some(err.to_string()),
                                         ts: now_unix_ms(),
                                     },
                                     vec![],
                                 );
+                                if let Some(inv_id) = claimed_invite_id {
+                                    let _ = pool.publish_payload(
+                                        &SignalPayload::GuestInviteStatus {
+                                            v: 1,
+                                            invite_id: inv_id,
+                                            status: "ended".to_string(),
+                                            session_id: Some(session_id),
+                                            guest_pubkey: Some(inbound.sender_pubkey),
+                                            ts: now_unix_ms(),
+                                        },
+                                        vec![],
+                                    );
+                                }
                                 publish_presence(&pool, &cfg, false);
                             }
                         }
                     }
                     SignalPayload::Ice { session_id, candidates, .. } => {
                         if let Some(ref sess) = active_session {
-                            if sess.session_id == session_id {
+                            if sess.session_id == session_id
+                                && inbound.sender_pubkey.eq_ignore_ascii_case(&sess.peer_pubkey)
+                            {
                                 sess.add_ice_candidates(candidates).await;
                             }
                         }
                     }
                     SignalPayload::Disconnect { session_id, reason, .. } => {
                         if let Some(ref sess) = active_session {
-                            if sess.session_id == session_id {
-                                info!(session_id = %session_id, reason = ?reason, "Owner disconnected session");
+                            let authorized = inbound.is_owner
+                                || inbound.sender_pubkey.eq_ignore_ascii_case(&sess.peer_pubkey);
+                            if sess.session_id == session_id && authorized {
+                                info!(
+                                    session_id = %session_id,
+                                    by_owner = inbound.is_owner,
+                                    reason = ?reason,
+                                    "Disconnected active session"
+                                );
+                                if inbound.is_owner
+                                    && !sess.peer_pubkey.eq_ignore_ascii_case(&cfg.owner_pubkey)
+                                {
+                                    let _ = pool.publish_payload_to(
+                                        &sess.peer_pubkey,
+                                        &SignalPayload::Disconnect {
+                                            v: 1,
+                                            session_id: sess.session_id.clone(),
+                                            reason: reason.or_else(|| Some("owner-disconnect".to_string())),
+                                            ts: now_unix_ms(),
+                                        },
+                                        vec![],
+                                    );
+                                }
+                                sess.notify_guest_ended_once("ended");
                                 sess.close().await;
                                 active_session = None;
                                 publish_presence(&pool, &cfg, false);
@@ -257,6 +599,9 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         target_version,
                         ..
                     } => {
+                        if !inbound.is_owner {
+                            continue;
+                        }
                         info!(
                             request_id = %request_id,
                             target_version = %target_version,
@@ -319,13 +664,16 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                     }
                     SignalPayload::Presence { .. }
                     | SignalPayload::ConnectAnswer { .. }
-                    | SignalPayload::UpdateStatus { .. } => {}
+                    | SignalPayload::UpdateStatus { .. }
+                    | SignalPayload::GuestInviteAck { .. }
+                    | SignalPayload::GuestInviteStatus { .. } => {}
                 }
             }
         }
     }
 
     if let Some(sess) = active_session.take() {
+        sess.notify_guest_ended_once("ended");
         sess.close().await;
     }
     Ok(())
@@ -513,5 +861,96 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_invite_store_enforces_single_use_expiry_revocation_and_cap() {
+        let mut store = GuestInviteStore::default();
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let secret_hash = sha256_hex_lowercase(secret.as_bytes());
+        let invite_id = secret_hash[..16].to_string();
+
+        // Insert valid invite
+        store
+            .insert(
+                invite_id.clone(),
+                secret_hash.clone(),
+                2_000,
+                true,
+                Some("Support".to_string()),
+                1_000,
+            )
+            .expect("valid invite should register");
+
+        // Wrong secret fails without burning
+        assert_eq!(
+            store.claim_atomic(&invite_id, "deadbeef", 1_500).unwrap_err(),
+            "invite-invalid"
+        );
+
+        // Valid secret (even with whitespace / uppercase) claims and atomically burns
+        let claimed = store
+            .claim_atomic(&invite_id, &format!("  {}  ", secret.to_ascii_uppercase()), 1_500)
+            .expect("valid secret should claim invite");
+        assert!(claimed.view_only);
+        assert_eq!(claimed.invite_id, invite_id);
+
+        // Second claim with same secret MUST fail (strict single-use!)
+        assert_eq!(
+            store.claim_atomic(&invite_id, secret, 1_501).unwrap_err(),
+            "invite-invalid"
+        );
+
+        // Expired invite reports `invite-expired` and removes itself
+        store
+            .insert(invite_id.clone(), secret_hash.clone(), 2_000, false, None, 1_000)
+            .unwrap();
+        assert_eq!(
+            store.claim_atomic(&invite_id, secret, 2_001).unwrap_err(),
+            "invite-expired"
+        );
+        assert_eq!(
+            store.claim_atomic(&invite_id, secret, 2_002).unwrap_err(),
+            "invite-invalid"
+        );
+
+        // Revoked invite cannot be claimed
+        store
+            .insert(invite_id.clone(), secret_hash.clone(), 5_000, false, None, 1_000)
+            .unwrap();
+        assert!(store.revoke(&invite_id));
+        assert_eq!(
+            store.claim_atomic(&invite_id, secret, 1_500).unwrap_err(),
+            "invite-invalid"
+        );
+
+        // Max 16 pending invites enforced
+        for i in 0..MAX_PENDING_GUEST_INVITES {
+            store
+                .insert(
+                    format!("inv-{i:02}"),
+                    secret_hash.clone(),
+                    9_000,
+                    false,
+                    None,
+                    1_000,
+                )
+                .unwrap();
+        }
+        assert!(store
+            .insert(
+                "inv-overflow".to_string(),
+                secret_hash,
+                9_000,
+                false,
+                None,
+                1_000
+            )
+            .is_err());
     }
 }

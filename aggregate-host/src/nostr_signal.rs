@@ -11,8 +11,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{
-    generate_random_hex, nip44_decrypt, nip44_encrypt, sign_nostr_event, verify_nostr_event,
-    NostrEvent,
+    generate_random_hex, nip44_conversation_key, nip44_decrypt, nip44_encrypt, sign_nostr_event,
+    verify_nostr_event, NostrEvent,
 };
 
 pub const KIND_AGGREGATE_SIGNAL: u16 = 25058;
@@ -20,7 +20,7 @@ pub const AGGREGATE_SIGNAL_TAG: &str = "agnostr-aggregate-v1";
 const MAX_SIGNAL_AGE_SEC: i64 = 120;
 const SEEN_IDS_CAP: usize = 512;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayInfo {
     pub id: usize,
@@ -74,6 +74,10 @@ pub enum SignalPayload {
         max_fps: u32,
         #[serde(rename = "maxBitrateKbps", default = "default_bitrate_kbps")]
         max_bitrate_kbps: u32,
+        #[serde(rename = "inviteId", default, skip_serializing_if = "Option::is_none")]
+        invite_id: Option<String>,
+        #[serde(rename = "inviteSecret", default, skip_serializing_if = "Option::is_none")]
+        invite_secret: Option<String>,
         ts: u64,
     },
     #[serde(rename = "connect-answer")]
@@ -86,6 +90,8 @@ pub enum SignalPayload {
         host_nonce: String,
         #[serde(rename = "activeDisplay")]
         active_display: DisplayInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        displays: Option<Vec<DisplayInfo>>,
         codec: String,
         ts: u64,
     },
@@ -125,6 +131,54 @@ pub enum SignalPayload {
         message: Option<String>,
         ts: u64,
     },
+    #[serde(rename = "create-guest-invite", rename_all = "camelCase")]
+    CreateGuestInvite {
+        v: u8,
+        invite_id: String,
+        secret_hash: String,
+        expires_at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        ts: u64,
+    },
+    #[serde(rename = "guest-invite-ack", rename_all = "camelCase")]
+    GuestInviteAck {
+        v: u8,
+        invite_id: String,
+        ok: bool,
+        expires_at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        ts: u64,
+    },
+    #[serde(rename = "revoke-guest-invite", rename_all = "camelCase")]
+    RevokeGuestInvite {
+        v: u8,
+        invite_id: String,
+        ts: u64,
+    },
+    #[serde(rename = "guest-invite-status", rename_all = "camelCase")]
+    GuestInviteStatus {
+        v: u8,
+        invite_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_pubkey: Option<String>,
+        ts: u64,
+    },
+}
+
+/// Verified & decrypted inbound signaling message together with its authenticated sender identity.
+#[derive(Debug, Clone)]
+pub struct InboundSignal {
+    pub sender_pubkey: String,
+    pub is_owner: bool,
+    pub conversation_key: [u8; 32],
+    pub payload: SignalPayload,
 }
 
 fn default_fps() -> u32 {
@@ -191,20 +245,22 @@ impl NostrSignalPool {
         host_pubkey: String,
         owner_pubkey: String,
         conversation_key: [u8; 32],
-    ) -> (Self, mpsc::Receiver<SignalPayload>) {
+    ) -> (Self, mpsc::Receiver<InboundSignal>) {
         let (outbound_tx, _) = broadcast::channel::<String>(256);
-        let (inbound_tx, inbound_rx) = mpsc::channel::<SignalPayload>(128);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<InboundSignal>(128);
         let seen = Arc::new(Mutex::new(SeenDeduper::new()));
 
         for url in relays {
             let sub_outbound = outbound_tx.subscribe();
             let inbound = inbound_tx.clone();
+            let host_sk = host_secret_key.clone();
             let host_pk = host_pubkey.clone();
             let owner_pk = owner_pubkey.clone();
             let seen_ref = Arc::clone(&seen);
             tokio::spawn(async move {
                 relay_worker_loop(
                     url,
+                    host_sk,
                     host_pk,
                     owner_pk,
                     conversation_key,
@@ -227,15 +283,33 @@ impl NostrSignalPool {
         )
     }
 
+    /// Publishes an encrypted signaling payload to the configured `owner_pubkey`.
     pub fn publish_payload(
         &self,
         payload: &SignalPayload,
         extra_tags: Vec<Vec<String>>,
     ) -> Result<()> {
+        self.publish_payload_to(&self.owner_pubkey, payload, extra_tags)
+    }
+
+    /// Publishes a NIP-44 v2 encrypted signaling payload addressed to `target_pubkey`
+    /// (either the owner or a verified single-use guest session peer).
+    pub fn publish_payload_to(
+        &self,
+        target_pubkey: &str,
+        payload: &SignalPayload,
+        extra_tags: Vec<Vec<String>>,
+    ) -> Result<()> {
+        let conv_key = if target_pubkey.eq_ignore_ascii_case(&self.owner_pubkey) {
+            self.conversation_key
+        } else {
+            nip44_conversation_key(&self.host_secret_key, target_pubkey)?
+        };
+        let target_clean = target_pubkey.trim().to_ascii_lowercase();
         let plaintext = serde_json::to_string(payload)?;
-        let ciphertext = nip44_encrypt(&plaintext, &self.conversation_key)?;
+        let ciphertext = nip44_encrypt(&plaintext, &conv_key)?;
         let mut tags = vec![
-            vec!["p".to_string(), self.owner_pubkey.clone()],
+            vec!["p".to_string(), target_clean],
             vec!["t".to_string(), AGGREGATE_SIGNAL_TAG.to_string()],
         ];
         tags.extend(extra_tags);
@@ -252,13 +326,26 @@ impl NostrSignalPool {
     }
 }
 
+/// Only session-level messages are permitted from non-owner (guest) Nostr pubkeys.
+/// Owner-only administrative commands are always dropped if `is_owner == false`.
+pub(crate) fn is_payload_allowed_for_non_owner(payload: &SignalPayload) -> bool {
+    matches!(
+        payload,
+        SignalPayload::ConnectOffer { .. }
+            | SignalPayload::Ice { .. }
+            | SignalPayload::Disconnect { .. }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn relay_worker_loop(
     url: String,
+    host_secret_key: String,
     host_pubkey: String,
     owner_pubkey: String,
-    conversation_key: [u8; 32],
+    owner_conversation_key: [u8; 32],
     mut outbound_rx: broadcast::Receiver<String>,
-    inbound_tx: mpsc::Sender<SignalPayload>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
     seen: Arc<Mutex<SeenDeduper>>,
 ) {
     let mut backoff_sec = 1u64;
@@ -271,6 +358,8 @@ async fn relay_worker_loop(
 
                 let sub_id = format!("agg-{}", generate_random_hex(6));
                 let since = (now_unix_sec() - 60).max(0);
+                // Subscribe to signaling addressed to this host (`#p` + `#t`) from both the
+                // owner and authorized single-use guest invite peers (strictly verified below).
                 let req = json!([
                     "REQ",
                     sub_id,
@@ -278,7 +367,6 @@ async fn relay_worker_loop(
                         "kinds": [KIND_AGGREGATE_SIGNAL],
                         "#p": [host_pubkey],
                         "#t": [AGGREGATE_SIGNAL_TAG],
-                        "authors": [owner_pubkey],
                         "since": since
                     }
                 ]);
@@ -319,8 +407,10 @@ async fn relay_worker_loop(
                                     handle_relay_text(
                                         &url,
                                         &text,
+                                        &host_secret_key,
+                                        &host_pubkey,
                                         &owner_pubkey,
-                                        &conversation_key,
+                                        &owner_conversation_key,
                                         &inbound_tx,
                                         &seen,
                                     ).await;
@@ -352,12 +442,15 @@ async fn relay_worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_relay_text(
     relay_url: &str,
     text: &str,
+    host_secret_key: &str,
+    host_pubkey: &str,
     owner_pubkey: &str,
-    conversation_key: &[u8; 32],
-    inbound_tx: &mpsc::Sender<SignalPayload>,
+    owner_conversation_key: &[u8; 32],
+    inbound_tx: &mpsc::Sender<InboundSignal>,
     seen: &Arc<Mutex<SeenDeduper>>,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
@@ -375,9 +468,15 @@ async fn handle_relay_text(
     if ev.kind != KIND_AGGREGATE_SIGNAL {
         return;
     }
-    // Strict owner pubkey check BEFORE signature / decryption
-    if ev.pubkey != owner_pubkey {
-        warn!(relay = %relay_url, sender = %ev.pubkey, "Rejected signaling event from non-owner pubkey");
+    // Ignore our own published events echoed back by relays
+    if ev.pubkey.eq_ignore_ascii_case(host_pubkey) {
+        return;
+    }
+    // Ensure event is explicitly addressed to this host
+    let addressed_to_host = ev.tags.iter().any(|t| {
+        t.len() >= 2 && t[0] == "p" && t[1].eq_ignore_ascii_case(host_pubkey)
+    });
+    if !addressed_to_host {
         return;
     }
     if (now_unix_sec() - ev.created_at).abs() > MAX_SIGNAL_AGE_SEC {
@@ -396,13 +495,46 @@ async fn handle_relay_text(
         }
     }
 
-    let Ok(plaintext) = nip44_decrypt(&ev.content, conversation_key) else {
-        warn!(relay = %relay_url, event_id = %ev.id, "Failed to decrypt NIP-44 signaling payload");
+    let sender_pubkey = ev.pubkey.to_ascii_lowercase();
+    let is_owner = sender_pubkey.eq_ignore_ascii_case(owner_pubkey);
+    let conv_key = if is_owner {
+        *owner_conversation_key
+    } else {
+        match nip44_conversation_key(host_secret_key, &sender_pubkey) {
+            Ok(k) => k,
+            Err(_) => {
+                debug!(relay = %relay_url, sender = %sender_pubkey, "Failed to derive NIP-44 key for non-owner sender");
+                return;
+            }
+        }
+    };
+
+    let Ok(plaintext) = nip44_decrypt(&ev.content, &conv_key) else {
+        if is_owner {
+            warn!(relay = %relay_url, event_id = %ev.id, "Failed to decrypt NIP-44 signaling payload");
+        } else {
+            debug!(relay = %relay_url, sender = %sender_pubkey, "Dropped undecryptable non-owner signaling event");
+        }
         return;
     };
     match serde_json::from_str::<SignalPayload>(&plaintext) {
         Ok(payload) => {
-            let _ = inbound_tx.send(payload).await;
+            if !is_owner && !is_payload_allowed_for_non_owner(&payload) {
+                warn!(
+                    relay = %relay_url,
+                    sender = %sender_pubkey,
+                    "Rejected owner-only signaling command from non-owner pubkey"
+                );
+                return;
+            }
+            let _ = inbound_tx
+                .send(InboundSignal {
+                    sender_pubkey,
+                    is_owner,
+                    conversation_key: conv_key,
+                    payload,
+                })
+                .await;
         }
         Err(err) => {
             debug!(relay = %relay_url, error = %err, "Ignoring unrecognized signaling payload");
@@ -438,7 +570,7 @@ mod tests {
             v: 1,
             request_id: "req-abc123".to_string(),
             phase: "downloading".to_string(),
-            current_version: "0.2.0".to_string(),
+            current_version: "0.2.1".to_string(),
             target_version: Some("0.3.0".to_string()),
             message: Some("Downloading release archive…".to_string()),
             ts: 1732840000123,
@@ -448,7 +580,7 @@ mod tests {
         assert_eq!(encoded["v"], 1);
         assert_eq!(encoded["requestId"], "req-abc123");
         assert_eq!(encoded["phase"], "downloading");
-        assert_eq!(encoded["currentVersion"], "0.2.0");
+        assert_eq!(encoded["currentVersion"], "0.2.1");
         assert_eq!(encoded["targetVersion"], "0.3.0");
         assert_eq!(encoded["message"], "Downloading release archive…");
         assert_eq!(encoded["ts"], 1732840000123u64);
@@ -457,7 +589,7 @@ mod tests {
             v: 1,
             request_id: "req-min".to_string(),
             phase: "checking".to_string(),
-            current_version: "0.2.0".to_string(),
+            current_version: "0.2.1".to_string(),
             target_version: None,
             message: None,
             ts: 1732840000456,
@@ -465,5 +597,79 @@ mod tests {
         let min_val = serde_json::to_value(&minimal).unwrap();
         assert!(min_val.get("targetVersion").is_none());
         assert!(min_val.get("message").is_none());
+    }
+
+    #[test]
+    fn guest_invite_wire_json_round_trip_and_non_owner_guard() {
+        let create_json = r#"{"v":1,"type":"create-guest-invite","inviteId":"abcdef0123456789","secretHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expiresAt":1800000000000,"viewOnly":true,"label":"Support","ts":1732840000000}"#;
+        let create_parsed: SignalPayload = serde_json::from_str(create_json).unwrap();
+        assert!(!is_payload_allowed_for_non_owner(&create_parsed));
+        match create_parsed {
+            SignalPayload::CreateGuestInvite {
+                invite_id,
+                secret_hash,
+                expires_at,
+                view_only,
+                label,
+                ..
+            } => {
+                assert_eq!(invite_id, "abcdef0123456789");
+                assert_eq!(secret_hash.len(), 64);
+                assert_eq!(expires_at, 1800000000000);
+                assert_eq!(view_only, Some(true));
+                assert_eq!(label.as_deref(), Some("Support"));
+            }
+            other => panic!("Unexpected variant: {other:?}"),
+        }
+
+        let ack = SignalPayload::GuestInviteAck {
+            v: 1,
+            invite_id: "abcdef0123456789".to_string(),
+            ok: true,
+            expires_at: 1800000000000,
+            error: None,
+            ts: 1732840000001,
+        };
+        let ack_val = serde_json::to_value(&ack).unwrap();
+        assert_eq!(ack_val["type"], "guest-invite-ack");
+        assert_eq!(ack_val["inviteId"], "abcdef0123456789");
+        assert_eq!(ack_val["ok"], true);
+        assert!(ack_val.get("error").is_none());
+
+        let status = SignalPayload::GuestInviteStatus {
+            v: 1,
+            invite_id: "abcdef0123456789".to_string(),
+            status: "claimed".to_string(),
+            session_id: Some("sess-1".to_string()),
+            guest_pubkey: Some("a".repeat(64)),
+            ts: 1732840000002,
+        };
+        let status_val = serde_json::to_value(&status).unwrap();
+        assert_eq!(status_val["type"], "guest-invite-status");
+        assert_eq!(status_val["inviteId"], "abcdef0123456789");
+        assert_eq!(status_val["status"], "claimed");
+        assert_eq!(status_val["sessionId"], "sess-1");
+
+        let offer_json = r#"{"v":1,"type":"connect-offer","sessionId":"s1","sdp":"v=0","clientNonce":"abcd","inviteId":"abcdef0123456789","inviteSecret":"deadbeef","ts":1732840000003}"#;
+        let offer_parsed: SignalPayload = serde_json::from_str(offer_json).unwrap();
+        assert!(is_payload_allowed_for_non_owner(&offer_parsed));
+        match offer_parsed {
+            SignalPayload::ConnectOffer {
+                invite_id,
+                invite_secret,
+                ..
+            } => {
+                assert_eq!(invite_id.as_deref(), Some("abcdef0123456789"));
+                assert_eq!(invite_secret.as_deref(), Some("deadbeef"));
+            }
+            other => panic!("Unexpected variant: {other:?}"),
+        }
+
+        assert!(!is_payload_allowed_for_non_owner(&SignalPayload::PingHosts { v: 1, ts: 0 }));
+        assert!(!is_payload_allowed_for_non_owner(&SignalPayload::RevokeGuestInvite {
+            v: 1,
+            invite_id: "id".to_string(),
+            ts: 0,
+        }));
     }
 }

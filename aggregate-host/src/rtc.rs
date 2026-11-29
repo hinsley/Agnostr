@@ -34,7 +34,8 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use crate::capture::{
-    capture_display_rgba, encode_frame_jpeg, list_displays, max_width_for_bitrate,
+    capture_display_rgba, encode_frame_jpeg, list_display_infos, list_displays,
+    max_width_for_bitrate,
 };
 #[cfg(feature = "h264")]
 use crate::capture::H264VideoEncoder;
@@ -48,14 +49,19 @@ use crate::nostr_signal::{
 
 pub struct ActiveRtcSession {
     pub session_id: String,
+    pub peer_pubkey: String,
+    pub guest_invite_id: Option<String>,
     peer_connection: Arc<RTCPeerConnection>,
     input: InputController,
     shutdown_tx: watch::Sender<bool>,
     alive: Arc<AtomicBool>,
+    ended_notified: Arc<AtomicBool>,
+    signal_pool: NostrSignalPool,
 }
 
 pub struct OfferParams {
     pub session_id: String,
+    pub peer_pubkey: String,
     pub offer_sdp: String,
     pub client_nonce: String,
     pub display_index: usize,
@@ -64,6 +70,58 @@ pub struct OfferParams {
     pub conversation_key: [u8; 32],
     pub ice_servers: Vec<String>,
     pub signal_pool: NostrSignalPool,
+    pub view_only: bool,
+    pub guest_invite_id: Option<String>,
+}
+
+async fn send_encrypted_control_msg(
+    dc: &RTCDataChannel,
+    cipher: &SessionCipher,
+    tx_seq: &AtomicU64,
+    msg: &ControlMsg,
+) {
+    if let Ok(bytes) = serde_json::to_vec(msg) {
+        let next_seq = tx_seq.fetch_add(1, Ordering::SeqCst);
+        if let Ok(pkt) = cipher.encrypt_packet(DIR_HOST_TO_OWNER, next_seq, &bytes) {
+            let _ = dc.send(&Bytes::from(pkt)).await;
+        }
+    }
+}
+
+/// Enforces `view_only` on guest sessions: allows display/quality/ping control while blocking
+/// all pointer, keyboard, text, combo, and clipboard injection.
+pub(crate) fn is_control_msg_allowed_in_view_only(msg: &ControlMsg) -> bool {
+    matches!(
+        msg,
+        ControlMsg::Ping { .. } | ControlMsg::Ds { .. } | ControlMsg::Q { .. }
+    )
+}
+
+fn publish_guest_status_once(
+    pool: &NostrSignalPool,
+    ended_notified: &AtomicBool,
+    guest_invite_id: Option<&str>,
+    session_id: &str,
+    peer_pubkey: &str,
+    status: &str,
+) {
+    let Some(invite_id) = guest_invite_id else {
+        return;
+    };
+    if ended_notified.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let payload = SignalPayload::GuestInviteStatus {
+        v: 1,
+        invite_id: invite_id.to_string(),
+        status: status.to_string(),
+        session_id: Some(session_id.to_string()),
+        guest_pubkey: Some(peer_pubkey.to_string()),
+        ts: now_unix_ms(),
+    };
+    if let Err(err) = pool.publish_payload(&payload, vec![]) {
+        debug!(error = %err, status, "Failed to publish guest-invite-status");
+    }
 }
 
 impl ActiveRtcSession {
@@ -71,6 +129,10 @@ impl ActiveRtcSession {
         let displays = list_displays();
         let initial_idx = params.display_index.min(displays.len().saturating_sub(1));
         let initial_bounds = displays[initial_idx].clone();
+        let all_display_infos = displays.iter().map(|d| d.info.clone()).collect::<Vec<_>>();
+        let peer_pubkey = params.peer_pubkey.clone();
+        let guest_invite_id = params.guest_invite_id.clone();
+        let view_only = params.view_only;
 
         let host_nonce = generate_random_hex(16);
         let cipher = Arc::new(SessionCipher::derive(
@@ -138,6 +200,7 @@ impl ActiveRtcSession {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let alive = Arc::new(AtomicBool::new(true));
+        let ended_notified = Arc::new(AtomicBool::new(false));
         let peer_connected = Arc::new(AtomicBool::new(false));
         let active_display = Arc::new(AtomicUsize::new(initial_idx));
         let max_fps = Arc::new(AtomicU32::new(params.max_fps.clamp(5, 60)));
@@ -181,14 +244,16 @@ impl ActiveRtcSession {
             });
         }
 
-        // Forward locally gathered ICE candidates over NIP-44 Nostr signaling
+        // Forward locally gathered ICE candidates over NIP-44 Nostr signaling to this session's peer
         {
             let sig_pool = params.signal_pool.clone();
             let sid = params.session_id.clone();
+            let target_pk = peer_pubkey.clone();
             let local_ips_ref = Arc::clone(&local_host_ips);
             pc.on_ice_candidate(Box::new(move |cand| {
                 let sig_pool = sig_pool.clone();
                 let sid = sid.clone();
+                let target_pk = target_pk.clone();
                 let local_ips_ref = Arc::clone(&local_ips_ref);
                 Box::pin(async move {
                     let Some(c) = cand else { return };
@@ -217,7 +282,7 @@ impl ActiveRtcSession {
                         }],
                         ts: now_unix_ms(),
                     };
-                    if let Err(err) = sig_pool.publish_payload(&payload, vec![]) {
+                    if let Err(err) = sig_pool.publish_payload_to(&target_pk, &payload, vec![]) {
                         debug!(error = %err, "Failed to publish host ICE candidate");
                     }
                 })
@@ -228,20 +293,26 @@ impl ActiveRtcSession {
         // and reject same-machine self-connections.
         {
             let alive_ref = Arc::clone(&alive);
+            let ended_ref = Arc::clone(&ended_notified);
             let peer_connected_ref = Arc::clone(&peer_connected);
             let kf_on_connect = Arc::clone(&force_keyframe);
             let shutdown = shutdown_tx.clone();
             let sid = params.session_id.clone();
+            let target_pk = peer_pubkey.clone();
+            let guest_inv_id = guest_invite_id.clone();
             let sig_pool = params.signal_pool.clone();
             let local_ips_ref = Arc::clone(&local_host_ips);
             let input_ref = input.clone();
             let pc_weak = Arc::downgrade(&pc);
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let alive_ref = Arc::clone(&alive_ref);
+                let ended_ref = Arc::clone(&ended_ref);
                 let peer_connected_ref = Arc::clone(&peer_connected_ref);
                 let kf_on_connect = Arc::clone(&kf_on_connect);
                 let shutdown = shutdown.clone();
                 let sid = sid.clone();
+                let target_pk = target_pk.clone();
+                let guest_inv_id = guest_inv_id.clone();
                 let sig_pool = sig_pool.clone();
                 let local_ips_ref = Arc::clone(&local_ips_ref);
                 let input_ref = input_ref.clone();
@@ -294,9 +365,17 @@ impl ActiveRtcSession {
                                         reason: Some("self-connect".to_string()),
                                         ts: now_unix_ms(),
                                     };
-                                    if let Err(err) = sig_pool.publish_payload(&disconnect, vec![]) {
+                                    if let Err(err) = sig_pool.publish_payload_to(&target_pk, &disconnect, vec![]) {
                                         debug!(error = %err, "Failed to publish self-connect disconnect signal");
                                     }
+                                    publish_guest_status_once(
+                                        &sig_pool,
+                                        &ended_ref,
+                                        guest_inv_id.as_deref(),
+                                        &sid,
+                                        &target_pk,
+                                        "ended",
+                                    );
                                     peer_connected_ref.store(false, Ordering::SeqCst);
                                     alive_ref.store(false, Ordering::SeqCst);
                                     let _ = shutdown.send(true);
@@ -314,6 +393,14 @@ impl ActiveRtcSession {
                         peer_connected_ref.store(false, Ordering::SeqCst);
                         alive_ref.store(false, Ordering::SeqCst);
                         let _ = shutdown.send(true);
+                        publish_guest_status_once(
+                            &sig_pool,
+                            &ended_ref,
+                            guest_inv_id.as_deref(),
+                            &sid,
+                            &target_pk,
+                            "ended",
+                        );
                     }
                 })
             }));
@@ -348,8 +435,52 @@ impl ActiveRtcSession {
                     }
                     let is_control = label == "aggregate-control";
                     if is_control {
-                        let mut slot = control_slot_inner.lock().await;
-                        *slot = Some(Arc::clone(&dc));
+                        {
+                            let mut slot = control_slot_inner.lock().await;
+                            *slot = Some(Arc::clone(&dc));
+                        }
+
+                        // Send full live monitor list as soon as the control DataChannel opens
+                        let initial_sent = Arc::new(AtomicBool::new(false));
+                        if dc.ready_state()
+                            == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                            && !initial_sent.swap(true, Ordering::SeqCst)
+                        {
+                            let disp_msg = ControlMsg::Displays {
+                                displays: list_display_infos(),
+                                active_index: display_msg.load(Ordering::Relaxed),
+                            };
+                            send_encrypted_control_msg(&dc, &cipher_msg, &tx_seq_msg, &disp_msg)
+                                .await;
+                        } else {
+                            let dc_open = Arc::clone(&dc);
+                            let cipher_open = Arc::clone(&cipher_msg);
+                            let tx_seq_open = Arc::clone(&tx_seq_msg);
+                            let display_open = Arc::clone(&display_msg);
+                            let sent_flag = Arc::clone(&initial_sent);
+                            dc.on_open(Box::new(move || {
+                                let dc_open = Arc::clone(&dc_open);
+                                let cipher_open = Arc::clone(&cipher_open);
+                                let tx_seq_open = Arc::clone(&tx_seq_open);
+                                let display_open = Arc::clone(&display_open);
+                                let sent_flag = Arc::clone(&sent_flag);
+                                Box::pin(async move {
+                                    if !sent_flag.swap(true, Ordering::SeqCst) {
+                                        let disp_msg = ControlMsg::Displays {
+                                            displays: list_display_infos(),
+                                            active_index: display_open.load(Ordering::Relaxed),
+                                        };
+                                        send_encrypted_control_msg(
+                                            &dc_open,
+                                            &cipher_open,
+                                            &tx_seq_open,
+                                            &disp_msg,
+                                        )
+                                        .await;
+                                    }
+                                })
+                            }));
+                        }
                     }
 
                     let last_seq = Arc::new(AtomicU64::new(0));
@@ -387,21 +518,22 @@ impl ActiveRtcSession {
                                 return;
                             };
 
+                            if view_only && !is_control_msg_allowed_in_view_only(&ctrl) {
+                                debug!("Dropped input event in view-only guest session");
+                                return;
+                            }
+
                             match ctrl {
                                 ControlMsg::Ping { ts } => {
                                     if is_control {
                                         let pong = ControlMsg::Pong { ts };
-                                        if let Ok(bytes) = serde_json::to_vec(&pong) {
-                                            let next_seq =
-                                                tx_seq_in.fetch_add(1, Ordering::SeqCst);
-                                            if let Ok(pkt) = cipher_in.encrypt_packet(
-                                                DIR_HOST_TO_OWNER,
-                                                next_seq,
-                                                &bytes,
-                                            ) {
-                                                let _ = dc_out.send(&Bytes::from(pkt)).await;
-                                            }
-                                        }
+                                        send_encrypted_control_msg(
+                                            &dc_out,
+                                            &cipher_in,
+                                            &tx_seq_in,
+                                            &pong,
+                                        )
+                                        .await;
                                     }
                                 }
                                 ControlMsg::Ds { index } => {
@@ -412,6 +544,19 @@ impl ActiveRtcSession {
                                         input_in.update_display(b.clone());
                                     }
                                     kf_in.store(true, Ordering::SeqCst);
+                                    if is_control {
+                                        let disp_msg = ControlMsg::Displays {
+                                            displays: all.iter().map(|d| d.info.clone()).collect(),
+                                            active_index: clamped,
+                                        };
+                                        send_encrypted_control_msg(
+                                            &dc_out,
+                                            &cipher_in,
+                                            &tx_seq_in,
+                                            &disp_msg,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 ControlMsg::Q { fps, bitrate_kbps } => {
                                     fps_in.store(fps.clamp(5, 60), Ordering::SeqCst);
@@ -450,10 +595,13 @@ impl ActiveRtcSession {
             sdp: answer_sdp,
             host_nonce,
             active_display: initial_bounds.info,
+            displays: Some(all_display_infos),
             codec: negotiated_codec,
             ts: now_unix_ms(),
         };
-        params.signal_pool.publish_payload(&answer_payload, vec![])?;
+        params
+            .signal_pool
+            .publish_payload_to(&peer_pubkey, &answer_payload, vec![])?;
 
         // Launch live screen capture & streaming loop
         tokio::spawn(capture_stream_loop(CaptureLoopArgs {
@@ -472,15 +620,30 @@ impl ActiveRtcSession {
 
         Ok(Self {
             session_id: params.session_id,
+            peer_pubkey,
+            guest_invite_id,
             peer_connection: pc,
             input,
             shutdown_tx,
             alive,
+            ended_notified,
+            signal_pool: params.signal_pool,
         })
     }
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn notify_guest_ended_once(&self, status: &str) {
+        publish_guest_status_once(
+            &self.signal_pool,
+            &self.ended_notified,
+            self.guest_invite_id.as_deref(),
+            &self.session_id,
+            &self.peer_pubkey,
+            status,
+        );
     }
 
     pub async fn add_ice_candidates(&self, candidates: Vec<IceCandidateWire>) {
@@ -940,5 +1103,56 @@ mod tests {
         let sli: Vec<Box<dyn RtcpPacket + Send + Sync>> =
             vec![Box::new(SliceLossIndication::default())];
         assert!(rtcp_requests_keyframe(&sli));
+    }
+
+    #[test]
+    fn view_only_permits_ping_display_quality_and_blocks_all_input() {
+        assert!(is_control_msg_allowed_in_view_only(&ControlMsg::Ping { ts: 1 }));
+        assert!(is_control_msg_allowed_in_view_only(&ControlMsg::Ds { index: 1 }));
+        assert!(is_control_msg_allowed_in_view_only(&ControlMsg::Q {
+            fps: 30,
+            bitrate_kbps: 2500,
+        }));
+
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Mm { x: 0.5, y: 0.5 }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Md {
+            b: 0,
+            x: 0.5,
+            y: 0.5,
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Mu {
+            b: 0,
+            x: 0.5,
+            y: 0.5,
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Mw {
+            dx: 0.0,
+            dy: 10.0,
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Kd {
+            code: "KeyA".into(),
+            key: "a".into(),
+            shift: None,
+            ctrl: None,
+            alt: None,
+            meta: None,
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Ku {
+            code: "KeyA".into(),
+            key: "a".into(),
+            shift: None,
+            ctrl: None,
+            alt: None,
+            meta: None,
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Txt {
+            text: "hi".into(),
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Combo {
+            name: "ctrl-c".into(),
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Cb {
+            text: "secret".into(),
+        }));
     }
 }
