@@ -27,6 +27,7 @@ import {
   Pencil,
   Play,
   Plus,
+  PlusSquare,
   Power,
   RefreshCw,
   RotateCcw,
@@ -51,6 +52,7 @@ import type {
   AggregateQualityPreset,
   AggregateScaleMode,
   AggregateTouchMode,
+  AggregateVirtualDisplaySpec,
 } from '../types/aggregate.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
 import { shortPubkey } from '../utils/identicon.ts'
@@ -150,6 +152,44 @@ const GUEST_INVITE_TTLS: ReadonlyArray<{ minutes: number; label: string }> = [
   { minutes: 60, label: '1 hour' },
 ]
 
+const VIRTUAL_DISPLAY_PRESETS: ReadonlyArray<{
+  id: string
+  label: string
+  hint: string
+  width: number
+  height: number
+  name: string
+  hiDpi: boolean
+}> = [
+  {
+    id: '1920x1080',
+    label: '1920×1080',
+    hint: '16:9 HD',
+    width: 1920,
+    height: 1080,
+    name: 'Aggregate HD',
+    hiDpi: false,
+  },
+  {
+    id: '2560x1440',
+    label: '2560×1440',
+    hint: '16:9 QHD',
+    width: 2560,
+    height: 1440,
+    name: 'Aggregate QHD',
+    hiDpi: true,
+  },
+  {
+    id: '1600x1200',
+    label: '1600×1200',
+    hint: '4:3 Tablet',
+    width: 1600,
+    height: 1200,
+    name: 'Aggregate Tablet',
+    hiDpi: false,
+  },
+]
+
 const MIN_LOCAL_ZOOM = 1.0
 const MAX_LOCAL_ZOOM = 5.0
 const EDGE_PAN_BAND_PX = 44
@@ -157,6 +197,36 @@ const MOUSE_EDGE_PAN_MAX_SPEED_PX = 520
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
+}
+
+function clampEven(v: number, min: number, max: number): number {
+  const clamped = clamp(Math.round(v), min, max)
+  const even = clamped - (clamped % 2)
+  return Math.max(min, even)
+}
+
+function computeMatchThisScreenSpec(): AggregateVirtualDisplaySpec {
+  if (typeof window === 'undefined') {
+    return { width: 1920, height: 1080, name: 'Aggregate Display', hiDpi: false }
+  }
+  const vw = Math.max(320, window.innerWidth || 1280)
+  const vh = Math.max(320, window.innerHeight || 800)
+  const dpr = clamp(window.devicePixelRatio || 1, 1, 2)
+  const aspect = vw / vh
+
+  let width = clampEven(vw * dpr, 1280, 2560)
+  let height = clampEven(width / aspect, 640, 2160)
+  if (Math.abs(width / height - aspect) > 0.08) {
+    height = clampEven(vh * dpr, 720, 1920)
+    width = clampEven(height * aspect, 640, 2560)
+  }
+
+  return {
+    width,
+    height,
+    name: 'Aggregate Display',
+    hiDpi: dpr >= 1.5,
+  }
 }
 
 function detectClientOs(): InstallOs {
@@ -831,7 +901,9 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const textBoxInputRef = useRef<HTMLInputElement | null>(null)
 
   const isTouchPrimary = isTouchClient || isMobileViewport
-  const isViewOnly = Boolean(session.viewOnly)
+  const isGuestViewOnly = Boolean(session.viewOnly)
+  const isLocalViewOnly = Boolean(session.localViewOnly)
+  const isViewOnly = isGuestViewOnly || isLocalViewOnly
   const isAndroidHost = session.hostOs === 'android'
   const touchMode: AggregateTouchMode = isTouchPrimary
     ? aggregate.settings.mobileTouchMode
@@ -1970,8 +2042,12 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
           {session.isGuestSession && (
             <span className="ag-agg-guest-pill" title="Connected via single-use guest invite">
-              {isViewOnly ? <Eye size={11} aria-hidden="true" /> : <Link2 size={11} aria-hidden="true" />}
-              <span>{isViewOnly ? 'View Only' : 'Guest'}</span>
+              {isGuestViewOnly ? (
+                <Eye size={11} aria-hidden="true" />
+              ) : (
+                <Link2 size={11} aria-hidden="true" />
+              )}
+              <span>{isGuestViewOnly ? 'View Only' : 'Guest'}</span>
             </span>
           )}
 
@@ -2030,8 +2106,42 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         </div>
 
         <div className="ag-agg-viewer-controls">
-          {/* Dedicated Multi-Monitor Switcher List (Desktop AND Mobile) */}
-          {session.displays.length > 0 && (
+          {/* Owner Control / View-Only (Second-Monitor) Mode Toggle */}
+          {!session.isGuestSession && (
+            <button
+              type="button"
+              className={`ag-agg-ctrl-btn ag-agg-viewonly-btn${isLocalViewOnly ? ' active' : ''}`}
+              aria-pressed={isLocalViewOnly}
+              onClick={() => {
+                onPlaySound?.('click')
+                const nextViewOnly = !isLocalViewOnly
+                if (nextViewOnly) {
+                  setTextBoxOpen(false)
+                  setOpenMenu((cur) => (cur === 'combos' || cur === 'clipboard' ? null : cur))
+                }
+                aggregate.setSessionViewOnly(nextViewOnly)
+              }}
+              title={
+                isLocalViewOnly
+                  ? 'View Only active (mouse & keyboard paused) — click to resume Control'
+                  : 'Switch to View Only (distraction-free second monitor mode)'
+              }
+              aria-label={
+                isLocalViewOnly ? 'View Only mode active — resume control' : 'Switch to View Only mode'
+              }
+            >
+              {isLocalViewOnly ? (
+                <Eye size={14} aria-hidden="true" />
+              ) : (
+                <MousePointer2 size={14} aria-hidden="true" />
+              )}
+              <span className="ag-agg-ctrl-label">{isLocalViewOnly ? 'View Only' : 'Control'}</span>
+            </button>
+          )}
+
+          {/* Dedicated Multi-Monitor Switcher List + Virtual Extended Display Controls (Desktop AND Mobile) */}
+          {(session.displays.length > 0 ||
+            (session.supportsVirtualDisplay && !session.isGuestSession)) && (
             <div className="ag-agg-popover-anchor">
               <button
                 type="button"
@@ -2051,55 +2161,136 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 <span className="ag-agg-displays-badge tabular">
                   {session.displays.length > 1
                     ? `${session.activeDisplayIndex + 1}/${session.displays.length}`
-                    : '1'}
+                    : String(Math.max(1, session.displays.length))}
                 </span>
               </button>
-              {openMenu === 'displays' && (
-                <div
-                  className="ag-agg-popover ag-agg-popover-right ag-agg-displays-pop"
-                  role="menu"
-                  aria-label="Displays and monitors"
-                >
-                  <div className="ag-agg-popover-title">
-                    <Monitor size={13} aria-hidden="true" />
-                    <span>Displays / Monitors</span>
-                  </div>
-                  <div className="ag-agg-displays-list">
-                    {session.displays.map((d, idx) => {
-                      const isSelected = idx === session.activeDisplayIndex
-                      return (
-                        <button
-                          key={`${d.id}-${idx}`}
-                          type="button"
-                          role="menuitem"
-                          aria-current={isSelected ? 'true' : undefined}
-                          className={`ag-agg-display-item${isSelected ? ' active' : ''}`}
-                          onClick={() => {
-                            onPlaySound?.('click')
-                            aggregate.selectDisplay(idx)
-                            setOpenMenu(null)
-                          }}
-                        >
-                          <span className="ag-agg-display-item-main">
-                            <span className="ag-agg-display-item-top">
-                              <strong className="truncate">
-                                {idx + 1}. {d.name || `Display ${idx + 1}`}
-                              </strong>
-                              {d.isPrimary && <span className="ag-agg-primary-pill">Primary</span>}
-                            </span>
-                            <span className="ag-agg-display-item-res tabular">
-                              {d.width}×{d.height}
-                            </span>
-                          </span>
-                          {isSelected && (
-                            <Check size={14} className="ag-agg-display-check" aria-hidden="true" />
+              {openMenu === 'displays' && (() => {
+                const matchScreenSpec = computeMatchThisScreenSpec()
+                return (
+                  <div
+                    className="ag-agg-popover ag-agg-popover-right ag-agg-displays-pop"
+                    role="menu"
+                    aria-label="Displays and monitors"
+                  >
+                    <div className="ag-agg-popover-title">
+                      <Monitor size={13} aria-hidden="true" />
+                      <span>Displays / Monitors</span>
+                    </div>
+                    <div className="ag-agg-displays-list">
+                      {session.displays.map((d, idx) => {
+                        const isSelected = idx === session.activeDisplayIndex
+                        const showRemove = Boolean(d.isVirtual && !session.isGuestSession)
+                        return (
+                          <div
+                            key={`${d.id}-${idx}`}
+                            className={`ag-agg-display-row${isSelected ? ' active' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              aria-current={isSelected ? 'true' : undefined}
+                              className={`ag-agg-display-item${isSelected ? ' active' : ''}`}
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                aggregate.selectDisplay(idx)
+                                setOpenMenu(null)
+                              }}
+                            >
+                              <span className="ag-agg-display-item-main">
+                                <span className="ag-agg-display-item-top">
+                                  <strong className="truncate">
+                                    {idx + 1}. {d.name || `Display ${idx + 1}`}
+                                  </strong>
+                                  {d.isPrimary && <span className="ag-agg-primary-pill">Primary</span>}
+                                  {d.isVirtual && <span className="ag-agg-virtual-pill">Virtual</span>}
+                                </span>
+                                <span className="ag-agg-display-item-res tabular">
+                                  {d.width}×{d.height}
+                                </span>
+                              </span>
+                              {isSelected && (
+                                <Check
+                                  size={14}
+                                  className="ag-agg-display-check"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                            {showRemove && (
+                              <button
+                                type="button"
+                                className="ag-agg-display-remove-btn"
+                                disabled={Boolean(session.virtualDisplayBusy)}
+                                onClick={() => {
+                                  onPlaySound?.('click')
+                                  aggregate.removeVirtualDisplay(idx)
+                                }}
+                                aria-label="Remove virtual display"
+                                title="Remove virtual display"
+                              >
+                                <Trash2 size={12} aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+
+                    {session.supportsVirtualDisplay && !session.isGuestSession && (
+                      <div className="ag-agg-vdisp-section">
+                        <div className="ag-agg-vdisp-head">
+                          {session.virtualDisplayBusy ? (
+                            <RefreshCw size={11} className="ag-spin" aria-hidden="true" />
+                          ) : (
+                            <PlusSquare size={11} aria-hidden="true" />
                           )}
-                        </button>
-                      )
-                    })}
+                          <span>
+                            {session.virtualDisplayBusy
+                              ? 'Updating Extended Display…'
+                              : '+ Create Extended Display'}
+                          </span>
+                        </div>
+                        <div className="ag-agg-vdisp-presets">
+                          <button
+                            type="button"
+                            className="ag-agg-vdisp-preset-btn"
+                            disabled={Boolean(session.virtualDisplayBusy)}
+                            onClick={() => {
+                              onPlaySound?.('click')
+                              aggregate.createVirtualDisplay(matchScreenSpec)
+                            }}
+                          >
+                            <strong>Match This Screen</strong>
+                            <span className="tabular">
+                              {matchScreenSpec.width}×{matchScreenSpec.height}
+                            </span>
+                          </button>
+                          {VIRTUAL_DISPLAY_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              className="ag-agg-vdisp-preset-btn"
+                              disabled={Boolean(session.virtualDisplayBusy)}
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                aggregate.createVirtualDisplay({
+                                  width: preset.width,
+                                  height: preset.height,
+                                  name: preset.name,
+                                  hiDpi: preset.hiDpi,
+                                })
+                              }}
+                            >
+                              <strong className="tabular">{preset.label}</strong>
+                              <span>{preset.hint}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              )}
+                )
+              })()}
             </div>
           )}
 
@@ -3440,6 +3631,15 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     void aggregate.connectToHost(hostPubkey, chosen)
   }
 
+  const handleConnectSecondMonitor = (hostPubkey: string) => {
+    onPlaySound?.('click')
+    const matchScreenSpec = computeMatchThisScreenSpec()
+    void aggregate.connectToHost(hostPubkey, undefined, {
+      viewOnly: true,
+      createVirtualDisplay: matchScreenSpec,
+    })
+  }
+
   const handleCopyHostNpub = async (host: AggregateHostDevice) => {
     const ok = await copyTextSafe(host.hostNpub)
     if (ok) {
@@ -4275,6 +4475,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                 <option key={`${d.id}-${idx}`} value={idx}>
                                   {idx + 1}. {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
                                   {d.isPrimary ? ' · Primary' : ''}
+                                  {d.isVirtual ? ' · Virtual' : ''}
                                 </option>
                               ))}
                             </select>
@@ -4312,6 +4513,20 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                   : 'Offline'}
                             </span>
                           </button>
+
+                          {host.online && !host.isLocalMachine && host.supportsVirtualDisplay && (
+                            <button
+                              type="button"
+                              className="ag-agg-btn sm ag-agg-second-mon-btn"
+                              disabled={host.busy}
+                              onClick={() => handleConnectSecondMonitor(host.hostPubkey)}
+                              title={`Create a wireless extended monitor matched to this screen for ${displayName} (View Only)`}
+                              aria-label={`Use as 2nd Monitor for ${displayName}`}
+                            >
+                              <PlusSquare size={13} aria-hidden="true" />
+                              <span>2nd Monitor</span>
+                            </button>
+                          )}
 
                           <button
                             type="button"

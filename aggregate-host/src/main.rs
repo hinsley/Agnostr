@@ -6,21 +6,24 @@ mod nostr_signal;
 mod rtc;
 mod service;
 mod updater;
+mod virtual_display;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::capture::list_display_infos;
+use crate::capture::{list_display_infos, list_display_infos_tagged, list_displays_tagged};
 use crate::config::{default_config_path, HostConfig};
 use crate::crypto::{compute_pair_proof, nip44_conversation_key};
 use crate::nostr_signal::{now_unix_ms, NostrSignalPool, SignalPayload};
 use crate::rtc::{ActiveRtcSession, OfferParams};
+use crate::virtual_display::VirtualDisplayManager;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -217,12 +220,15 @@ fn current_os_name() -> &'static str {
     }
 }
 
-fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
+fn build_presence_payload(
+    cfg: &HostConfig,
+    busy: bool,
+    virtual_displays: &Arc<StdMutex<VirtualDisplayManager>>,
+) -> SignalPayload {
     let pair_proof = cfg
         .pair_token
         .as_deref()
         .map(|token| compute_pair_proof(token, &cfg.host_pubkey));
-    #[allow(unused_mut)]
     let mut capabilities = vec![
         "video".to_string(),
         "input".to_string(),
@@ -231,6 +237,9 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
         "remote-update".to_string(),
         "guest-invite".to_string(),
     ];
+    if virtual_display::is_supported() {
+        capabilities.push("virtual-display".to_string());
+    }
     #[cfg(target_os = "macos")]
     {
         let (screen_ok, ax_ok) = service::check_os_permissions();
@@ -241,6 +250,10 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
             capabilities.push("accessibility-missing".to_string());
         }
     }
+    let vdisp_snap = virtual_displays
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot();
     SignalPayload::Presence {
         v: 1,
         device_id: cfg.device_id.clone(),
@@ -248,7 +261,7 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
         os: current_os_name().to_string(),
         arch: std::env::consts::ARCH.to_string(),
         version: VERSION.to_string(),
-        displays: list_display_infos(),
+        displays: list_display_infos_tagged(Some(&vdisp_snap)),
         capabilities,
         busy,
         pair_proof,
@@ -256,8 +269,13 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
     }
 }
 
-fn publish_presence(pool: &NostrSignalPool, cfg: &HostConfig, busy: bool) {
-    let payload = build_presence_payload(cfg, busy);
+fn publish_presence(
+    pool: &NostrSignalPool,
+    cfg: &HostConfig,
+    busy: bool,
+    virtual_displays: &Arc<StdMutex<VirtualDisplayManager>>,
+) {
+    let payload = build_presence_payload(cfg, busy, virtual_displays);
     let extra_tags = vec![vec!["d".to_string(), cfg.device_id.clone()]];
     if let Err(err) = pool.publish_payload(&payload, extra_tags) {
         warn!(error = %err, "Failed to publish Aggregate presence");
@@ -272,6 +290,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
         host_npub = %cfg.host_npub().unwrap_or_else(|_| cfg.host_pubkey.clone()),
         owner_npub = %cfg.owner_npub().unwrap_or_else(|_| cfg.owner_pubkey.clone()),
         relays = cfg.relays.len(),
+        virtual_display_supported = virtual_display::is_supported(),
         "Starting Agnostr Aggregate host daemon"
     );
 
@@ -283,9 +302,13 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
         conversation_key,
     );
 
+    let virtual_displays = Arc::new(StdMutex::new(VirtualDisplayManager::default()));
+    let (displays_changed_tx, mut displays_changed_rx) =
+        tokio::sync::mpsc::unbounded_channel::<()>();
+
     // Give relays a brief moment to complete WebSocket handshake before first presence
     tokio::time::sleep(Duration::from_millis(800)).await;
-    publish_presence(&pool, &cfg, false);
+    publish_presence(&pool, &cfg, false, &virtual_displays);
 
     let mut presence_tick = tokio::time::interval(Duration::from_secs(25));
     presence_tick.tick().await;
@@ -299,6 +322,9 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                 info!("Received shutdown signal, closing Aggregate host");
                 break;
             }
+            Some(()) = displays_changed_rx.recv() => {
+                publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
+            }
             _ = presence_tick.tick() => {
                 service::write_daemon_permission_status(cfg_path);
                 guest_invites.prune_expired(now_unix_ms());
@@ -309,7 +335,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         active_session = None;
                     }
                 }
-                publish_presence(&pool, &cfg, active_session.is_some());
+                publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
             }
             incoming = inbound_rx.recv() => {
                 let Some(inbound) = incoming else { break };
@@ -319,7 +345,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             continue;
                         }
                         let busy = active_session.as_ref().map(|s| s.is_alive()).unwrap_or(false);
-                        publish_presence(&pool, &cfg, busy);
+                        publish_presence(&pool, &cfg, busy, &virtual_displays);
                     }
                     SignalPayload::CreateGuestInvite {
                         invite_id,
@@ -384,7 +410,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                         );
                                         prev_guest.notify_guest_ended_once("ended");
                                         prev_guest.close().await;
-                                        publish_presence(&pool, &cfg, false);
+                                        publish_presence(&pool, &cfg, false, &virtual_displays);
                                     }
                                 }
                                 info!(
@@ -446,7 +472,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                 sess.close().await;
                                 active_session = None;
                                 terminated_active = true;
-                                publish_presence(&pool, &cfg, false);
+                                publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
                         if !terminated_active {
@@ -475,6 +501,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                         max_bitrate_kbps,
                         invite_id,
                         invite_secret,
+                        create_virtual_display,
                         ..
                     } => {
                         service::write_daemon_permission_status(cfg_path);
@@ -484,6 +511,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                 display_index,
                                 max_fps,
                                 max_bitrate_kbps,
+                                create_virtual = create_virtual_display.is_some(),
                                 "Accepted verified owner connect-offer"
                             );
                             (false, None)
@@ -523,6 +551,71 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             }
                         };
 
+                        let mut effective_display_index = display_index;
+                        if inbound.is_owner {
+                            if let Some(spec) = create_virtual_display {
+                                let mgr = Arc::clone(&virtual_displays);
+                                let created = tokio::task::spawn_blocking(move || {
+                                    let mut guard =
+                                        mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                    let res = guard.create(
+                                        spec.width,
+                                        spec.height,
+                                        spec.name.as_deref(),
+                                        spec.hi_dpi.unwrap_or(false),
+                                    );
+                                    let snap = guard.snapshot();
+                                    let all = list_displays_tagged(Some(&snap));
+                                    (res, all)
+                                })
+                                .await;
+
+                                match created {
+                                    Ok((Ok(handle), all)) => {
+                                        effective_display_index = all
+                                            .iter()
+                                            .position(|d| {
+                                                (handle.native_id != 0
+                                                    && d.native_id == handle.native_id)
+                                                    || d.info
+                                                        .name
+                                                        .eq_ignore_ascii_case(&handle.name)
+                                            })
+                                            .or_else(|| {
+                                                all.iter()
+                                                    .rposition(|d| d.info.is_virtual == Some(true))
+                                            })
+                                            .unwrap_or(display_index);
+                                        info!(
+                                            session_id = %session_id,
+                                            display_index = effective_display_index,
+                                            "Starting owner session directly on newly created virtual extended display"
+                                        );
+                                    }
+                                    Ok((Err(err), all)) => {
+                                        warn!(
+                                            session_id = %session_id,
+                                            error = %err,
+                                            "Failed to create requested virtual display on connect-offer; using fallback display"
+                                        );
+                                        if let Some(existing_vdisp_idx) = all
+                                            .iter()
+                                            .rposition(|d| d.info.is_virtual == Some(true))
+                                        {
+                                            effective_display_index = existing_vdisp_idx;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            session_id = %session_id,
+                                            error = %err,
+                                            "Virtual display creation task failed on connect-offer"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         if let Some(prev) = active_session.take() {
                             if !prev.peer_pubkey.eq_ignore_ascii_case(&inbound.sender_pubkey) {
                                 let _ = pool.publish_payload_to(
@@ -545,7 +638,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             peer_pubkey: inbound.sender_pubkey.clone(),
                             offer_sdp: sdp,
                             client_nonce,
-                            display_index,
+                            display_index: effective_display_index,
                             max_fps,
                             max_bitrate_kbps,
                             conversation_key: inbound.conversation_key,
@@ -553,6 +646,8 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             signal_pool: pool.clone(),
                             view_only,
                             guest_invite_id: claimed_invite_id.clone(),
+                            virtual_displays: Arc::clone(&virtual_displays),
+                            displays_changed_tx: displays_changed_tx.clone(),
                         })
                         .await
                         {
@@ -571,7 +666,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                     );
                                 }
                                 active_session = Some(sess);
-                                publish_presence(&pool, &cfg, true);
+                                publish_presence(&pool, &cfg, true, &virtual_displays);
                             }
                             Err(err) => {
                                 warn!(session_id = %session_id, error = %err, "Failed to establish WebRTC session");
@@ -598,7 +693,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                         vec![],
                                     );
                                 }
-                                publish_presence(&pool, &cfg, false);
+                                publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
                     }
@@ -639,7 +734,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                                 sess.notify_guest_ended_once("ended");
                                 sess.close().await;
                                 active_session = None;
-                                publish_presence(&pool, &cfg, false);
+                                publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
                     }
@@ -725,6 +820,10 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
         sess.notify_guest_ended_once("ended");
         sess.close().await;
     }
+    virtual_displays
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_all();
     Ok(())
 }
 
@@ -831,6 +930,9 @@ async fn main() -> Result<()> {
                         bundle.display(),
                         if bundle.exists() { "present" } else { "not installed" }
                     );
+                }
+                if let Some(signing) = service::macos_bundle_signing_summary() {
+                    println!("  Signing:     {signing}");
                 }
                 if let Some(live) = service::read_live_daemon_permission_status(&cfg_path) {
                     println!(

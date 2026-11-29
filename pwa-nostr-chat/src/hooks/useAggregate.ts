@@ -17,6 +17,7 @@ import type {
   AggregateSessionStats,
   AggregateSettingsPatch,
   AggregateSyncedSettings,
+  AggregateVirtualDisplaySpec,
 } from '../types/aggregate.ts'
 import type { TurnServerConfig } from '../types/calls.ts'
 import type { ToastLevel } from '../types/protocol.ts'
@@ -36,6 +37,7 @@ import {
   AGGREGATE_REMOTE_UPDATE_CAPABILITY,
   AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY,
   AGGREGATE_SIGNAL_TAG,
+  AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY,
   buildAggregateSignalTemplate,
   buildAuthorizedHostsSyncTemplate,
   buildGuestInviteUrl,
@@ -66,6 +68,7 @@ import {
   parseAuthorizedHostsSyncEvent,
   parseGuestInviteFromUrlOrHash,
   sanitizeRemovedHosts,
+  sanitizeVirtualDisplaySpec,
   saveCachedAggregateSyncState,
   verifyPairingProof,
   type AggregateControlMessage,
@@ -142,6 +145,7 @@ interface ActiveRtcRuntime {
   pingIntervalTimer: number | null
   keyframeFollowUpTimer: number | null
   keyframeNudgeCount: number
+  virtualDisplayBusyTimer: number | null
   pointerThrottleTimer: number | null
   queuedPointerMove: { x: number; y: number } | null
   lastPointerSentAt: number
@@ -281,6 +285,7 @@ function makeDefaultHostDevice(
     updateAvailable: Boolean(version && isNewerHostVersion(version, latestHostVersion)),
     supportsRemoteUpdate: capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
     supportsGuestInvite: capabilities.includes(AGGREGATE_GUEST_INVITE_CAPABILITY),
+    supportsVirtualDisplay: capabilities.includes(AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY),
     screenRecordingMissing: capabilities.includes(AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY),
     accessibilityMissing: capabilities.includes(AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY),
     updateState,
@@ -513,6 +518,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (rt.statsIntervalTimer !== null) window.clearInterval(rt.statsIntervalTimer)
       if (rt.pingIntervalTimer !== null) window.clearInterval(rt.pingIntervalTimer)
       if (rt.keyframeFollowUpTimer !== null) window.clearTimeout(rt.keyframeFollowUpTimer)
+      if (rt.virtualDisplayBusyTimer !== null) window.clearTimeout(rt.virtualDisplayBusyTimer)
       if (rt.pointerThrottleTimer !== null) window.clearTimeout(rt.pointerThrottleTimer)
       if (rt.guestEoseTimer !== null) {
         window.clearTimeout(rt.guestEoseTimer)
@@ -688,11 +694,27 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           break
         }
         case 'displays': {
-          if (msg.displays.length === 0) break
+          if (rt.virtualDisplayBusyTimer !== null) {
+            window.clearTimeout(rt.virtualDisplayBusyTimer)
+            rt.virtualDisplayBusyTimer = null
+          }
+          if (msg.displays.length === 0) {
+            setActiveSession((prev) =>
+              prev && prev.sessionId === rt.sessionId
+                ? { ...prev, virtualDisplayBusy: false }
+                : prev
+            )
+            break
+          }
           const safeIdx = Math.max(0, Math.min(msg.displays.length - 1, msg.activeIndex))
           setActiveSession((prev) =>
             prev && prev.sessionId === rt.sessionId
-              ? { ...prev, displays: msg.displays, activeDisplayIndex: safeIdx }
+              ? {
+                  ...prev,
+                  displays: msg.displays,
+                  activeDisplayIndex: safeIdx,
+                  virtualDisplayBusy: false,
+                }
               : prev
           )
           setLivePresenceByPk((prev) => {
@@ -705,6 +727,19 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             livePresenceRef.current = next
             return next
           })
+          break
+        }
+        case 'vdisp-error': {
+          if (rt.virtualDisplayBusyTimer !== null) {
+            window.clearTimeout(rt.virtualDisplayBusyTimer)
+            rt.virtualDisplayBusyTimer = null
+          }
+          setActiveSession((prev) =>
+            prev && prev.sessionId === rt.sessionId
+              ? { ...prev, virtualDisplayBusy: false }
+              : prev
+          )
+          pushToastRef.current?.('error', 'Extended display unavailable', msg.message)
           break
         }
         case 'cb': {
@@ -1385,6 +1420,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       qualityPreset: AggregateQualityPreset
       isGuestSession?: boolean
       viewOnly?: boolean
+      localViewOnly?: boolean
+      supportsVirtualDisplay?: boolean
+      createVirtualDisplay?: AggregateVirtualDisplaySpec
       screenRecordingMissing?: boolean
       accessibilityMissing?: boolean
       inviteId?: string
@@ -1403,6 +1441,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         qualityPreset,
         isGuestSession = false,
         viewOnly = false,
+        localViewOnly = false,
+        supportsVirtualDisplay = false,
+        createVirtualDisplay,
         screenRecordingMissing = false,
         accessibilityMissing = false,
         inviteId,
@@ -1475,6 +1516,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         ...(hostOs ? { hostOs } : {}),
         isGuestSession,
         viewOnly,
+        localViewOnly,
+        supportsVirtualDisplay,
+        virtualDisplayBusy: Boolean(createVirtualDisplay),
         screenRecordingMissing,
         accessibilityMissing,
         phase: 'signaling',
@@ -1521,6 +1565,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         pingIntervalTimer: null,
         keyframeFollowUpTimer: null,
         keyframeNudgeCount: 0,
+        virtualDisplayBusyTimer: null,
         pointerThrottleTimer: null,
         queuedPointerMove: null,
         lastPointerSentAt: 0,
@@ -1896,6 +1941,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             maxBitrateKbps,
             ...(inviteId ? { inviteId } : {}),
             ...(inviteSecret ? { inviteSecret } : {}),
+            ...(createVirtualDisplay ? { createVirtualDisplay } : {}),
             ts: Date.now(),
           },
           undefined,
@@ -1954,7 +2000,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   )
 
   const connectToHost = useCallback(
-    async (hostPubkey: string, displayIndex?: number): Promise<void> => {
+    async (
+      hostPubkey: string,
+      displayIndex?: number,
+      opts?: { viewOnly?: boolean; createVirtualDisplay?: AggregateVirtualDisplaySpec }
+    ): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
       if (!isHex64(pk)) return
 
@@ -1984,6 +2034,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           : 0
       const qualityPreset: AggregateQualityPreset =
         settingsRef.current.preferredQualityByHost[pk] ?? settingsRef.current.defaultQuality
+      const cleanVirtualSpec = opts?.createVirtualDisplay
+        ? sanitizeVirtualDisplaySpec(opts.createVirtualDisplay) ?? undefined
+        : undefined
 
       await startRemoteSession({
         hostPubkey: pk,
@@ -1994,6 +2047,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         qualityPreset,
         isGuestSession: false,
         viewOnly: false,
+        localViewOnly: Boolean(opts?.viewOnly),
+        supportsVirtualDisplay: capabilities.includes(AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY),
+        ...(cleanVirtualSpec ? { createVirtualDisplay: cleanVirtualSpec } : {}),
         screenRecordingMissing: capabilities.includes(AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY),
         accessibilityMissing: capabilities.includes(AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY),
       })
@@ -2487,7 +2543,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           return next
         })
 
-        // Refresh active session display list & TCC warning flags if connected to this host
+        // Refresh active session display list & TCC/capability flags if connected to this host
         if (activeSessionRef.current?.hostPubkey === senderPubkey) {
           const nextScreenMissing = payload.capabilities.includes(
             AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY
@@ -2495,11 +2551,15 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           const nextAxMissing = payload.capabilities.includes(
             AGGREGATE_ACCESSIBILITY_MISSING_CAPABILITY
           )
+          const nextSupportsVdisp = payload.capabilities.includes(
+            AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY
+          )
           setActiveSession((prev) =>
             prev && prev.hostPubkey === senderPubkey
               ? {
                   ...prev,
                   hostOs: payload.os,
+                  supportsVirtualDisplay: nextSupportsVdisp,
                   screenRecordingMissing: nextScreenMissing,
                   accessibilityMissing: nextAxMissing,
                   ...(payload.displays.length > 0 ? { displays: payload.displays } : {}),
@@ -2801,6 +2861,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
               phase: rt.controlDc?.readyState === 'open' ? 'connected' : 'connecting',
               activeDisplayIndex: activeIdx >= 0 ? activeIdx : prev.activeDisplayIndex,
               displays: mergedDisplays,
+              virtualDisplayBusy: false,
               stats: {
                 ...prev.stats,
                 codec: payload.codec,
@@ -2918,6 +2979,65 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [sendEncryptedMessage, setHostPreferredDisplay]
   )
 
+  const setSessionViewOnly = useCallback((viewOnly: boolean) => {
+    setActiveSession((prev) => {
+      if (!prev) return prev
+      // Cannot unlock a host-enforced guest view-only session
+      if (prev.viewOnly && !viewOnly) return prev
+      return { ...prev, localViewOnly: Boolean(viewOnly) }
+    })
+  }, [])
+
+  const armVirtualDisplayBusyTimeout = useCallback((rt: ActiveRtcRuntime) => {
+    if (rt.virtualDisplayBusyTimer !== null) {
+      window.clearTimeout(rt.virtualDisplayBusyTimer)
+    }
+    rt.virtualDisplayBusyTimer = window.setTimeout(() => {
+      rt.virtualDisplayBusyTimer = null
+      if (rt.closed || rtcRef.current !== rt) return
+      setActiveSession((prev) =>
+        prev && prev.sessionId === rt.sessionId ? { ...prev, virtualDisplayBusy: false } : prev
+      )
+    }, 12_000)
+  }, [])
+
+  const createVirtualDisplay = useCallback(
+    (spec: AggregateVirtualDisplaySpec) => {
+      const curSession = activeSessionRef.current
+      const rt = rtcRef.current
+      if (!curSession || curSession.isGuestSession || !rt || rt.closed || !rt.aesKey) return
+      const clean = sanitizeVirtualDisplaySpec(spec)
+      if (!clean) return
+      setActiveSession((prev) =>
+        prev && prev.sessionId === rt.sessionId ? { ...prev, virtualDisplayBusy: true } : prev
+      )
+      armVirtualDisplayBusyTimeout(rt)
+      sendEncryptedMessage({ t: 'vdisp-create', ...clean }, 'control')
+    },
+    [armVirtualDisplayBusyTimeout, sendEncryptedMessage]
+  )
+
+  const removeVirtualDisplay = useCallback(
+    (displayIndex?: number) => {
+      const curSession = activeSessionRef.current
+      const rt = rtcRef.current
+      if (!curSession || curSession.isGuestSession || !rt || rt.closed || !rt.aesKey) return
+      const cleanIdx =
+        typeof displayIndex === 'number' && Number.isFinite(displayIndex)
+          ? Math.max(0, Math.min(15, Math.trunc(displayIndex)))
+          : undefined
+      setActiveSession((prev) =>
+        prev && prev.sessionId === rt.sessionId ? { ...prev, virtualDisplayBusy: true } : prev
+      )
+      armVirtualDisplayBusyTimeout(rt)
+      sendEncryptedMessage(
+        { t: 'vdisp-remove', ...(cleanIdx !== undefined ? { index: cleanIdx } : {}) },
+        'control'
+      )
+    },
+    [armVirtualDisplayBusyTimeout, sendEncryptedMessage]
+  )
+
   const setQualityPreset = useCallback(
     (preset: AggregateQualityPreset) => {
       const { maxFps, maxBitrateKbps } = getQualityParams(preset)
@@ -2964,7 +3084,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendPointerMove = useCallback(
     (xNorm: number, yNorm: number) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       const rt = rtcRef.current
       if (!rt || rt.closed || !rt.aesKey) return
       const x = clamp01(xNorm)
@@ -2983,7 +3103,14 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (rt.pointerThrottleTimer === null) {
         rt.pointerThrottleTimer = window.setTimeout(() => {
           rt.pointerThrottleTimer = null
-          if (rt.closed || !rt.queuedPointerMove || activeSessionRef.current?.viewOnly) return
+          if (
+            rt.closed ||
+            !rt.queuedPointerMove ||
+            activeSessionRef.current?.viewOnly ||
+            activeSessionRef.current?.localViewOnly
+          ) {
+            return
+          }
           const next = rt.queuedPointerMove
           rt.queuedPointerMove = null
           rt.lastPointerSentAt = performance.now()
@@ -2996,7 +3123,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendPointerButton = useCallback(
     (type: 'down' | 'up', button: 0 | 1 | 2, xNorm: number, yNorm: number) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       sendEncryptedMessage(
         {
           t: type === 'down' ? 'md' : 'mu',
@@ -3012,7 +3139,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendWheel = useCallback(
     (dx: number, dy: number) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       if (!Number.isFinite(dx) && !Number.isFinite(dy)) return
       sendEncryptedMessage(
         {
@@ -3038,7 +3165,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         meta?: boolean
       }
     ) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       sendEncryptedMessage(
         {
           t: type === 'down' ? 'kd' : 'ku',
@@ -3057,7 +3184,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendText = useCallback(
     (text: string) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       if (typeof text !== 'string' || text.length === 0) return
       const safe = text.slice(0, AGGREGATE_MAX_TEXT_INPUT_LEN)
       if (!safe) return
@@ -3068,7 +3195,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendCombo = useCallback(
     (name: AggregateComboName) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       sendEncryptedMessage({ t: 'combo', name }, 'control')
     },
     [sendEncryptedMessage]
@@ -3076,7 +3203,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const sendClipboard = useCallback(
     (text: string) => {
-      if (activeSessionRef.current?.viewOnly) return
+      if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
       if (typeof text !== 'string' || text.length === 0) return
       sendEncryptedMessage(
         { t: 'cb', text: text.slice(0, AGGREGATE_MAX_CLIPBOARD_LEN) },
@@ -3637,6 +3764,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         ),
         supportsRemoteUpdate: live.capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
         supportsGuestInvite: live.capabilities.includes(AGGREGATE_GUEST_INVITE_CAPABILITY),
+        supportsVirtualDisplay: live.capabilities.includes(AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY),
         screenRecordingMissing: live.capabilities.includes(
           AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY
         ),
@@ -3715,6 +3843,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       connectToHost,
       disconnectSession,
       selectDisplay,
+      setSessionViewOnly,
+      createVirtualDisplay,
+      removeVirtualDisplay,
       setQualityPreset,
       sendPointerMove,
       sendPointerButton,
@@ -3772,6 +3903,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       connectToHost,
       disconnectSession,
       selectDisplay,
+      setSessionViewOnly,
+      createVirtualDisplay,
+      removeVirtualDisplay,
       setQualityPreset,
       sendPointerMove,
       sendPointerButton,

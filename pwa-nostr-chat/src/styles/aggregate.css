@@ -994,6 +994,19 @@
   height: 32px;
 }
 
+.ag-agg-second-mon-btn {
+  height: 32px;
+  flex-shrink: 0;
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-default));
+  background-color: var(--accent-soft);
+}
+
+.ag-agg-second-mon-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
 .ag-agg-share-link-btn {
   height: 32px;
   flex-shrink: 0;
@@ -1632,7 +1645,17 @@
   max-width: 150px;
 }
 
-/* Dedicated Multi-Monitor Switcher + Android Nav Group + Viewer Permission Banner */
+/* Dedicated Multi-Monitor Switcher + View-Only Toggle + Virtual Extended Display Controls */
+.ag-agg-viewonly-btn.active {
+  background-color: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.56);
+  color: #fde68a;
+}
+
+.ag-agg-viewonly-btn.active:hover {
+  background-color: rgba(245, 158, 11, 0.34);
+}
+
 .ag-agg-displays-btn {
   padding: 0 0.52rem;
 }
@@ -1656,8 +1679,8 @@
 }
 
 .ag-agg-displays-pop {
-  width: min(296px, calc(100vw - 16px));
-  max-height: min(340px, calc(var(--ag-vvh, 100dvh) - 108px));
+  width: min(306px, calc(100vw - 16px));
+  max-height: min(440px, calc(var(--ag-vvh, 100dvh) - 96px));
   overflow-y: auto;
 }
 
@@ -1667,7 +1690,16 @@
   gap: 0.28rem;
 }
 
+.ag-agg-display-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.28rem;
+  min-width: 0;
+}
+
 .ag-agg-display-item {
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   display: flex;
   align-items: center;
@@ -1734,9 +1766,119 @@
   flex-shrink: 0;
 }
 
+.ag-agg-virtual-pill {
+  padding: 0.04rem 0.38rem;
+  border-radius: var(--radius-full);
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #93c5fd;
+  background-color: rgba(59, 130, 246, 0.2);
+  border: 1px solid rgba(96, 165, 250, 0.38);
+  flex-shrink: 0;
+}
+
 .ag-agg-display-check {
   color: var(--accent);
   flex-shrink: 0;
+}
+
+.ag-agg-display-remove-btn {
+  flex: 0 0 auto;
+  width: 30px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fca5a5;
+  background-color: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.28);
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.ag-agg-display-remove-btn:hover:not(:disabled) {
+  background-color: rgba(220, 38, 38, 0.85);
+  border-color: #ef4444;
+  color: #ffffff;
+}
+
+.ag-agg-display-remove-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ag-agg-vdisp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.ag-agg-vdisp-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34rem;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #cbd5e1;
+}
+
+.ag-agg-vdisp-head svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ag-agg-vdisp-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.3rem;
+}
+
+.ag-agg-vdisp-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.08rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: rgba(255, 255, 255, 0.06);
+  color: #f8fafc;
+  text-align: left;
+  min-width: 0;
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+
+.ag-agg-vdisp-preset-btn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.06));
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+.ag-agg-vdisp-preset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ag-agg-vdisp-preset-btn strong {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: #f8fafc;
+  line-height: 1.25;
+}
+
+.ag-agg-vdisp-preset-btn span {
+  font-size: 10.5px;
+  color: #94a3b8;
+  line-height: 1.2;
 }
 
 .ag-agg-android-nav-group {
@@ -2311,6 +2453,11 @@
   background-color: #fffbeb;
   border-color: #f59e0b;
   color: #78350f;
+}
+
+[data-theme='daylight'] .ag-agg-second-mon-btn {
+  background-color: color-mix(in srgb, var(--accent) 10%, #ffffff);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-default));
 }
 
 /* 6. Mobile Responsive (<= 640px — 390px zero horizontal overflow) */

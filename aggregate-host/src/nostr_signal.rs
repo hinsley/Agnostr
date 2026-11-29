@@ -28,6 +28,19 @@ pub struct DisplayInfo {
     pub width: u32,
     pub height: u32,
     pub is_primary: bool,
+    #[serde(rename = "isVirtual", default, skip_serializing_if = "Option::is_none")]
+    pub is_virtual: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VirtualDisplaySpec {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "hiDpi", default, skip_serializing_if = "Option::is_none")]
+    pub hi_dpi: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +91,12 @@ pub enum SignalPayload {
         invite_id: Option<String>,
         #[serde(rename = "inviteSecret", default, skip_serializing_if = "Option::is_none")]
         invite_secret: Option<String>,
+        #[serde(
+            rename = "createVirtualDisplay",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        create_virtual_display: Option<VirtualDisplaySpec>,
         ts: u64,
     },
     #[serde(rename = "connect-answer")]
@@ -671,5 +690,21 @@ mod tests {
             invite_id: "id".to_string(),
             ts: 0,
         }));
+
+        let vdisp_offer_json = r#"{"v":1,"type":"connect-offer","sessionId":"s2","sdp":"v=0","clientNonce":"abcd","createVirtualDisplay":{"width":1920,"height":1200,"name":"Tablet 2nd","hiDpi":true},"ts":1732840000010}"#;
+        let vdisp_offer: SignalPayload = serde_json::from_str(vdisp_offer_json).unwrap();
+        match vdisp_offer {
+            SignalPayload::ConnectOffer {
+                create_virtual_display,
+                ..
+            } => {
+                let spec = create_virtual_display.expect("createVirtualDisplay should parse");
+                assert_eq!(spec.width, 1920);
+                assert_eq!(spec.height, 1200);
+                assert_eq!(spec.name.as_deref(), Some("Tablet 2nd"));
+                assert_eq!(spec.hi_dpi, Some(true));
+            }
+            other => panic!("Unexpected variant: {other:?}"),
+        }
     }
 }

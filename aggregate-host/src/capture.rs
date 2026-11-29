@@ -7,6 +7,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::nostr_signal::DisplayInfo;
+use crate::virtual_display::VirtualDisplaySnapshot;
 
 #[cfg(target_os = "macos")]
 static SCREEN_CAPTURE_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -267,6 +268,10 @@ mod macos_cg {
 }
 
 pub fn list_displays() -> Vec<DisplayBounds> {
+    list_displays_tagged(None)
+}
+
+pub fn list_displays_tagged(virtual_snapshot: Option<&VirtualDisplaySnapshot>) -> Vec<DisplayBounds> {
     match xcap::Monitor::all() {
         Ok(monitors) if !monitors.is_empty() => {
             let raw: Vec<DisplayBounds> = monitors
@@ -285,6 +290,9 @@ pub fn list_displays() -> Vec<DisplayBounds> {
                     } else {
                         raw_name
                     };
+                    let is_virtual = virtual_snapshot
+                        .filter(|snap| snap.matches(native_id, &name))
+                        .map(|_| true);
                     DisplayBounds {
                         info: DisplayInfo {
                             id: idx,
@@ -292,6 +300,7 @@ pub fn list_displays() -> Vec<DisplayBounds> {
                             width,
                             height,
                             is_primary,
+                            is_virtual,
                         },
                         x,
                         y,
@@ -308,6 +317,7 @@ pub fn list_displays() -> Vec<DisplayBounds> {
                 width: 1280,
                 height: 720,
                 is_primary: true,
+                is_virtual: None,
             },
             x: 0,
             y: 0,
@@ -318,6 +328,15 @@ pub fn list_displays() -> Vec<DisplayBounds> {
 
 pub fn list_display_infos() -> Vec<DisplayInfo> {
     list_displays().into_iter().map(|d| d.info).collect()
+}
+
+pub fn list_display_infos_tagged(
+    virtual_snapshot: Option<&VirtualDisplaySnapshot>,
+) -> Vec<DisplayInfo> {
+    list_displays_tagged(virtual_snapshot)
+        .into_iter()
+        .map(|d| d.info)
+        .collect()
 }
 
 pub fn max_width_for_bitrate(bitrate_kbps: u32) -> u32 {
@@ -553,6 +572,7 @@ mod tests {
                     width: 1920,
                     height: 1080,
                     is_primary: false,
+                    is_virtual: Some(true),
                 },
                 x: 2560,
                 y: 0,
@@ -565,6 +585,7 @@ mod tests {
                     width: 1920,
                     height: 1080,
                     is_primary: false,
+                    is_virtual: None,
                 },
                 x: -1920,
                 y: 0,
@@ -577,6 +598,7 @@ mod tests {
                     width: 2560,
                     height: 1600,
                     is_primary: true,
+                    is_virtual: None,
                 },
                 x: 0,
                 y: 0,

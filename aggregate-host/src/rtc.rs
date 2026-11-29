@@ -34,7 +34,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use crate::capture::{
-    capture_display_rgba, encode_frame_jpeg, list_display_infos, list_displays,
+    capture_display_rgba, encode_frame_jpeg, list_display_infos_tagged, list_displays_tagged,
     max_width_for_bitrate,
 };
 #[cfg(feature = "h264")]
@@ -46,6 +46,7 @@ use crate::input::{ControlMsg, InputController};
 use crate::nostr_signal::{
     now_unix_ms, IceCandidateWire, NostrSignalPool, SignalPayload,
 };
+use crate::virtual_display::VirtualDisplayManager;
 
 pub struct ActiveRtcSession {
     pub session_id: String,
@@ -72,6 +73,8 @@ pub struct OfferParams {
     pub signal_pool: NostrSignalPool,
     pub view_only: bool,
     pub guest_invite_id: Option<String>,
+    pub virtual_displays: Arc<std::sync::Mutex<VirtualDisplayManager>>,
+    pub displays_changed_tx: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 async fn send_encrypted_control_msg(
@@ -126,13 +129,21 @@ fn publish_guest_status_once(
 
 impl ActiveRtcSession {
     pub async fn accept_offer(params: OfferParams) -> Result<Self> {
-        let displays = list_displays();
+        let initial_snap = params
+            .virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        let displays = list_displays_tagged(Some(&initial_snap));
         let initial_idx = params.display_index.min(displays.len().saturating_sub(1));
         let initial_bounds = displays[initial_idx].clone();
         let all_display_infos = displays.iter().map(|d| d.info.clone()).collect::<Vec<_>>();
         let peer_pubkey = params.peer_pubkey.clone();
         let guest_invite_id = params.guest_invite_id.clone();
+        let is_guest = guest_invite_id.is_some();
         let view_only = params.view_only;
+        let virtual_displays = Arc::clone(&params.virtual_displays);
+        let displays_changed_tx = params.displays_changed_tx.clone();
 
         let host_nonce = generate_random_hex(16);
         let cipher = Arc::new(SessionCipher::derive(
@@ -416,6 +427,8 @@ impl ActiveRtcSession {
             let kf_ref = Arc::clone(&force_keyframe);
             let control_slot = Arc::clone(&control_dc);
             let tx_seq_ref = Arc::clone(&tx_seq);
+            let vdisp_dc = Arc::clone(&virtual_displays);
+            let displays_changed_dc = displays_changed_tx.clone();
 
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let label = dc.label().to_string();
@@ -427,6 +440,8 @@ impl ActiveRtcSession {
                 let kf_msg = Arc::clone(&kf_ref);
                 let control_slot_inner = Arc::clone(&control_slot);
                 let tx_seq_msg = Arc::clone(&tx_seq_ref);
+                let vdisp_msg = Arc::clone(&vdisp_dc);
+                let displays_changed_msg = displays_changed_dc.clone();
 
                 Box::pin(async move {
                     if label != "aggregate-control" && label != "aggregate-pointer" {
@@ -446,8 +461,12 @@ impl ActiveRtcSession {
                             == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
                             && !initial_sent.swap(true, Ordering::SeqCst)
                         {
+                            let snap = vdisp_msg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot();
                             let disp_msg = ControlMsg::Displays {
-                                displays: list_display_infos(),
+                                displays: list_display_infos_tagged(Some(&snap)),
                                 active_index: display_msg.load(Ordering::Relaxed),
                             };
                             send_encrypted_control_msg(&dc, &cipher_msg, &tx_seq_msg, &disp_msg)
@@ -457,17 +476,23 @@ impl ActiveRtcSession {
                             let cipher_open = Arc::clone(&cipher_msg);
                             let tx_seq_open = Arc::clone(&tx_seq_msg);
                             let display_open = Arc::clone(&display_msg);
+                            let vdisp_open = Arc::clone(&vdisp_msg);
                             let sent_flag = Arc::clone(&initial_sent);
                             dc.on_open(Box::new(move || {
                                 let dc_open = Arc::clone(&dc_open);
                                 let cipher_open = Arc::clone(&cipher_open);
                                 let tx_seq_open = Arc::clone(&tx_seq_open);
                                 let display_open = Arc::clone(&display_open);
+                                let vdisp_open = Arc::clone(&vdisp_open);
                                 let sent_flag = Arc::clone(&sent_flag);
                                 Box::pin(async move {
                                     if !sent_flag.swap(true, Ordering::SeqCst) {
+                                        let snap = vdisp_open
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .snapshot();
                                         let disp_msg = ControlMsg::Displays {
-                                            displays: list_display_infos(),
+                                            displays: list_display_infos_tagged(Some(&snap)),
                                             active_index: display_open.load(Ordering::Relaxed),
                                         };
                                         send_encrypted_control_msg(
@@ -496,6 +521,8 @@ impl ActiveRtcSession {
                         let last_seq_in = Arc::clone(&last_seq);
                         let dc_out = Arc::clone(&dc_reply);
                         let tx_seq_in = Arc::clone(&tx_seq_msg);
+                        let vdisp_in = Arc::clone(&vdisp_msg);
+                        let displays_changed_in = displays_changed_msg.clone();
 
                         Box::pin(async move {
                             let Ok((seq, plain)) =
@@ -537,7 +564,11 @@ impl ActiveRtcSession {
                                     }
                                 }
                                 ControlMsg::Ds { index } => {
-                                    let all = list_displays();
+                                    let snap = vdisp_in
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .snapshot();
+                                    let all = list_displays_tagged(Some(&snap));
                                     let clamped = index.min(all.len().saturating_sub(1));
                                     display_in.store(clamped, Ordering::SeqCst);
                                     if let Some(b) = all.get(clamped) {
@@ -556,6 +587,182 @@ impl ActiveRtcSession {
                                             &disp_msg,
                                         )
                                         .await;
+                                    }
+                                }
+                                ControlMsg::VdispCreate {
+                                    width,
+                                    height,
+                                    name,
+                                    hi_dpi,
+                                } => {
+                                    if is_guest || !is_control {
+                                        debug!("Ignored vdisp-create from guest or non-control channel");
+                                        return;
+                                    }
+                                    let mgr = Arc::clone(&vdisp_in);
+                                    let create_res = tokio::task::spawn_blocking(move || {
+                                        let mut guard =
+                                            mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                        let handle = guard.create(
+                                            width,
+                                            height,
+                                            name.as_deref(),
+                                            hi_dpi.unwrap_or(false),
+                                        )?;
+                                        let snap = guard.snapshot();
+                                        let all = list_displays_tagged(Some(&snap));
+                                        Ok::<_, anyhow::Error>((handle, all))
+                                    })
+                                    .await;
+
+                                    match create_res {
+                                        Ok(Ok((handle, all))) => {
+                                            let new_idx = all
+                                                .iter()
+                                                .position(|d| {
+                                                    (handle.native_id != 0
+                                                        && d.native_id == handle.native_id)
+                                                        || d.info
+                                                            .name
+                                                            .eq_ignore_ascii_case(&handle.name)
+                                                })
+                                                .or_else(|| {
+                                                    all.iter()
+                                                        .rposition(|d| d.info.is_virtual == Some(true))
+                                                })
+                                                .unwrap_or_else(|| all.len().saturating_sub(1));
+                                            display_in.store(new_idx, Ordering::SeqCst);
+                                            if let Some(b) = all.get(new_idx) {
+                                                input_in.update_display(b.clone());
+                                            }
+                                            kf_in.store(true, Ordering::SeqCst);
+                                            let _ = displays_changed_in.send(());
+                                            let disp_msg = ControlMsg::Displays {
+                                                displays: all
+                                                    .iter()
+                                                    .map(|d| d.info.clone())
+                                                    .collect(),
+                                                active_index: new_idx,
+                                            };
+                                            send_encrypted_control_msg(
+                                                &dc_out,
+                                                &cipher_in,
+                                                &tx_seq_in,
+                                                &disp_msg,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            warn!(error = %err, "Failed to create virtual extended display");
+                                            let err_msg = ControlMsg::VdispError {
+                                                message: err.to_string(),
+                                            };
+                                            send_encrypted_control_msg(
+                                                &dc_out,
+                                                &cipher_in,
+                                                &tx_seq_in,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, "Virtual display create task failed");
+                                            let err_msg = ControlMsg::VdispError {
+                                                message: "Virtual display task failed".to_string(),
+                                            };
+                                            send_encrypted_control_msg(
+                                                &dc_out,
+                                                &cipher_in,
+                                                &tx_seq_in,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                ControlMsg::VdispRemove { index } => {
+                                    if is_guest || !is_control {
+                                        debug!("Ignored vdisp-remove from guest or non-control channel");
+                                        return;
+                                    }
+                                    let target_idx =
+                                        index.unwrap_or_else(|| display_in.load(Ordering::Relaxed));
+                                    let mgr = Arc::clone(&vdisp_in);
+                                    let remove_res = tokio::task::spawn_blocking(move || {
+                                        let mut guard =
+                                            mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                        let snap = guard.snapshot();
+                                        let current = list_displays_tagged(Some(&snap));
+                                        let target = current.get(target_idx).ok_or_else(|| {
+                                            anyhow!("Display index {target_idx} not found")
+                                        })?;
+                                        let removed = guard.remove_by_native_id(target.native_id)
+                                            || guard.remove_by_name(&target.info.name);
+                                        if !removed {
+                                            return Err(anyhow!(
+                                                "Display '{}' is not a virtual extended display",
+                                                target.info.name
+                                            ));
+                                        }
+                                        // Allow OS display server to settle after teardown
+                                        std::thread::sleep(Duration::from_millis(150));
+                                        let next_snap = guard.snapshot();
+                                        Ok::<_, anyhow::Error>(list_displays_tagged(Some(
+                                            &next_snap,
+                                        )))
+                                    })
+                                    .await;
+
+                                    match remove_res {
+                                        Ok(Ok(all)) => {
+                                            display_in.store(0, Ordering::SeqCst);
+                                            if let Some(primary) = all.first() {
+                                                input_in.update_display(primary.clone());
+                                            }
+                                            kf_in.store(true, Ordering::SeqCst);
+                                            let _ = displays_changed_in.send(());
+                                            let disp_msg = ControlMsg::Displays {
+                                                displays: all
+                                                    .iter()
+                                                    .map(|d| d.info.clone())
+                                                    .collect(),
+                                                active_index: 0,
+                                            };
+                                            send_encrypted_control_msg(
+                                                &dc_out,
+                                                &cipher_in,
+                                                &tx_seq_in,
+                                                &disp_msg,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            warn!(error = %err, "Failed to remove virtual extended display");
+                                            let err_msg = ControlMsg::VdispError {
+                                                message: err.to_string(),
+                                            };
+                                            send_encrypted_control_msg(
+                                                &dc_out,
+                                                &cipher_in,
+                                                &tx_seq_in,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, "Virtual display remove task failed");
+                                            let err_msg = ControlMsg::VdispError {
+                                                message: "Virtual display removal task failed"
+                                                    .to_string(),
+                                            };
+                                            send_encrypted_control_msg(
+                                                &dc_out,
+                                                &cipher_in,
+                                                &tx_seq_in,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                        }
                                     }
                                 }
                                 ControlMsg::Q { fps, bitrate_kbps } => {
@@ -1153,6 +1360,15 @@ mod tests {
         }));
         assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::Cb {
             text: "secret".into(),
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::VdispCreate {
+            width: 1920,
+            height: 1080,
+            name: None,
+            hi_dpi: None,
+        }));
+        assert!(!is_control_msg_allowed_in_view_only(&ControlMsg::VdispRemove {
+            index: Some(1),
         }));
     }
 }

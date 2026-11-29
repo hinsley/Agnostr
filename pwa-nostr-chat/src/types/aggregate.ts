@@ -45,6 +45,14 @@ export interface AggregateDisplayInfo {
   width: number
   height: number
   isPrimary: boolean
+  isVirtual?: boolean
+}
+
+export interface AggregateVirtualDisplaySpec {
+  width: number
+  height: number
+  name?: string
+  hiDpi?: boolean
 }
 
 export interface AggregateHostDevice {
@@ -65,6 +73,7 @@ export interface AggregateHostDevice {
   updateAvailable: boolean
   supportsRemoteUpdate: boolean
   supportsGuestInvite: boolean
+  supportsVirtualDisplay: boolean
   screenRecordingMissing: boolean
   accessibilityMissing: boolean
   updateState: AggregateHostUpdateState | null
@@ -98,6 +107,9 @@ export interface AggregateActiveSession {
   hostOs?: AggregateOs
   isGuestSession?: boolean
   viewOnly?: boolean
+  localViewOnly?: boolean
+  supportsVirtualDisplay?: boolean
+  virtualDisplayBusy?: boolean
   screenRecordingMissing?: boolean
   accessibilityMissing?: boolean
   phase: AggregateConnectionPhase
@@ -238,9 +250,16 @@ export interface AggregateEngine {
   updateAllOutdatedHosts: () => Promise<void>
   clearHostUpdateError: (hostPubkey: string) => void
   getManualUpdateCommand: (os: AggregateOs) => string
-  connectToHost: (hostPubkey: string, displayIndex?: number) => Promise<void>
+  connectToHost: (
+    hostPubkey: string,
+    displayIndex?: number,
+    opts?: { viewOnly?: boolean; createVirtualDisplay?: AggregateVirtualDisplaySpec }
+  ) => Promise<void>
   disconnectSession: (reason?: string) => void
   selectDisplay: (index: number) => void
+  setSessionViewOnly: (viewOnly: boolean) => void
+  createVirtualDisplay: (spec: AggregateVirtualDisplaySpec) => void
+  removeVirtualDisplay: (displayIndex?: number) => void
   setQualityPreset: (preset: AggregateQualityPreset) => void
   sendPointerMove: (xNorm: number, yNorm: number) => void
   sendPointerButton: (

@@ -63,6 +63,22 @@ pub enum ControlMsg {
         #[serde(rename = "activeIndex")]
         active_index: usize,
     },
+    #[serde(rename = "vdisp-create")]
+    VdispCreate {
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(rename = "hiDpi", default, skip_serializing_if = "Option::is_none")]
+        hi_dpi: Option<bool>,
+    },
+    #[serde(rename = "vdisp-remove")]
+    VdispRemove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    #[serde(rename = "vdisp-error")]
+    VdispError { message: String },
     #[serde(rename = "q")]
     Q {
         fps: u32,
@@ -1531,13 +1547,15 @@ mod tests {
                     width: 2560,
                     height: 1600,
                     is_primary: true,
+                    is_virtual: None,
                 },
                 DisplayInfo {
                     id: 1,
-                    name: "External".to_string(),
+                    name: "Aggregate Display".to_string(),
                     width: 1920,
                     height: 1080,
                     is_primary: false,
+                    is_virtual: Some(true),
                 },
             ],
             active_index: 1,
@@ -1546,6 +1564,41 @@ mod tests {
         assert_eq!(encoded["t"], "displays");
         assert_eq!(encoded["activeIndex"], 1);
         assert_eq!(encoded["displays"].as_array().unwrap().len(), 2);
+        assert!(encoded["displays"][0].get("isVirtual").is_none());
+        assert_eq!(encoded["displays"][1]["isVirtual"], true);
+
+        let create_msg: ControlMsg = serde_json::from_str(
+            r#"{"t":"vdisp-create","width":1920,"height":1200,"name":"iPad","hiDpi":true}"#,
+        )
+        .unwrap();
+        match create_msg {
+            ControlMsg::VdispCreate {
+                width,
+                height,
+                name,
+                hi_dpi,
+            } => {
+                assert_eq!(width, 1920);
+                assert_eq!(height, 1200);
+                assert_eq!(name.as_deref(), Some("iPad"));
+                assert_eq!(hi_dpi, Some(true));
+            }
+            other => panic!("Unexpected variant: {other:?}"),
+        }
+
+        let remove_msg: ControlMsg =
+            serde_json::from_str(r#"{"t":"vdisp-remove","index":1}"#).unwrap();
+        match remove_msg {
+            ControlMsg::VdispRemove { index } => assert_eq!(index, Some(1)),
+            other => panic!("Unexpected variant: {other:?}"),
+        }
+
+        let err_val = serde_json::to_value(ControlMsg::VdispError {
+            message: "limit reached".to_string(),
+        })
+        .unwrap();
+        assert_eq!(err_val["t"], "vdisp-error");
+        assert_eq!(err_val["message"], "limit reached");
     }
 
     #[test]

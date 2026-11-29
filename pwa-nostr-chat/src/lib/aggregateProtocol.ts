@@ -11,17 +11,21 @@ import type {
   AggregateScaleMode,
   AggregateSyncedSettings,
   AggregateTouchMode,
+  AggregateVirtualDisplaySpec,
 } from '../types/aggregate.ts'
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
 
 /** Latest aggregate-host daemon version bundled with this client */
-export const LATEST_AGGREGATE_HOST_VERSION = '0.2.4'
+export const LATEST_AGGREGATE_HOST_VERSION = '0.2.5'
 
 /** Capability advertised by aggregate-host v0.2.0+ when encrypted remote self-update is supported */
 export const AGGREGATE_REMOTE_UPDATE_CAPABILITY = 'remote-update'
 
 /** Capability advertised by hosts that support single-use E2EE guest invite links */
 export const AGGREGATE_GUEST_INVITE_CAPABILITY = 'guest-invite'
+
+/** Capability advertised by hosts whose OS supports creating extended virtual displays */
+export const AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY = 'virtual-display'
 
 /** Capability flag advertised by macOS hosts when Screen Recording TCC permission is missing */
 export const AGGREGATE_SCREEN_RECORDING_MISSING_CAPABILITY = 'screen-recording-missing'
@@ -129,6 +133,7 @@ export interface AggregateConnectOfferPayload {
   maxBitrateKbps: number
   inviteId?: string
   inviteSecret?: string
+  createVirtualDisplay?: AggregateVirtualDisplaySpec
   ts: number
 }
 
@@ -251,6 +256,9 @@ export type AggregateControlMessage =
   | { t: 'cb'; text: string }
   | { t: 'ds'; index: number }
   | { t: 'displays'; displays: AggregateDisplayInfo[]; activeIndex: number }
+  | { t: 'vdisp-create'; width: number; height: number; name?: string; hiDpi?: boolean }
+  | { t: 'vdisp-remove'; index?: number }
+  | { t: 'vdisp-error'; message: string }
   | { t: 'q'; fps: number; bitrateKbps: number }
   | { t: 'ping' | 'pong'; ts: number }
   | { t: 'frame'; w: number; h: number; mime: 'image/jpeg'; b64: string; ts: number }
@@ -774,6 +782,35 @@ async function decryptNip44WithMaterial(
   }
 }
 
+function clampEvenDimension(value: number, min: number, max: number): number {
+  const clamped = Math.max(min, Math.min(max, Math.trunc(value)))
+  return clamped % 2 === 0 ? clamped : clamped - 1
+}
+
+export function sanitizeVirtualDisplaySpec(raw: unknown): AggregateVirtualDisplaySpec | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (
+    typeof r.width !== 'number' ||
+    !Number.isFinite(r.width) ||
+    typeof r.height !== 'number' ||
+    !Number.isFinite(r.height)
+  ) {
+    return null
+  }
+  const width = clampEvenDimension(r.width, 640, 3840)
+  const height = clampEvenDimension(r.height, 480, 2160)
+  const name =
+    typeof r.name === 'string' && r.name.trim() ? r.name.trim().slice(0, 40) : undefined
+  const hiDpi = typeof r.hiDpi === 'boolean' ? r.hiDpi : undefined
+  return {
+    width,
+    height,
+    ...(name ? { name } : {}),
+    ...(hiDpi !== undefined ? { hiDpi } : {}),
+  }
+}
+
 function sanitizeDisplayInfo(raw: unknown, fallbackIndex: number): AggregateDisplayInfo | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
@@ -791,7 +828,15 @@ function sanitizeDisplayInfo(raw: unknown, fallbackIndex: number): AggregateDisp
       ? r.name.trim().slice(0, 64)
       : `Display ${fallbackIndex + 1}`
   const isPrimary = Boolean(r.isPrimary)
-  return { id, name, width, height, isPrimary }
+  const isVirtual = r.isVirtual === true
+  return {
+    id,
+    name,
+    width,
+    height,
+    isPrimary,
+    ...(isVirtual ? { isVirtual: true } : {}),
+  }
 }
 
 function sanitizeDisplays(raw: unknown): AggregateDisplayInfo[] {
@@ -880,6 +925,22 @@ function parseControlMessage(raw: unknown): AggregateControlMessage | null {
           ? Math.max(0, Math.min(15, Math.trunc(r.activeIndex)))
           : 0
       return { t: 'displays', displays, activeIndex }
+    }
+    case 'vdisp-create': {
+      const spec = sanitizeVirtualDisplaySpec(r)
+      if (!spec) return null
+      return { t: 'vdisp-create', ...spec }
+    }
+    case 'vdisp-remove': {
+      const index =
+        typeof r.index === 'number' && Number.isFinite(r.index)
+          ? Math.max(0, Math.min(15, Math.trunc(r.index)))
+          : undefined
+      return { t: 'vdisp-remove', ...(index !== undefined ? { index } : {}) }
+    }
+    case 'vdisp-error': {
+      if (typeof r.message !== 'string' || !r.message.trim()) return null
+      return { t: 'vdisp-error', message: r.message.trim().slice(0, 240) }
     }
     case 'q':
       if (typeof r.fps !== 'number' || typeof r.bitrateKbps !== 'number') return null
@@ -994,6 +1055,9 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
         typeof r.inviteSecret === 'string' && isHex64(r.inviteSecret)
           ? r.inviteSecret.trim().toLowerCase()
           : undefined
+      const createVirtualDisplay = r.createVirtualDisplay
+        ? sanitizeVirtualDisplaySpec(r.createVirtualDisplay) ?? undefined
+        : undefined
       return {
         v: 1,
         type: 'connect-offer',
@@ -1014,6 +1078,7 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
             : 3500,
         ...(inviteId ? { inviteId } : {}),
         ...(inviteSecret ? { inviteSecret } : {}),
+        ...(createVirtualDisplay ? { createVirtualDisplay } : {}),
         ts,
       }
     }
@@ -1771,7 +1836,8 @@ function sameDisplays(
       a[i].name !== b[i].name ||
       a[i].width !== b[i].width ||
       a[i].height !== b[i].height ||
-      a[i].isPrimary !== b[i].isPrimary
+      a[i].isPrimary !== b[i].isPrimary ||
+      Boolean(a[i].isVirtual) !== Boolean(b[i].isVirtual)
     ) {
       return false
     }

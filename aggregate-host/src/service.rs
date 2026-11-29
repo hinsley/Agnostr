@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const MACOS_LABEL: &str = "com.agnostr.aggregate-host";
 
 #[cfg(target_os = "macos")]
@@ -16,6 +16,15 @@ const MACOS_APP_BUNDLE_NAME: &str = "Aggregate Host.app";
 
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_EXEC_NAME: &str = "aggregate-host";
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LOCAL_SIGNER_CN: &str = "Agnostr Aggregate Host Local Signer";
+
+#[cfg(target_os = "macos")]
+const MACOS_CODESIGN_IDENTITY_ENV: &str = "AGGREGATE_CODESIGN_IDENTITY";
+
+#[cfg(target_os = "macos")]
+const MACOS_CODESIGN_IDENTITY_FILE: &str = "codesign-identity.txt";
 
 #[cfg(target_os = "linux")]
 const LINUX_UNIT: &str = "aggregate-host.service";
@@ -32,11 +41,16 @@ pub fn print_os_permission_hint() {
         "macos" => {
             println!("\nmacOS Permissions (Aggregate Host.app):");
             println!("  App bundle: ~/Applications/Aggregate Host.app");
+            #[cfg(target_os = "macos")]
+            if let Some(signing) = macos_bundle_signing_summary() {
+                println!("  Signing:    {signing}");
+            }
             println!("  1. System Settings -> Privacy & Security -> Screen & System Audio Recording -> enable Aggregate Host");
             println!("     (If not listed yet, click '+' and select ~/Applications/Aggregate Host.app)");
             println!("  2. System Settings -> Privacy & Security -> Accessibility -> enable Aggregate Host");
             println!("  3. Run `aggregate-host request-permissions` anytime to re-trigger macOS prompts,");
             println!("     then run `aggregate-host restart-service` once to restart with your new permissions.");
+            println!("  4. Aggregate Host.app uses a stable certificate-pinned signature so permissions persist across updates.");
         }
         "linux" => {
             println!("\nLinux Desktop Notes:");
@@ -357,6 +371,491 @@ fn bundle_source_stamp_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn codesign_identity_pin_path() -> Option<PathBuf> {
+    crate::config::default_config_dir()
+        .ok()
+        .map(|d| d.join(MACOS_CODESIGN_IDENTITY_FILE))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_sha1_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_openssl_sha1_fingerprint(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let Some((_, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let compact: String = rhs
+            .chars()
+            .filter(|c| !matches!(c, ':' | ' ' | '\t' | '\r' | '\n'))
+            .collect();
+        if let Some(sha1) = normalize_sha1_hex(&compact) {
+            return Some(sha1);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_security_find_identity_entries(stdout: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let Some((idx_str, rest)) = line.split_once(')') else {
+            continue;
+        };
+        if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let Some(hash_token) = parts.next() else {
+            continue;
+        };
+        let Some(sha1) = normalize_sha1_hex(hash_token) else {
+            continue;
+        };
+        let after_hash = parts.next().unwrap_or("").trim_start();
+        let Some(after_open_quote) = after_hash.strip_prefix('"') else {
+            continue;
+        };
+        let Some((name, trailing)) = after_open_quote.split_once('"') else {
+            continue;
+        };
+        // Skip explicitly expired or revoked signing identities.
+        if trailing.contains("CSSMERR_TP_CERT_EXPIRED")
+            || trailing.contains("CSSMERR_TP_CERT_REVOKED")
+        {
+            continue;
+        }
+        if !entries.iter().any(|(existing, _)| existing == &sha1) {
+            entries.push((sha1, name.to_string()));
+        }
+    }
+    entries
+}
+
+/// Parses `security find-identity` output and returns the preferred 40-hex uppercase SHA-1
+/// certificate fingerprint in strict priority order:
+/// 1. `"Developer ID Application:"`
+/// 2. `"Apple Development:"`
+/// 3. `"Agnostr Aggregate Host Local Signer"`
+#[cfg(any(target_os = "macos", test))]
+fn parse_security_find_identity(stdout: &str) -> Option<String> {
+    let entries = parse_security_find_identity_entries(stdout);
+    let mut best: Option<(u8, String)> = None;
+    for (sha1, name) in entries {
+        let priority = if name.starts_with("Developer ID Application:") {
+            0
+        } else if name.starts_with("Apple Development:") {
+            1
+        } else if name == MACOS_LOCAL_SIGNER_CN {
+            2
+        } else {
+            continue;
+        };
+        if best.as_ref().map(|(p, _)| priority < *p).unwrap_or(true) {
+            best = Some((priority, sha1));
+        }
+    }
+    best.map(|(_, sha1)| sha1)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_security_find_certificate_sha1s(stdout: &str) -> Vec<String> {
+    let mut hashes = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let Some((prefix, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !prefix.trim().eq_ignore_ascii_case("SHA-1 hash") {
+            continue;
+        }
+        if let Some(sha1) = normalize_sha1_hex(value) {
+            if !hashes.iter().any(|existing| existing == &sha1) {
+                hashes.push(sha1);
+            }
+        }
+    }
+    hashes
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_stable_designated_requirement(sha1_hex: &str) -> String {
+    let sha1_lower = sha1_hex.trim().to_ascii_lowercase();
+    format!("=designated => identifier \"{MACOS_LABEL}\" and certificate leaf = H\"{sha1_lower}\"")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn designated_requirement_is_stable(codesign_dr_output: &str) -> bool {
+    let expected_ident = format!("identifier \"{MACOS_LABEL}\"");
+    codesign_dr_output.lines().map(str::trim).any(|line| {
+        line.starts_with("designated =>")
+            && line.contains(&expected_ident)
+            && line.contains("certificate leaf")
+            && !line.to_ascii_lowercase().contains("cdhash")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn run_security_stdout(args: &[&str]) -> Option<String> {
+    let out = Command::new("security").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_contains_identity_sha1(sha1: &str) -> bool {
+    if let Some(stdout) = run_security_stdout(&["find-identity", "-v", "-p", "codesigning"]) {
+        if parse_security_find_identity_entries(&stdout)
+            .iter()
+            .any(|(id, _)| id == sha1)
+        {
+            return true;
+        }
+    }
+    if let Some(stdout) = run_security_stdout(&["find-identity", "-p", "codesigning"]) {
+        if parse_security_find_identity_entries(&stdout)
+            .iter()
+            .any(|(id, _)| id == sha1)
+        {
+            return true;
+        }
+    }
+    if let Some(stdout) =
+        run_security_stdout(&["find-certificate", "-a", "-Z", "-c", MACOS_LOCAL_SIGNER_CN])
+    {
+        if parse_security_find_certificate_sha1s(&stdout)
+            .iter()
+            .any(|id| id == sha1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_identity_query_to_sha1(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if let Some(sha1) = normalize_sha1_hex(trimmed) {
+        return Some(sha1);
+    }
+    let query_lower = trimmed.to_ascii_lowercase();
+    for args in [
+        &["find-identity", "-v", "-p", "codesigning"][..],
+        &["find-identity", "-p", "codesigning"][..],
+    ] {
+        if let Some(stdout) = run_security_stdout(args) {
+            let entries = parse_security_find_identity_entries(&stdout);
+            if let Some((sha1, _)) = entries.iter().find(|(_, name)| name == trimmed) {
+                return Some(sha1.clone());
+            }
+            if let Some((sha1, _)) = entries
+                .iter()
+                .find(|(_, name)| name.to_ascii_lowercase().contains(&query_lower))
+            {
+                return Some(sha1.clone());
+            }
+        }
+    }
+    if let Some(stdout) = run_security_stdout(&["find-certificate", "-a", "-Z", "-c", trimmed]) {
+        if let Some(sha1) = parse_security_find_certificate_sha1s(&stdout).into_iter().next() {
+            return Some(sha1);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn save_pinned_codesign_identity(sha1: &str) {
+    let Some(path) = codesign_identity_pin_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, format!("{sha1}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_login_keychain_path() -> Option<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        let keychains = home.join("Library").join("Keychains");
+        let db = keychains.join("login.keychain-db");
+        if db.exists() {
+            return Some(db);
+        }
+        let legacy = keychains.join("login.keychain");
+        if legacy.exists() {
+            return Some(legacy);
+        }
+    }
+    let stdout = run_security_stdout(&["default-keychain", "-d", "user"])?;
+    let path_str = stdout.trim().trim_matches('"').trim();
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct TempDirGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn create_and_import_local_macos_codesign_identity() -> Result<String> {
+    use rand::RngCore;
+    use std::os::unix::fs::DirBuilderExt;
+    use zeroize::Zeroizing;
+
+    let login_keychain = macos_login_keychain_path()
+        .ok_or_else(|| anyhow!("Unable to locate macOS login keychain"))?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "aggregate-host-codesign-{}-{nanos}",
+        std::process::id()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&temp_dir)
+        .with_context(|| format!("Failed to create temp dir {}", temp_dir.display()))?;
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let cnf_path = temp_dir.join("openssl.cnf");
+    let key_path = temp_dir.join("signer.key");
+    let crt_path = temp_dir.join("signer.crt");
+    let p12_path = temp_dir.join("signer.p12");
+
+    let openssl_cnf = format!(
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = v3_codesign\n\
+         prompt = no\n\
+         \n\
+         [dn]\n\
+         CN = {MACOS_LOCAL_SIGNER_CN}\n\
+         \n\
+         [v3_codesign]\n\
+         basicConstraints = CA:FALSE\n\
+         keyUsage = digitalSignature\n\
+         extendedKeyUsage = codeSigning\n"
+    );
+    std::fs::write(&cnf_path, openssl_cnf)
+        .context("Failed to write temporary OpenSSL config")?;
+
+    let req_out = Command::new("/usr/bin/openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "7300",
+            "-keyout",
+        ])
+        .arg(&key_path)
+        .arg("-out")
+        .arg(&crt_path)
+        .arg("-config")
+        .arg(&cnf_path)
+        .output()
+        .context("Failed to execute /usr/bin/openssl req")?;
+    if !req_out.status.success() {
+        return Err(anyhow!(
+            "openssl req failed: {}",
+            String::from_utf8_lossy(&req_out.stderr).trim()
+        ));
+    }
+
+    let fp_out = Command::new("/usr/bin/openssl")
+        .args(["x509", "-in"])
+        .arg(&crt_path)
+        .args(["-noout", "-fingerprint", "-sha1"])
+        .output()
+        .context("Failed to execute /usr/bin/openssl x509 -fingerprint")?;
+    if !fp_out.status.success() {
+        return Err(anyhow!(
+            "openssl x509 -fingerprint failed: {}",
+            String::from_utf8_lossy(&fp_out.stderr).trim()
+        ));
+    }
+    let sha1 = parse_openssl_sha1_fingerprint(&String::from_utf8_lossy(&fp_out.stdout))
+        .ok_or_else(|| anyhow!("Unable to parse SHA-1 fingerprint from openssl output"))?;
+
+    // macOS `security import` rejects empty PKCS#12 passphrases (`MAC verification failed`),
+    // so generate an ephemeral in-memory passphrase used only for this temporary `.p12`.
+    let mut pass_bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut pass_bytes);
+    let ephemeral_pass = Zeroizing::new(hex::encode(pass_bytes));
+
+    // Try `-legacy` first (required by OpenSSL 3.x for macOS Keychain PKCS#12 compatibility),
+    // then fall back to standard export for macOS LibreSSL which rejects `-legacy`.
+    let legacy_ok = Command::new("/usr/bin/openssl")
+        .args(["pkcs12", "-export", "-legacy", "-inkey"])
+        .arg(&key_path)
+        .arg("-in")
+        .arg(&crt_path)
+        .arg("-out")
+        .arg(&p12_path)
+        .args(["-passout", "env:AGGREGATE_P12_PASS"])
+        .env("AGGREGATE_P12_PASS", ephemeral_pass.as_str())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !legacy_ok {
+        let p12_out = Command::new("/usr/bin/openssl")
+            .args(["pkcs12", "-export", "-inkey"])
+            .arg(&key_path)
+            .arg("-in")
+            .arg(&crt_path)
+            .arg("-out")
+            .arg(&p12_path)
+            .args(["-passout", "env:AGGREGATE_P12_PASS"])
+            .env("AGGREGATE_P12_PASS", ephemeral_pass.as_str())
+            .output()
+            .context("Failed to execute /usr/bin/openssl pkcs12 -export")?;
+        if !p12_out.status.success() {
+            return Err(anyhow!(
+                "openssl pkcs12 -export failed: {}",
+                String::from_utf8_lossy(&p12_out.stderr).trim()
+            ));
+        }
+    }
+
+    let import_out = Command::new("security")
+        .arg("import")
+        .arg(&p12_path)
+        .arg("-k")
+        .arg(&login_keychain)
+        .args(["-P", ephemeral_pass.as_str(), "-T", "/usr/bin/codesign"])
+        .output()
+        .context("Failed to execute security import")?;
+    if !import_out.status.success() {
+        return Err(anyhow!(
+            "security import failed: {}",
+            String::from_utf8_lossy(&import_out.stderr).trim()
+        ));
+    }
+
+    Ok(sha1)
+}
+
+/// Resolves or creates a persistent macOS code signing identity (40-hex uppercase SHA-1) so
+/// `Aggregate Host.app` retains a stable certificate-pinned Designated Requirement across updates.
+#[cfg(target_os = "macos")]
+fn resolve_or_create_macos_codesign_identity() -> Option<String> {
+    // 1. Explicit environment override (`AGGREGATE_CODESIGN_IDENTITY`).
+    if let Ok(raw_override) = std::env::var(MACOS_CODESIGN_IDENTITY_ENV) {
+        let trimmed = raw_override.trim();
+        if !trimmed.is_empty() {
+            if trimmed == "-" {
+                tracing::info!(
+                    "{MACOS_CODESIGN_IDENTITY_ENV}=- requested ad-hoc signing; skipping certificate lookup"
+                );
+                return None;
+            }
+            if let Some(sha1) = resolve_identity_query_to_sha1(trimmed) {
+                return Some(sha1);
+            }
+            tracing::warn!(
+                value = %trimmed,
+                "{MACOS_CODESIGN_IDENTITY_ENV} did not match any keychain code signing identity; falling back to ad-hoc signing"
+            );
+            return None;
+        }
+    }
+
+    // 2. Pinned identity file (`~/Library/Application Support/agnostr/aggregate-host/codesign-identity.txt`).
+    if let Some(pin_path) = codesign_identity_pin_path() {
+        if let Ok(raw) = std::fs::read_to_string(&pin_path) {
+            if let Some(pinned_sha1) = normalize_sha1_hex(&raw) {
+                if keychain_contains_identity_sha1(&pinned_sha1) {
+                    return Some(pinned_sha1);
+                }
+                tracing::warn!(
+                    sha1 = %pinned_sha1,
+                    "Previously pinned macOS code signing identity is no longer in Keychain; selecting a replacement"
+                );
+            }
+        }
+    }
+
+    // 3. Existing valid code signing identity (Developer ID -> Apple Development -> Local Signer),
+    //    or existing local signer in the user's keychain.
+    let existing = run_security_stdout(&["find-identity", "-v", "-p", "codesigning"])
+        .and_then(|out| parse_security_find_identity(&out))
+        .or_else(|| {
+            run_security_stdout(&["find-identity", "-p", "codesigning"]).and_then(|out| {
+                parse_security_find_identity_entries(&out)
+                    .into_iter()
+                    .find(|(_, name)| name == MACOS_LOCAL_SIGNER_CN)
+                    .map(|(sha1, _)| sha1)
+            })
+        })
+        .or_else(|| {
+            run_security_stdout(&["find-certificate", "-a", "-Z", "-c", MACOS_LOCAL_SIGNER_CN])
+                .and_then(|out| {
+                    parse_security_find_certificate_sha1s(&out)
+                        .into_iter()
+                        .next()
+                })
+        });
+
+    if let Some(sha1) = existing {
+        save_pinned_codesign_identity(&sha1);
+        return Some(sha1);
+    }
+
+    // 4. Auto-create a persistent 20-year local self-signed code signing certificate once.
+    match create_and_import_local_macos_codesign_identity() {
+        Ok(sha1) => {
+            save_pinned_codesign_identity(&sha1);
+            tracing::info!(
+                sha1 = %sha1,
+                "Created persistent 20-year local macOS code signing identity ({MACOS_LOCAL_SIGNER_CN})"
+            );
+            Some(sha1)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Unable to create local macOS code signing identity; falling back to ad-hoc signing"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn codesign_bundle_is_valid(bundle_root: &Path) -> bool {
     Command::new("codesign")
         .args(["--verify", "--deep", "--strict"])
@@ -366,10 +865,121 @@ fn codesign_bundle_is_valid(bundle_root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Creates or updates `~/Applications/Aggregate Host.app` and ad-hoc signs it so macOS TCC
-/// displays "Aggregate Host" cleanly in Screen Recording and Accessibility System Settings.
-/// Idempotent: if the binary, Info.plist, and code signature are already up to date, skips
-/// copying and re-signing so the ad-hoc `cdhash` and existing macOS TCC grants remain intact.
+#[cfg(target_os = "macos")]
+fn codesign_bundle_designated_requirement(bundle_root: &Path) -> Option<String> {
+    let out = Command::new("codesign")
+        .args(["-d", "-r", "-"])
+        .arg(bundle_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Some(format!("{stdout}\n{stderr}"))
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_bundle_has_stable_requirement(bundle_root: &Path) -> bool {
+    codesign_bundle_designated_requirement(bundle_root)
+        .as_deref()
+        .map(designated_requirement_is_stable)
+        .unwrap_or(false)
+}
+
+/// Read-only summary of `~/Applications/Aggregate Host.app`'s macOS code signature stability,
+/// used by `aggregate-host status` and permission diagnostics.
+#[cfg(target_os = "macos")]
+pub fn macos_bundle_signing_summary() -> Option<String> {
+    let bundle_root = macos_app_bundle_path().ok()?;
+    if !bundle_root.exists() {
+        return None;
+    }
+    if !codesign_bundle_is_valid(&bundle_root) {
+        return Some(
+            "Unsigned or invalid signature (run `aggregate-host install-service` to repair)"
+                .to_string(),
+        );
+    }
+    if codesign_bundle_has_stable_requirement(&bundle_root) {
+        Some("Stable (certificate-pinned, persists across updates)".to_string())
+    } else {
+        Some(
+            "Ad-hoc (cdhash — run `aggregate-host install-service` to upgrade to stable signing)"
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sign_macos_app_bundle(bundle_root: &Path, identity_sha1: Option<&str>) -> bool {
+    if let Some(sha1) = identity_sha1 {
+        let stable_dr = build_stable_designated_requirement(sha1);
+        match Command::new("codesign")
+            .args([
+                "--force",
+                "--deep",
+                "--sign",
+                sha1,
+                "--identifier",
+                MACOS_LABEL,
+                "--requirements",
+                &stable_dr,
+            ])
+            .arg(bundle_root)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                tracing::info!(
+                    identity = %sha1,
+                    "Signed Aggregate Host.app with stable certificate-pinned Designated Requirement"
+                );
+                return true;
+            }
+            Ok(out) => {
+                tracing::warn!(
+                    identity = %sha1,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "Stable certificate codesign failed (e.g. locked keychain); falling back to ad-hoc signing"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "codesign unavailable; continuing without signature"
+                );
+                return false;
+            }
+        }
+    }
+
+    match Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(bundle_root)
+        .output()
+    {
+        Ok(out) if !out.status.success() => {
+            tracing::warn!(
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "codesign ad-hoc signing returned non-zero status; continuing"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "codesign unavailable; continuing without ad-hoc signature");
+            false
+        }
+        Ok(_) => true,
+    }
+}
+
+/// Creates or updates `~/Applications/Aggregate Host.app` and signs it with a stable
+/// certificate-pinned Designated Requirement (no `cdhash`) so macOS TCC Accessibility and
+/// Screen Recording grants persist across `aggregate-host` updates.
+/// Idempotent: if the binary, Info.plist, and stable code signature are already up to date
+/// (or if no stable signing identity is available and the existing signature is valid), skips
+/// copying and re-signing. Legacy ad-hoc bundles automatically upgrade once to stable signing.
 /// Returns the bundle root path (`~/Applications/Aggregate Host.app`).
 #[cfg(target_os = "macos")]
 pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
@@ -387,6 +997,7 @@ pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
         _ => source_exe == dest_exe,
     };
     let source_hash = file_sha256_hex(source_exe)?;
+    let mut cached_identity: Option<Option<String>> = None;
 
     if dest_exe.exists() && info_plist_path.exists() {
         let dest_hash = file_sha256_hex(&dest_exe).ok();
@@ -402,7 +1013,14 @@ pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
             == Some(plist_body.as_str());
 
         if binary_matches && plist_matches && codesign_bundle_is_valid(&bundle_root) {
-            return Ok(bundle_root);
+            if codesign_bundle_has_stable_requirement(&bundle_root) {
+                return Ok(bundle_root);
+            }
+            let identity = resolve_or_create_macos_codesign_identity();
+            if identity.is_none() {
+                return Ok(bundle_root);
+            }
+            cached_identity = Some(identity);
         }
     }
 
@@ -426,27 +1044,17 @@ pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
         format!("Failed to write bundle Info.plist {}", info_plist_path.display())
     })?;
 
-    match Command::new("codesign")
-        .args(["--force", "--deep", "--sign", "-"])
-        .arg(&bundle_root)
-        .output()
-    {
-        Ok(out) if !out.status.success() => {
-            tracing::warn!(
-                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                "codesign ad-hoc signing returned non-zero status; continuing"
-            );
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "codesign unavailable; continuing without ad-hoc signature");
-        }
-        Ok(_) => {
-            if let Some(stamp_path) = bundle_source_stamp_path() {
-                if let Some(parent) = stamp_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&stamp_path, &source_hash);
+    let signing_identity = match cached_identity {
+        Some(identity) => identity,
+        None => resolve_or_create_macos_codesign_identity(),
+    };
+
+    if sign_macos_app_bundle(&bundle_root, signing_identity.as_deref()) {
+        if let Some(stamp_path) = bundle_source_stamp_path() {
+            if let Some(parent) = stamp_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
+            let _ = std::fs::write(&stamp_path, &source_hash);
         }
     }
 
@@ -889,5 +1497,99 @@ mod tests {
         let live = read_live_daemon_permission_status(&cfg).expect("current pid should be alive");
         assert_eq!(live.pid, std::process::id());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_security_find_identity_prefers_dev_id_then_apple_dev_then_local_signer() {
+        let dev_id = "1111111111111111111111111111111111111111";
+        let apple_dev = "2222222222222222222222222222222222222222";
+        let local_signer = "3333333333333333333333333333333333333333";
+        let expired_dev = "4444444444444444444444444444444444444444";
+
+        let all_three = format!(
+            "  1) {local_signer} \"{MACOS_LOCAL_SIGNER_CN}\"\n\
+               2) {apple_dev} \"Apple Development: alice@example.com (TEAM123456)\"\n\
+               3) {dev_id} \"Developer ID Application: Alice Inc (TEAM123456)\"\n\
+               4) {expired_dev} \"Developer ID Application: Old (OLD123)\" (CSSMERR_TP_CERT_EXPIRED)\n\
+                  3 valid identities found\n"
+        );
+        assert_eq!(
+            parse_security_find_identity(&all_three).as_deref(),
+            Some(dev_id)
+        );
+
+        let apple_and_local = format!(
+            "  1) {local_signer} \"{MACOS_LOCAL_SIGNER_CN}\" (CSSMERR_TP_NOT_TRUSTED)\n\
+               2) {apple_dev} \"Apple Development: alice@example.com (TEAM123456)\"\n\
+               3) {expired_dev} \"Developer ID Application: Old (OLD123)\" (CSSMERR_TP_CERT_REVOKED)\n"
+        );
+        assert_eq!(
+            parse_security_find_identity(&apple_and_local).as_deref(),
+            Some(apple_dev)
+        );
+
+        let local_only = format!(
+            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Unrelated Cert\"\n\
+               2) {local_signer} \"{MACOS_LOCAL_SIGNER_CN}\" (CSSMERR_TP_NOT_TRUSTED)\n"
+        );
+        assert_eq!(
+            parse_security_find_identity(&local_only).as_deref(),
+            Some(local_signer)
+        );
+
+        let unrelated_only =
+            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Some Random Cert\"\n";
+        assert_eq!(parse_security_find_identity(unrelated_only), None);
+    }
+
+    #[test]
+    fn build_stable_designated_requirement_omits_cdhash_and_pins_leaf() {
+        let dr = build_stable_designated_requirement("5560718C3FBB4E006230AE63C5257579AC1402DF");
+        assert_eq!(
+            dr,
+            "=designated => identifier \"com.agnostr.aggregate-host\" and certificate leaf = H\"5560718c3fbb4e006230ae63c5257579ac1402df\""
+        );
+        assert!(!dr.to_ascii_lowercase().contains("cdhash"));
+        assert!(dr.contains("identifier \"com.agnostr.aggregate-host\""));
+        assert!(dr.contains("certificate leaf = H\"5560718c3fbb4e006230ae63c5257579ac1402df\""));
+    }
+
+    #[test]
+    fn designated_requirement_is_stable_detects_cdhash_vs_certificate_leaf() {
+        let stable_output = "Executable=/Users/test/Applications/Aggregate Host.app/Contents/MacOS/aggregate-host\n\
+            designated => identifier \"com.agnostr.aggregate-host\" and certificate leaf = H\"5560718c3fbb4e006230ae63c5257579ac1402df\"\n";
+        assert!(designated_requirement_is_stable(stable_output));
+
+        let adhoc_implicit = "Executable=/Users/test/Applications/Aggregate Host.app/Contents/MacOS/aggregate-host\n\
+            # designated => cdhash H\"a0870ef66cac0d88aa94517d261ba1c299bda8ab\"\n";
+        assert!(!designated_requirement_is_stable(adhoc_implicit));
+
+        let adhoc_explicit = "designated => identifier \"com.agnostr.aggregate-host\" and cdhash H\"a0870ef66cac0d88aa94517d261ba1c299bda8ab\"\n";
+        assert!(!designated_requirement_is_stable(adhoc_explicit));
+
+        let wrong_identifier = "designated => identifier \"com.other.app\" and certificate leaf = H\"5560718c3fbb4e006230ae63c5257579ac1402df\"\n";
+        assert!(!designated_requirement_is_stable(wrong_identifier));
+
+        let commented_out = "# designated => identifier \"com.agnostr.aggregate-host\" and certificate leaf = H\"5560718c3fbb4e006230ae63c5257579ac1402df\"\n";
+        assert!(!designated_requirement_is_stable(commented_out));
+    }
+
+    #[test]
+    fn parse_openssl_and_find_certificate_sha1_extract_40_hex_uppercase() {
+        let openssl_out =
+            "SHA1 Fingerprint=84:81:61:12:e4:41:7d:9a:35:d9:1e:39:db:c1:15:31:88:e8:23:c3\n";
+        assert_eq!(
+            parse_openssl_sha1_fingerprint(openssl_out).as_deref(),
+            Some("84816112E4417D9A35D91E39DBC1153188E823C3")
+        );
+
+        let cert_out = "\
+SHA-256 hash: A0CB956295B4B1032204F5CCDA31185CD29802CE65E9CA9706805241150E3C5E\n\
+SHA-1 hash: 7ab29dfcfde3d616cdaad70c52957817a1b3235f\n\
+keychain: \"/Users/test/Library/Keychains/login.keychain-db\"\n";
+        assert_eq!(
+            parse_security_find_certificate_sha1s(cert_out),
+            vec!["7AB29DFCFDE3D616CDAAD70C52957817A1B3235F".to_string()]
+        );
     }
 }
