@@ -874,19 +874,62 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     aggregate.disconnectSession('user-back')
   })
 
-  // Attach remote MediaStream to <video>
+  const syncVideoDimsFromElement = useCallback((v: HTMLVideoElement) => {
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      setVideoDims((prev) =>
+        prev && prev.width === v.videoWidth && prev.height === v.videoHeight
+          ? prev
+          : { width: v.videoWidth, height: v.videoHeight }
+      )
+    }
+  }, [])
+
+  // Attach remote MediaStream to <video>, recover play() on track unmute, and run a bounded decode watchdog
   useEffect(() => {
     const vid = videoRef.current
     if (!vid) return
-    if (session.remoteStream) {
-      if (vid.srcObject !== session.remoteStream) {
-        vid.srcObject = session.remoteStream
+    const stream = session.remoteStream
+    if (!stream) {
+      if (vid.srcObject) {
+        vid.srcObject = null
       }
-      vid.play().catch(() => {})
-    } else if (vid.srcObject) {
-      vid.srcObject = null
+      return
     }
-  }, [session.remoteStream])
+
+    if (vid.srcObject !== stream) {
+      vid.srcObject = stream
+    }
+    vid.play().catch(() => {})
+    syncVideoDimsFromElement(vid)
+
+    const tracks = stream.getVideoTracks()
+    const onTrackUnmute = () => {
+      vid.play().catch(() => {})
+      syncVideoDimsFromElement(vid)
+    }
+    for (const track of tracks) {
+      track.addEventListener('unmute', onTrackUnmute)
+    }
+
+    let checks = 0
+    const watchdog = window.setInterval(() => {
+      checks += 1
+      syncVideoDimsFromElement(vid)
+      if (vid.paused || vid.readyState < 2 || vid.videoWidth === 0) {
+        vid.play().catch(() => {})
+      }
+      if ((!vid.paused && vid.videoWidth > 0) || checks >= 8) {
+        window.clearInterval(watchdog)
+      }
+    }, 800)
+
+    return () => {
+      window.clearInterval(watchdog)
+      for (const track of tracks) {
+        track.removeEventListener('unmute', onTrackUnmute)
+      }
+    }
+  }, [session.remoteStream, syncVideoDimsFromElement])
 
   // Track Fullscreen API state cleanly
   useEffect(() => {
@@ -2005,13 +2048,22 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 muted
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget
-                  if (v.videoWidth > 0 && v.videoHeight > 0) {
-                    setVideoDims({ width: v.videoWidth, height: v.videoHeight })
-                  }
+                  syncVideoDimsFromElement(v)
                   v.play().catch(() => {})
+                }}
+                onLoadedData={(e) => {
+                  const v = e.currentTarget
+                  syncVideoDimsFromElement(v)
+                  v.play().catch(() => {})
+                }}
+                onPlaying={(e) => {
+                  syncVideoDimsFromElement(e.currentTarget)
                 }}
                 onCanPlay={(e) => {
                   e.currentTarget.play().catch(() => {})
+                }}
+                onResize={(e) => {
+                  syncVideoDimsFromElement(e.currentTarget)
                 }}
               />
             ) : session.fallbackFrameDataUrl ? (

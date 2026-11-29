@@ -103,11 +103,14 @@ interface ActiveRtcRuntime {
   reconnectGraceTimer: number | null
   statsIntervalTimer: number | null
   pingIntervalTimer: number | null
+  keyframeFollowUpTimer: number | null
+  keyframeNudgeCount: number
   pointerThrottleTimer: number | null
   queuedPointerMove: { x: number; y: number } | null
   lastPointerSentAt: number
   lastVideoBytes: number
   lastVideoTimestamp: number
+  lastFramesDecoded: number
   fallbackFrameTimestamps: number[]
   closed: boolean
 }
@@ -341,6 +344,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (rt.reconnectGraceTimer !== null) window.clearTimeout(rt.reconnectGraceTimer)
       if (rt.statsIntervalTimer !== null) window.clearInterval(rt.statsIntervalTimer)
       if (rt.pingIntervalTimer !== null) window.clearInterval(rt.pingIntervalTimer)
+      if (rt.keyframeFollowUpTimer !== null) window.clearTimeout(rt.keyframeFollowUpTimer)
       if (rt.pointerThrottleTimer !== null) window.clearTimeout(rt.pointerThrottleTimer)
 
       if (notifyPeer) {
@@ -505,6 +509,31 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [sendEncryptedMessage]
   )
 
+  const nudgeHostKeyframe = useCallback(
+    (rt: ActiveRtcRuntime) => {
+      if (rt.closed || rtcRef.current !== rt) return
+      if (!rt.aesKey || rt.controlDc?.readyState !== 'open') return
+      const preset = activeSessionRef.current?.quality ?? 'auto'
+      const { maxFps, maxBitrateKbps } = getQualityParams(preset)
+      sendEncryptedMessage({ t: 'q', fps: maxFps, bitrateKbps: maxBitrateKbps }, 'control')
+    },
+    [sendEncryptedMessage]
+  )
+
+  const scheduleInitialKeyframeNudges = useCallback(
+    (rt: ActiveRtcRuntime) => {
+      nudgeHostKeyframe(rt)
+      if (rt.keyframeFollowUpTimer !== null) {
+        window.clearTimeout(rt.keyframeFollowUpTimer)
+      }
+      rt.keyframeFollowUpTimer = window.setTimeout(() => {
+        rt.keyframeFollowUpTimer = null
+        nudgeHostKeyframe(rt)
+      }, 600)
+    },
+    [nudgeHostKeyframe]
+  )
+
   const attachDataChannelHandlers = useCallback(
     (rt: ActiveRtcRuntime, dc: RTCDataChannel, ordered: boolean) => {
       dc.binaryType = 'arraybuffer'
@@ -523,6 +552,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
               : prev
           )
           sendEncryptedMessage({ t: 'ping', ts: Date.now() }, 'control')
+          scheduleInitialKeyframeNudges(rt)
         }
       }
 
@@ -560,7 +590,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         }
       }
     },
-    [handleIncomingControlMessage, sendEncryptedMessage]
+    [handleIncomingControlMessage, scheduleInitialKeyframeNudges, sendEncryptedMessage]
   )
 
   const authorizeHostInternal = useCallback(
@@ -884,11 +914,14 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         reconnectGraceTimer: null,
         statsIntervalTimer: null,
         pingIntervalTimer: null,
+        keyframeFollowUpTimer: null,
+        keyframeNudgeCount: 0,
         pointerThrottleTimer: null,
         queuedPointerMove: null,
         lastPointerSentAt: 0,
         lastVideoBytes: 0,
         lastVideoTimestamp: 0,
+        lastFramesDecoded: 0,
         fallbackFrameTimestamps: [],
         closed: false,
       }
@@ -947,7 +980,8 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
         pc.ontrack = (ev) => {
           if (rt.closed || rtcRef.current !== rt) return
-          const stream = ev.streams[0] ?? new MediaStream([ev.track])
+          const track = ev.track
+          const stream = ev.streams[0] ?? new MediaStream([track])
           if (rt.connectTimeoutTimer !== null) {
             window.clearTimeout(rt.connectTimeoutTimer)
             rt.connectTimeoutTimer = null
@@ -957,6 +991,15 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
               ? { ...prev, phase: 'connected', error: undefined, remoteStream: stream }
               : prev
           )
+          track.onunmute = () => {
+            if (rt.closed || rtcRef.current !== rt) return
+            const unmutedStream = ev.streams[0] ?? new MediaStream([track])
+            setActiveSession((prev) =>
+              prev && prev.sessionId === sessionId
+                ? { ...prev, phase: 'connected', error: undefined, remoteStream: unmutedStream }
+                : prev
+            )
+          }
         }
 
         const handleConnState = () => {
@@ -1080,6 +1123,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
                   if (typeof s.framesPerSecond === 'number' && Number.isFinite(s.framesPerSecond)) {
                     fps = Math.round(s.framesPerSecond)
                   }
+                  if (typeof s.framesDecoded === 'number' && Number.isFinite(s.framesDecoded)) {
+                    rt.lastFramesDecoded = s.framesDecoded
+                  }
                   if (typeof s.bytesReceived === 'number' && typeof s.timestamp === 'number') {
                     if (rt.lastVideoTimestamp > 0 && s.timestamp > rt.lastVideoTimestamp) {
                       const deltaBytes = Math.max(0, s.bytesReceived - rt.lastVideoBytes)
@@ -1098,6 +1144,22 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
                   }
                 }
               })
+
+              // Watchdog: if connected on control channel with no decoded video yet, nudge host for a fresh IDR keyframe
+              const curSession = activeSessionRef.current
+              if (
+                curSession &&
+                curSession.sessionId === sessionId &&
+                curSession.phase === 'connected' &&
+                !curSession.fallbackFrameDataUrl &&
+                rt.controlDc?.readyState === 'open' &&
+                rt.aesKey &&
+                (rt.lastVideoBytes === 0 || rt.lastFramesDecoded === 0) &&
+                rt.keyframeNudgeCount < 3
+              ) {
+                rt.keyframeNudgeCount += 1
+                nudgeHostKeyframe(rt)
+              }
 
               setActiveSession((prev) => {
                 if (!prev || prev.sessionId !== sessionId) return prev
@@ -1187,6 +1249,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [
       attachDataChannelHandlers,
       identityManager,
+      nudgeHostKeyframe,
       sendEncryptedMessage,
       signAndPublishSignal,
       teardownRtc,
@@ -1360,6 +1423,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
           if (rt.controlDc?.readyState === 'open') {
             sendEncryptedMessage({ t: 'ping', ts: Date.now() }, 'control')
+            scheduleInitialKeyframeNudges(rt)
           }
         } catch (err) {
           teardownRtc(false)
@@ -1419,7 +1483,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         )
       }
     },
-    [authorizeHostInternal, sendEncryptedMessage, setHostIsLocalMachine, teardownRtc]
+    [
+      authorizeHostInternal,
+      scheduleInitialKeyframeNudges,
+      sendEncryptedMessage,
+      setHostIsLocalMachine,
+      teardownRtc,
+    ]
   )
 
   // Input & session controls
