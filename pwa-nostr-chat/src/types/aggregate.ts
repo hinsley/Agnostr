@@ -37,6 +37,7 @@ export interface AggregateHostDevice {
   online: boolean
   busy: boolean
   authorized: boolean
+  isLocalMachine: boolean
   lastSeenAt: number
   addedAt: number
 }
@@ -47,6 +48,7 @@ export interface AggregatePairingSession {
   createdAt: number
   expiresAt: number
   matchedHostPubkey: string | null
+  isThisComputer?: boolean
 }
 
 export interface AggregateSessionStats {
@@ -95,12 +97,13 @@ export interface AggregateEngine {
   pairingSession: AggregatePairingSession | null
   refreshing: boolean
   refreshHosts: () => void
-  startPairing: (suggestedName?: string) => AggregatePairingSession
+  startPairing: (suggestedName?: string, isThisComputer?: boolean) => AggregatePairingSession
   clearPairing: () => void
   authorizeHost: (hostPubkey: string, customLabel?: string) => Promise<boolean>
   addHostByNpub: (npubOrHex: string, customLabel?: string) => Promise<{ ok: boolean; error?: string }>
   renameHost: (hostPubkey: string, label: string) => Promise<void>
   removeHost: (hostPubkey: string) => Promise<void>
+  setHostIsLocalMachine: (hostPubkey: string, isLocal: boolean) => void
   connectToHost: (hostPubkey: string, displayIndex?: number) => Promise<void>
   disconnectSession: (reason?: string) => void
   selectDisplay: (index: number) => void

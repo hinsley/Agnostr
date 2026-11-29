@@ -121,6 +121,55 @@ const STATS_POLL_INTERVAL_MS = 2_000
 const PING_INTERVAL_MS = 6_000
 const PRESENCE_SWEEP_INTERVAL_MS = 15_000
 const POINTER_MOVE_INTERVAL_MS = 16
+const AGGREGATE_LOCAL_HOSTS_STORAGE_KEY = 'agnostr:v1:aggregate_local_hosts'
+
+function loadLocalHostPubkeys(): Set<string> {
+  try {
+    const raw = localStorage.getItem(AGGREGATE_LOCAL_HOSTS_STORAGE_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return new Set()
+    const out = new Set<string>()
+    for (const item of parsed) {
+      if (typeof item === 'string' && isHex64(item)) {
+        out.add(item.trim().toLowerCase())
+        if (out.size >= 64) break
+      }
+    }
+    return out
+  } catch {
+    return new Set()
+  }
+}
+
+function saveLocalHostPubkeys(pubkeys: ReadonlySet<string>): void {
+  try {
+    const list = Array.from(pubkeys)
+      .filter((pk) => isHex64(pk))
+      .map((pk) => pk.toLowerCase())
+      .slice(0, 64)
+    localStorage.setItem(AGGREGATE_LOCAL_HOSTS_STORAGE_KEY, JSON.stringify(list))
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearLocalHostPubkeys(): void {
+  try {
+    localStorage.removeItem(AGGREGATE_LOCAL_HOSTS_STORAGE_KEY)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function isDesktopBrowserDefault(): boolean {
+  if (typeof window === 'undefined') return true
+  const isTouchPhoneOrTablet =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches &&
+    window.innerWidth <= 900
+  return !isTouchPhoneOrTablet
+}
 
 const INITIAL_SESSION_STATS: AggregateSessionStats = {
   rttMs: null,
@@ -135,7 +184,8 @@ const INITIAL_SESSION_STATS: AggregateSessionStats = {
 function makeDefaultHostDevice(
   record: StoredAggregateHostRecord,
   live: LivePresenceEntry | undefined,
-  nowMs: number
+  nowMs: number,
+  isLocalMachine: boolean
 ): AggregateHostDevice {
   const lastSeenAt = Math.max(record.lastSeenAt, live?.lastSeenAt ?? 0)
   const online = Boolean(live && nowMs - live.lastSeenAt <= AGGREGATE_PRESENCE_TTL_MS)
@@ -154,6 +204,7 @@ function makeDefaultHostDevice(
     online,
     busy: online ? Boolean(live?.busy) : false,
     authorized: true,
+    isLocalMachine,
     lastSeenAt,
     addedAt: record.addedAt,
   }
@@ -197,6 +248,14 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   )
   const authorizedRecordsRef = useRef<StoredAggregateHostRecord[]>(authorizedRecords)
   authorizedRecordsRef.current = authorizedRecords
+
+  // Strictly device-local (NEVER synced via kind:30078) pubkeys belonging to this physical computer
+  const [localHostPubkeys, setLocalHostPubkeys] = useState<string[]>(() =>
+    Array.from(loadLocalHostPubkeys())
+  )
+  const localHostPubkeysSet = useMemo(() => new Set(localHostPubkeys), [localHostPubkeys])
+  const localHostPubkeysRef = useRef<Set<string>>(localHostPubkeysSet)
+  localHostPubkeysRef.current = localHostPubkeysSet
 
   const [livePresenceByPk, setLivePresenceByPk] = useState<Record<string, LivePresenceEntry>>({})
   const livePresenceRef = useRef<Record<string, LivePresenceEntry>>(livePresenceByPk)
@@ -621,6 +680,20 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [persistAndSyncAuthorizedHosts]
   )
 
+  const setHostIsLocalMachine = useCallback((hostPubkey: string, isLocal: boolean) => {
+    if (!isHex64(hostPubkey)) return
+    const pk = hostPubkey.trim().toLowerCase()
+    const current = localHostPubkeysRef.current
+    if (isLocal && current.has(pk)) return
+    if (!isLocal && !current.has(pk)) return
+    const next = new Set(current)
+    if (isLocal) next.add(pk)
+    else next.delete(pk)
+    localHostPubkeysRef.current = next
+    saveLocalHostPubkeys(next)
+    setLocalHostPubkeys(Array.from(next))
+  }, [])
+
   const removeHost = useCallback(
     async (hostPubkey: string): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
@@ -632,6 +705,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (wasAuthorized) {
         const next = authorizedRecordsRef.current.filter((r) => r.hostPubkey !== pk)
         await persistAndSyncAuthorizedHosts(next)
+      }
+      if (localHostPubkeysRef.current.has(pk)) {
+        setHostIsLocalMachine(pk, false)
       }
       setLivePresenceByPk((prev) => {
         if (!prev[pk]) return prev
@@ -648,7 +724,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           : 'Dismissed pending host announcement.'
       )
     },
-    [persistAndSyncAuthorizedHosts, teardownRtc]
+    [persistAndSyncAuthorizedHosts, setHostIsLocalMachine, teardownRtc]
   )
 
   const refreshHosts = useCallback(() => {
@@ -673,20 +749,26 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     }
   }, [signAndPublishSignal])
 
-  const startPairing = useCallback((suggestedName?: string): AggregatePairingSession => {
-    const now = Date.now()
-    const cleanName = suggestedName?.trim().slice(0, 48) || ''
-    const session: AggregatePairingSession = {
-      token: generatePairToken(),
-      suggestedName: cleanName,
-      createdAt: now,
-      expiresAt: now + AGGREGATE_PAIRING_TTL_MS,
-      matchedHostPubkey: null,
-    }
-    pairingSessionRef.current = session
-    setPairingSession(session)
-    return session
-  }, [])
+  const startPairing = useCallback(
+    (suggestedName?: string, isThisComputer?: boolean): AggregatePairingSession => {
+      const now = Date.now()
+      const cleanName = suggestedName?.trim().slice(0, 48) || ''
+      const resolvedIsThisComputer =
+        typeof isThisComputer === 'boolean' ? isThisComputer : isDesktopBrowserDefault()
+      const session: AggregatePairingSession = {
+        token: generatePairToken(),
+        suggestedName: cleanName,
+        createdAt: now,
+        expiresAt: now + AGGREGATE_PAIRING_TTL_MS,
+        matchedHostPubkey: null,
+        isThisComputer: resolvedIsThisComputer,
+      }
+      pairingSessionRef.current = session
+      setPairingSession(session)
+      return session
+    },
+    []
+  )
 
   const clearPairing = useCallback(() => {
     pairingSessionRef.current = null
@@ -705,6 +787,15 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     async (hostPubkey: string, displayIndex = 0): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
       if (!isHex64(pk)) return
+
+      if (localHostPubkeysRef.current.has(pk)) {
+        pushToastRef.current?.(
+          'info',
+          'This is this computer',
+          'Connect from your phone or another device instead.'
+        )
+        return
+      }
 
       const record = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
       const live = livePresenceRef.current[pk]
@@ -1149,6 +1240,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           const announcedName = payload.name.trim()
           const fallbackLabel = !announcedName ? pairing.suggestedName || undefined : undefined
           const ok = await authorizeHostInternal(senderPubkey, fallbackLabel, payload)
+          if (ok && pairing.isThisComputer) {
+            setHostIsLocalMachine(senderPubkey, true)
+          }
           if (ok && !alreadyMatched) {
             const updatedPairing: AggregatePairingSession = {
               ...pairing,
@@ -1305,6 +1399,17 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       }
 
       if (payload.type === 'disconnect' && payload.sessionId === rt.sessionId) {
+        if (payload.reason === 'self-connect') {
+          setHostIsLocalMachine(senderPubkey, true)
+          teardownRtc(false)
+          setActiveSession(null)
+          pushToastRef.current?.(
+            'info',
+            'Cannot connect to this computer from itself',
+            'Open Agnostr on your phone or another device to control this computer.'
+          )
+          return
+        }
         teardownRtc(false)
         setActiveSession(null)
         pushToastRef.current?.(
@@ -1314,7 +1419,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         )
       }
     },
-    [authorizeHostInternal, sendEncryptedMessage, teardownRtc]
+    [authorizeHostInternal, sendEncryptedMessage, setHostIsLocalMachine, teardownRtc]
   )
 
   // Input & session controls
@@ -1632,13 +1737,16 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     seenSignalIdsRef.current.clear()
     remoteSyncUpdatedAtRef.current = 0
     clearCachedAuthorizedHosts()
+    clearLocalHostPubkeys()
     authorizedRecordsRef.current = []
+    localHostPubkeysRef.current = new Set()
     livePresenceRef.current = {}
     pairingSessionRef.current = null
     activeSessionRef.current = null
     setActive(false)
     setRefreshing(false)
     setAuthorizedRecords([])
+    setLocalHostPubkeys([])
     setLivePresenceByPk({})
     setPairingSession(null)
     setActiveSession(null)
@@ -1657,13 +1765,18 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const hosts = useMemo<AggregateHostDevice[]>(() => {
     const list = authorizedRecords.map((rec) =>
-      makeDefaultHostDevice(rec, livePresenceByPk[rec.hostPubkey], nowTick)
+      makeDefaultHostDevice(
+        rec,
+        livePresenceByPk[rec.hostPubkey],
+        nowTick,
+        localHostPubkeysSet.has(rec.hostPubkey)
+      )
     )
     return list.sort((a, b) => {
       if (a.online !== b.online) return a.online ? -1 : 1
       return a.addedAt - b.addedAt
     })
-  }, [authorizedRecords, livePresenceByPk, nowTick])
+  }, [authorizedRecords, livePresenceByPk, nowTick, localHostPubkeysSet])
 
   const pendingHosts = useMemo<AggregateHostDevice[]>(() => {
     const authSet = new Set(authorizedRecords.map((r) => r.hostPubkey))
@@ -1684,12 +1797,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         online: true,
         busy: live.busy,
         authorized: false,
+        isLocalMachine: localHostPubkeysSet.has(live.hostPubkey),
         lastSeenAt: live.lastSeenAt,
         addedAt: live.lastSeenAt,
       })
     }
     return out.sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-  }, [authorizedRecords, livePresenceByPk, nowTick])
+  }, [authorizedRecords, livePresenceByPk, nowTick, localHostPubkeysSet])
 
   const onlineAuthorizedCount = useMemo(
     () => hosts.reduce((acc, h) => acc + (h.online ? 1 : 0), 0),
@@ -1716,6 +1830,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       addHostByNpub,
       renameHost,
       removeHost,
+      setHostIsLocalMachine,
       connectToHost,
       disconnectSession,
       selectDisplay,
@@ -1749,6 +1864,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       addHostByNpub,
       renameHost,
       removeHost,
+      setHostIsLocalMachine,
       connectToHost,
       disconnectSession,
       selectDisplay,

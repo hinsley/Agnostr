@@ -456,6 +456,10 @@
   border-color: color-mix(in srgb, var(--status-ok) 32%, var(--border-subtle));
 }
 
+.ag-agg-device-card.is-local {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-subtle));
+}
+
 .ag-agg-device-card:hover {
   border-color: var(--border-strong);
 }
@@ -497,7 +501,8 @@
 .ag-agg-device-title-row {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.4rem;
   min-width: 0;
 }
 
@@ -506,6 +511,8 @@
   font-size: 14.5px;
   font-weight: 700;
   color: var(--text-primary);
+  flex: 0 0 auto;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -518,6 +525,36 @@
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   flex-shrink: 0;
+}
+
+.ag-agg-local-badge {
+  padding: 0.06rem 0.46rem;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent);
+  background-color: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-agg-not-local-btn {
+  padding: 0.2rem 0.35rem;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--dur-fast) ease;
+}
+
+.ag-agg-not-local-btn:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 .ag-agg-device-status-row {
@@ -1417,6 +1454,93 @@
   margin-top: 0.3rem;
 }
 
+/* Floating Quick-Type "Send Text" Bar */
+.ag-agg-quicktext-bar {
+  flex: 0 0 auto;
+  padding: 0.4rem 0.5rem;
+  background-color: rgba(15, 20, 30, 0.98);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 13;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ag-agg-quicktext-form {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  width: 100%;
+}
+
+.ag-agg-quicktext-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 0.62rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 14px;
+}
+
+.ag-agg-quicktext-input::placeholder {
+  color: #94a3b8;
+}
+
+.ag-agg-quicktext-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background-color: rgba(255, 255, 255, 0.11);
+}
+
+.ag-agg-quicktext-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.22rem;
+  height: 34px;
+  padding: 0 0.58rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.ag-agg-quicktext-btn.primary {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.ag-agg-quicktext-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ag-agg-quicktext-close {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  background: transparent;
+}
+
+.ag-agg-quicktext-close:hover {
+  color: #f8fafc;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
 /* Collapsible Mobile Touch Action Bar */
 .ag-agg-touch-bar {
   flex: 0 0 auto;
@@ -1523,7 +1647,8 @@
     max-height: calc(var(--ag-vvh, 100dvh) - 0.75rem);
   }
 
-  .ag-agg-input {
+  .ag-agg-input,
+  .ag-agg-quicktext-input {
     font-size: 16px;
   }
 }

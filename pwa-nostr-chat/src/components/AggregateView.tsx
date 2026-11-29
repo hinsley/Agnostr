@@ -6,6 +6,7 @@ import {
   ChevronUp,
   ClipboardPaste,
   Copy,
+  CornerDownLeft,
   Download,
   Hand,
   KeyRound,
@@ -29,6 +30,7 @@ import {
   Sliders,
   Terminal,
   Trash2,
+  Type,
   Wifi,
   X,
 } from 'lucide-react'
@@ -78,6 +80,8 @@ const SPECIAL_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hin
 
 const MIN_LOCAL_ZOOM = 1.0
 const MAX_LOCAL_ZOOM = 3.5
+// 16-dot sentinel pad keeps iOS Safari & Android Backspace firing onChange without empty-buffer traps
+const SOFT_KEY_PAD = '................'
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -197,6 +201,7 @@ function keyCodeForSingleChar(ch: string): string {
 interface SetupInstallerModalProps {
   open: boolean
   engine: AgnostrEngine
+  isMobileViewport: boolean
   isTouchClient: boolean
   onClose: () => void
   onConnectHost: (hostPubkey: string) => void
@@ -206,12 +211,14 @@ interface SetupInstallerModalProps {
 const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
   open,
   engine,
+  isMobileViewport,
   isTouchClient,
   onClose,
   onConnectHost,
   onPlaySound,
 }) => {
   const { aggregate } = engine
+  const detectedOs = useMemo(() => detectClientOs(), [])
   const [selectedOs, setSelectedOs] = useState<InstallOs>(() => detectClientOs())
   const [deviceName, setDeviceName] = useState<string>(() =>
     defaultDeviceNameForOs(detectClientOs())
@@ -220,6 +227,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
   const [showSourceBuild, setShowSourceBuild] = useState(false)
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
   const startedPairingForOpenRef = useRef(false)
+  const isThisComputer = selectedOs === detectedOs && !isMobileViewport
 
   useBackHandler(open, onClose)
 
@@ -231,10 +239,13 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
     if (!startedPairingForOpenRef.current) {
       startedPairingForOpenRef.current = true
       if (!aggregate.pairingSession || aggregate.pairingSession.expiresAt <= Date.now()) {
-        aggregate.startPairing(deviceName.trim() || defaultDeviceNameForOs(selectedOs))
+        aggregate.startPairing(
+          deviceName.trim() || defaultDeviceNameForOs(selectedOs),
+          isThisComputer
+        )
       }
     }
-  }, [open, aggregate, deviceName, selectedOs])
+  }, [open, aggregate, deviceName, selectedOs, isThisComputer])
 
   useEffect(() => {
     if (!open) return
@@ -277,18 +288,25 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
   const handleSelectOs = (os: InstallOs) => {
     onPlaySound?.('click')
     setSelectedOs(os)
-    setDeviceName((prev) => {
-      const trimmed = prev.trim()
-      if (
-        !trimmed ||
-        trimmed === 'My Mac' ||
-        trimmed === 'My Linux PC' ||
-        trimmed === 'My Windows PC'
-      ) {
-        return defaultDeviceNameForOs(os)
-      }
-      return prev
-    })
+    const trimmed = deviceName.trim()
+    const nextName =
+      !trimmed ||
+      trimmed === 'My Mac' ||
+      trimmed === 'My Linux PC' ||
+      trimmed === 'My Windows PC'
+        ? defaultDeviceNameForOs(os)
+        : deviceName
+    if (nextName !== deviceName) {
+      setDeviceName(nextName)
+    }
+    const nextIsLocal = os === detectedOs && !isMobileViewport
+    if (
+      !matchedPk &&
+      aggregate.pairingSession &&
+      Boolean(aggregate.pairingSession.isThisComputer) !== nextIsLocal
+    ) {
+      aggregate.startPairing(nextName.trim() || defaultDeviceNameForOs(os), nextIsLocal)
+    }
   }
 
   const handleCopy = async (kind: 'oneliner' | 'source', text: string) => {
@@ -459,9 +477,11 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                   <>
                     <strong>Connected &amp; paired!</strong>
                     <span>
-                      {matchedHost
-                        ? `${matchedHost.customLabel || matchedHost.name} is online and authorized.`
-                        : 'Your computer has paired with your Nostr key.'}
+                      {matchedHost?.isLocalMachine
+                        ? 'Open Agnostr on your phone or another device to control this computer.'
+                        : matchedHost
+                          ? `${matchedHost.customLabel || matchedHost.name} is online and authorized.`
+                          : 'Your computer has paired with your Nostr key.'}
                     </span>
                   </>
                 ) : isExpired ? (
@@ -483,25 +503,30 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
             </div>
 
             {matchedPk ? (
-              <button
-                type="button"
-                className="ag-agg-btn primary"
-                onClick={() => {
-                  onPlaySound?.('click')
-                  onClose()
-                  onConnectHost(matchedPk)
-                }}
-              >
-                <Play size={13} aria-hidden="true" />
-                <span>Connect Now</span>
-              </button>
+              !matchedHost?.isLocalMachine ? (
+                <button
+                  type="button"
+                  className="ag-agg-btn primary"
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    onClose()
+                    onConnectHost(matchedPk)
+                  }}
+                >
+                  <Play size={13} aria-hidden="true" />
+                  <span>Connect Now</span>
+                </button>
+              ) : null
             ) : isExpired ? (
               <button
                 type="button"
                 className="ag-agg-btn primary"
                 onClick={() => {
                   onPlaySound?.('click')
-                  aggregate.startPairing(deviceName.trim() || defaultDeviceNameForOs(selectedOs))
+                  aggregate.startPairing(
+                    deviceName.trim() || defaultDeviceNameForOs(selectedOs),
+                    isThisComputer
+                  )
                 }}
               >
                 <RefreshCw size={13} aria-hidden="true" />
@@ -684,6 +709,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const mediaSurfaceRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const softKeyInputRef = useRef<HTMLInputElement | null>(null)
+  const quickTextInputRef = useRef<HTMLInputElement | null>(null)
 
   const [touchMode, setTouchMode] = useState<TouchControlMode>(() =>
     isTouchClient || isMobileViewport ? 'trackpad' : 'direct'
@@ -692,6 +718,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [touchBarCollapsed, setTouchBarCollapsed] = useState(false)
   const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false)
+  const [quickTextOpen, setQuickTextOpen] = useState(false)
+  const [quickTextDraft, setQuickTextDraft] = useState('')
   const [dragLock, setDragLock] = useState(false)
   const [modifiers, setModifiers] = useState<ModifierLatchState>({
     ctrl: false,
@@ -721,9 +749,10 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
   const moveRafRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
-  const softPrevValueRef = useRef<string>('')
+  const softPrevValueRef = useRef<string>(SOFT_KEY_PAD)
   const softComposingRef = useRef<boolean>(false)
   const softLastBackspaceAtRef = useRef<number>(0)
+  const softRepadTimerRef = useRef<number | null>(null)
   const softKeyboardOpenRef = useRef<boolean>(false)
   const softKeyboardBlurredAtRef = useRef<number>(0)
 
@@ -813,6 +842,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     return () => {
       if (moveRafRef.current !== null) window.cancelAnimationFrame(moveRafRef.current)
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+      if (softRepadTimerRef.current !== null) window.clearTimeout(softRepadTimerRef.current)
       if (gRef.current.longPressTimer !== null) {
         window.clearTimeout(gRef.current.longPressTimer)
       }
@@ -1273,62 +1303,83 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     [sendKeyTapWithLatchedMods]
   )
 
-  const syncSoftInputValue = useCallback(
-    (nextRaw: string, inputEl: HTMLInputElement) => {
-      const prevRaw = softPrevValueRef.current
-      if (nextRaw === prevRaw) {
-        if (
-          !softComposingRef.current &&
-          nextRaw.length > 0 &&
-          (nextRaw.length >= 48 || /[\s.,!?;:]$/.test(nextRaw))
-        ) {
-          inputEl.value = ''
-          softPrevValueRef.current = ''
-        }
-        return
-      }
+  const cancelSoftRepadTimer = useCallback(() => {
+    if (softRepadTimerRef.current !== null) {
+      window.clearTimeout(softRepadTimerRef.current)
+      softRepadTimerRef.current = null
+    }
+  }, [])
 
-      const prevChars = Array.from(prevRaw)
-      const nextChars = Array.from(nextRaw)
-      const minLen = Math.min(prevChars.length, nextChars.length)
-      let lcp = 0
-      while (lcp < minLen && prevChars[lcp] === nextChars[lcp]) {
-        lcp++
-      }
-
-      const deletes = prevChars.length - lcp
-      for (let i = 0; i < deletes; i++) {
-        aggregate.sendKey('down', { code: 'Backspace', key: 'Backspace' })
-        aggregate.sendKey('up', { code: 'Backspace', key: 'Backspace' })
-      }
-
-      const inserted = nextChars.slice(lcp).join('')
-      let usedShortcut = false
-      if (inserted.length > 0) {
-        const m = modifiersRef.current
-        const hasChordMod = m.ctrl || m.alt || m.meta
-        if (hasChordMod && inserted.length === 1) {
-          usedShortcut = true
-          sendKeyTapWithLatchedMods(inserted, keyCodeForSingleChar(inserted))
-        } else {
-          const textToSend =
-            m.shift && inserted.length === 1 ? inserted.toUpperCase() : inserted
-          aggregate.sendText(textToSend)
-          if (m.shift) clearLatchedModifiers()
-        }
-      }
-
-      softPrevValueRef.current = nextRaw
-
-      if (
-        !softComposingRef.current &&
-        (usedShortcut || nextRaw.length >= 48 || /[\s.,!?;:]$/.test(nextRaw))
-      ) {
-        inputEl.value = ''
-        softPrevValueRef.current = ''
+  const resetSoftInputToPad = useCallback(
+    (inputEl: HTMLInputElement) => {
+      cancelSoftRepadTimer()
+      inputEl.value = SOFT_KEY_PAD
+      softPrevValueRef.current = SOFT_KEY_PAD
+      softComposingRef.current = false
+      try {
+        inputEl.setSelectionRange(SOFT_KEY_PAD.length, SOFT_KEY_PAD.length)
+      } catch {
+        // ignore
       }
     },
-    [aggregate, clearLatchedModifiers, sendKeyTapWithLatchedMods]
+    [cancelSoftRepadTimer]
+  )
+
+  const syncSoftInputValue = useCallback(
+    (nextRaw: string, inputEl: HTMLInputElement) => {
+      cancelSoftRepadTimer()
+      const prevRaw = softPrevValueRef.current
+      if (nextRaw !== prevRaw) {
+        const prevChars = Array.from(prevRaw)
+        const nextChars = Array.from(nextRaw)
+        const minLen = Math.min(prevChars.length, nextChars.length)
+        let lcp = 0
+        while (lcp < minLen && prevChars[lcp] === nextChars[lcp]) {
+          lcp++
+        }
+
+        const deletes = prevChars.length - lcp
+        for (let i = 0; i < deletes; i++) {
+          aggregate.sendKey('down', { code: 'Backspace', key: 'Backspace' })
+          aggregate.sendKey('up', { code: 'Backspace', key: 'Backspace' })
+        }
+
+        const inserted = nextChars.slice(lcp).join('')
+        if (inserted.length > 0) {
+          const m = modifiersRef.current
+          const hasChordMod = m.ctrl || m.alt || m.meta
+          if (hasChordMod && inserted.length === 1) {
+            sendKeyTapWithLatchedMods(inserted, keyCodeForSingleChar(inserted))
+          } else {
+            const textToSend =
+              m.shift && inserted.length === 1 ? inserted.toUpperCase() : inserted
+            aggregate.sendText(textToSend)
+            if (m.shift) clearLatchedModifiers()
+          }
+        }
+
+        softPrevValueRef.current = nextRaw
+      }
+
+      // Never mutate inputEl.value synchronously during onChange (desyncs Android InputConnection).
+      // Asynchronously re-pad only when approaching empty (<= 4) or overly long (>= 96) so Backspace
+      // always has characters to delete on iOS Safari & Android without hitting an empty buffer.
+      if (!softComposingRef.current && (nextRaw.length <= 4 || nextRaw.length >= 96)) {
+        softRepadTimerRef.current = window.setTimeout(() => {
+          softRepadTimerRef.current = null
+          if (!softComposingRef.current && inputEl.value === softPrevValueRef.current) {
+            inputEl.value = SOFT_KEY_PAD
+            softPrevValueRef.current = SOFT_KEY_PAD
+            try {
+              inputEl.setSelectionRange(SOFT_KEY_PAD.length, SOFT_KEY_PAD.length)
+            } catch {
+              // ignore
+            }
+          }
+        }, 0)
+      }
+    },
+    [aggregate, cancelSoftRepadTimer, clearLatchedModifiers, sendKeyTapWithLatchedMods]
   )
 
   const preserveSoftKeyboardFocus = useCallback(() => {
@@ -1360,18 +1411,57 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     const input = softKeyInputRef.current
     if (!input) return
     if (softKeyboardOpen && document.activeElement === input) {
+      cancelSoftRepadTimer()
       softKeyboardOpenRef.current = false
       input.blur()
       setSoftKeyboardOpen(false)
     } else {
-      input.value = ''
-      softPrevValueRef.current = ''
-      softComposingRef.current = false
+      setQuickTextOpen(false)
+      resetSoftInputToPad(input)
       softKeyboardOpenRef.current = true
       input.focus({ preventScroll: true })
+      try {
+        input.setSelectionRange(SOFT_KEY_PAD.length, SOFT_KEY_PAD.length)
+      } catch {
+        // ignore
+      }
       setSoftKeyboardOpen(true)
     }
-  }, [onPlaySound, softKeyboardOpen])
+  }, [cancelSoftRepadTimer, onPlaySound, resetSoftInputToPad, softKeyboardOpen])
+
+  const handleToggleQuickText = useCallback(() => {
+    onPlaySound?.('click')
+    setQuickTextOpen((prev) => {
+      const next = !prev
+      if (next) {
+        const softInput = softKeyInputRef.current
+        if (softInput && document.activeElement === softInput) {
+          cancelSoftRepadTimer()
+          softKeyboardOpenRef.current = false
+          softInput.blur()
+          setSoftKeyboardOpen(false)
+        }
+        window.requestAnimationFrame(() => {
+          quickTextInputRef.current?.focus({ preventScroll: true })
+        })
+      }
+      return next
+    })
+  }, [cancelSoftRepadTimer, onPlaySound])
+
+  const handleSendQuickText = useCallback(
+    (withEnter: boolean) => {
+      if (!quickTextDraft) return
+      onPlaySound?.('click')
+      aggregate.sendText(quickTextDraft)
+      if (withEnter) {
+        sendKeyTapWithLatchedMods('Enter', 'Enter')
+      }
+      setQuickTextDraft('')
+      quickTextInputRef.current?.focus({ preventScroll: true })
+    },
+    [aggregate, onPlaySound, quickTextDraft, sendKeyTapWithLatchedMods]
+  )
 
   // Attach native `beforeinput` listener (React's synthetic `onBeforeInput` only maps
   // keypress/textInput/compositionend/paste and never receives `deleteContentBackward`).
@@ -1394,9 +1484,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         if (inputEl.value !== softPrevValueRef.current) {
           syncSoftInputValue(inputEl.value, inputEl)
         }
-        inputEl.value = ''
-        softPrevValueRef.current = ''
-        softComposingRef.current = false
+        resetSoftInputToPad(inputEl)
         sendKeyTapWithLatchedMods('Enter', 'Enter')
       }
     }
@@ -1404,7 +1492,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     return () => {
       inputEl.removeEventListener('beforeinput', onNativeBeforeInput)
     }
-  }, [sendDedupedSoftBackspace, sendKeyTapWithLatchedMods, syncSoftInputValue])
+  }, [resetSoftInputToPad, sendDedupedSoftBackspace, sendKeyTapWithLatchedMods, syncSoftInputValue])
 
   const handleSoftInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Backspace' || e.code === 'Backspace') {
@@ -1437,9 +1525,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       if (e.currentTarget.value !== softPrevValueRef.current) {
         syncSoftInputValue(e.currentTarget.value, e.currentTarget)
       }
-      e.currentTarget.value = ''
-      softPrevValueRef.current = ''
-      softComposingRef.current = false
+      resetSoftInputToPad(e.currentTarget)
     }
     sendKeyTapWithLatchedMods(e.key, e.code || e.key, {
       ctrl: e.ctrlKey,
@@ -1476,11 +1562,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const handleSendQuickKey = (key: string, code: string) => {
     onPlaySound?.('click')
-    const input = softKeyInputRef.current
-    if (input && !softComposingRef.current && input.value.length > 0) {
-      input.value = ''
-      softPrevValueRef.current = ''
-    }
     sendKeyTapWithLatchedMods(key, code)
     preserveSoftKeyboardFocus()
   }
@@ -1506,14 +1587,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       className={`ag-agg-viewer${isFullscreen ? ' is-fullscreen' : ''}`}
       data-no-swipe="true"
     >
-      {/* Hidden Soft-Keyboard Bridge Input (Mobile iOS Safari & Android Chrome) */}
+      {/* Hidden Soft-Keyboard Bridge Input (non-IME raw keystroke mode on iOS Safari & Android) */}
       <input
         ref={softKeyInputRef}
-        type="text"
+        type="password"
         inputMode="text"
         className="ag-agg-softkey-input"
-        defaultValue=""
-        autoComplete="off"
+        defaultValue={SOFT_KEY_PAD}
+        autoComplete="new-password"
         autoCorrect="off"
         autoCapitalize="none"
         spellCheck={false}
@@ -1529,12 +1610,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         onChange={(e) => syncSoftInputValue(e.target.value, e.target)}
         onKeyDown={handleSoftInputKeyDown}
         onFocus={(e) => {
+          cancelSoftRepadTimer()
           softPrevValueRef.current = e.currentTarget.value
           softComposingRef.current = false
           softKeyboardOpenRef.current = true
           setSoftKeyboardOpen(true)
         }}
         onBlur={() => {
+          cancelSoftRepadTimer()
           softComposingRef.current = false
           softKeyboardOpenRef.current = false
           softKeyboardBlurredAtRef.current = performance.now()
@@ -2043,6 +2126,68 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         )}
       </div>
 
+      {/* Floating Quick-Type "Send Text" Bar (Native Mobile Compose / Dictation / Swipe) */}
+      {showTouchBar && quickTextOpen && (
+        <div
+          className="ag-agg-quicktext-bar"
+          role="region"
+          aria-label="Send text to remote computer"
+          data-no-swipe="true"
+        >
+          <form
+            className="ag-agg-quicktext-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              handleSendQuickText(false)
+            }}
+          >
+            <input
+              ref={quickTextInputRef}
+              type="text"
+              className="ag-agg-quicktext-input"
+              value={quickTextDraft}
+              onChange={(e) => setQuickTextDraft(e.target.value)}
+              placeholder="Type or dictate text to send…"
+              aria-label="Text to send to remote computer"
+              enterKeyHint="send"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setQuickTextOpen(false)
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className="ag-agg-quicktext-btn primary"
+              disabled={!quickTextDraft}
+            >
+              Send
+            </button>
+            <button
+              type="button"
+              className="ag-agg-quicktext-btn"
+              disabled={!quickTextDraft}
+              onClick={() => handleSendQuickText(true)}
+              title="Send text followed by Enter"
+              aria-label="Send text with Enter"
+            >
+              <span>Send</span>
+              <CornerDownLeft size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="ag-agg-quicktext-close"
+              onClick={() => setQuickTextOpen(false)}
+              aria-label="Close Send Text"
+              title="Close"
+            >
+              <X size={14} />
+            </button>
+          </form>
+        </div>
+      )}
+
       {/* Collapsible Mobile Touchscreen Action Bar */}
       {showTouchBar && (
         <div
@@ -2075,6 +2220,17 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
               >
                 <Keyboard size={13} />
                 <span>Keyboard</span>
+              </button>
+
+              <button
+                type="button"
+                className={`ag-agg-touch-btn${quickTextOpen ? ' active' : ''}`}
+                aria-pressed={quickTextOpen}
+                onClick={handleToggleQuickText}
+                title="Compose or dictate text cleanly before sending"
+              >
+                <Type size={13} />
+                <span>Send Text</span>
               </button>
 
               <button
@@ -2470,7 +2626,9 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   return (
                     <article
                       key={host.hostPubkey}
-                      className={`ag-agg-device-card${host.online ? ' is-online' : ' is-offline'}`}
+                      className={`ag-agg-device-card${host.online ? ' is-online' : ' is-offline'}${
+                        host.isLocalMachine ? ' is-local' : ''
+                      }`}
                     >
                       <div className="ag-agg-device-top">
                         <div className="ag-agg-device-icon" aria-hidden="true">
@@ -2511,6 +2669,9 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                             <div className="ag-agg-device-title-row">
                               <h3 className="ag-agg-device-name truncate">{displayName}</h3>
                               <span className="ag-agg-os-badge">{formatOsLabel(host.os)}</span>
+                              {host.isLocalMachine && (
+                                <span className="ag-agg-local-badge">This Computer</span>
+                              )}
                             </div>
                           )}
 
@@ -2634,14 +2795,41 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                           <button
                             type="button"
                             className="ag-agg-btn primary ag-agg-connect-btn"
-                            disabled={!host.online || host.busy}
+                            disabled={host.isLocalMachine || !host.online || host.busy}
+                            title={
+                              host.isLocalMachine
+                                ? 'You cannot remote-control a computer from itself. Connect from another device.'
+                                : undefined
+                            }
                             onClick={() => handleConnect(host.hostPubkey)}
                           >
-                            <Play size={13} aria-hidden="true" />
+                            {host.isLocalMachine ? (
+                              <Laptop size={13} aria-hidden="true" />
+                            ) : (
+                              <Play size={13} aria-hidden="true" />
+                            )}
                             <span>
-                              {host.online ? (host.busy ? 'Busy' : 'Connect') : 'Offline'}
+                              {host.isLocalMachine
+                                ? 'This Computer'
+                                : host.online
+                                  ? host.busy
+                                    ? 'Busy'
+                                    : 'Connect'
+                                  : 'Offline'}
                             </span>
                           </button>
+                          {host.isLocalMachine && (
+                            <button
+                              type="button"
+                              className="ag-agg-not-local-btn"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                aggregate.setHostIsLocalMachine(host.hostPubkey, false)
+                              }}
+                            >
+                              Not this computer?
+                            </button>
+                          )}
                         </div>
                       )}
                     </article>
@@ -2709,6 +2897,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
       <SetupInstallerModal
         open={setupOpen}
         engine={engine}
+        isMobileViewport={isMobileViewport}
         isTouchClient={isTouchClient}
         onClose={() => setSetupOpen(false)}
         onConnectHost={handleConnect}

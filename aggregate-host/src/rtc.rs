@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use bytes::Bytes;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +13,9 @@ use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::candidate::{CandidatePairState, CandidateType};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
@@ -21,6 +24,7 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::stats::{ICECandidatePairStats, ICECandidateStats, StatsReportType};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -132,16 +136,30 @@ impl ActiveRtcSession {
         let control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
         let tx_seq = Arc::new(AtomicU64::new(1));
         let input = InputController::spawn(initial_bounds.clone());
+        let local_host_ips: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
         // Forward locally gathered ICE candidates over NIP-44 Nostr signaling
         {
             let sig_pool = params.signal_pool.clone();
             let sid = params.session_id.clone();
+            let local_ips_ref = Arc::clone(&local_host_ips);
             pc.on_ice_candidate(Box::new(move |cand| {
                 let sig_pool = sig_pool.clone();
                 let sid = sid.clone();
+                let local_ips_ref = Arc::clone(&local_ips_ref);
                 Box::pin(async move {
                     let Some(c) = cand else { return };
+                    if c.typ == RTCIceCandidateType::Host {
+                        let ip = normalize_ip_addr(&c.address);
+                        if !is_unspecified_ip(&ip) {
+                            local_ips_ref.lock().await.insert(ip);
+                        }
+                    } else if !c.related_address.is_empty() {
+                        let ip = normalize_ip_addr(&c.related_address);
+                        if !is_unspecified_ip(&ip) {
+                            local_ips_ref.lock().await.insert(ip);
+                        }
+                    }
                     let Ok(init) = c.to_json() else { return };
                     if init.candidate.trim().is_empty() {
                         return;
@@ -163,18 +181,63 @@ impl ActiveRtcSession {
             }));
         }
 
-        // Monitor peer connection lifecycle
+        // Monitor peer connection lifecycle & reject same-machine self-connections
         {
             let alive_ref = Arc::clone(&alive);
             let shutdown = shutdown_tx.clone();
             let sid = params.session_id.clone();
+            let sig_pool = params.signal_pool.clone();
+            let local_ips_ref = Arc::clone(&local_host_ips);
+            let input_ref = input.clone();
+            let pc_weak = Arc::downgrade(&pc);
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let alive_ref = Arc::clone(&alive_ref);
                 let shutdown = shutdown.clone();
                 let sid = sid.clone();
+                let sig_pool = sig_pool.clone();
+                let local_ips_ref = Arc::clone(&local_ips_ref);
+                let input_ref = input_ref.clone();
+                let pc_weak = pc_weak.clone();
                 Box::pin(async move {
                     info!(session_id = %sid, state = ?state, "WebRTC peer connection state changed");
-                    if matches!(
+                    if state == RTCPeerConnectionState::Connected {
+                        let allow_self = std::env::var("AGGREGATE_ALLOW_SELF_CONNECT")
+                            .ok()
+                            .as_deref()
+                            == Some("1");
+                        if !allow_self {
+                            // Spawn off the callback so inspecting stats / closing pc
+                            // never re-enters on_peer_connection_state_change_handler's mutex.
+                            tokio::spawn(async move {
+                                let Some(pc_ref) = pc_weak.upgrade() else {
+                                    return;
+                                };
+                                if let Some((local_addr, remote_addr)) =
+                                    detect_same_machine_connection(&pc_ref, &local_ips_ref).await
+                                {
+                                    warn!(
+                                        session_id = %sid,
+                                        local = %local_addr,
+                                        remote = %remote_addr,
+                                        "Rejected self-connection from the same machine"
+                                    );
+                                    let disconnect = SignalPayload::Disconnect {
+                                        v: 1,
+                                        session_id: sid.clone(),
+                                        reason: Some("self-connect".to_string()),
+                                        ts: now_unix_ms(),
+                                    };
+                                    if let Err(err) = sig_pool.publish_payload(&disconnect, vec![]) {
+                                        debug!(error = %err, "Failed to publish self-connect disconnect signal");
+                                    }
+                                    alive_ref.store(false, Ordering::SeqCst);
+                                    let _ = shutdown.send(true);
+                                    input_ref.shutdown();
+                                    let _ = pc_ref.close().await;
+                                }
+                            });
+                        }
+                    } else if matches!(
                         state,
                         RTCPeerConnectionState::Failed
                             | RTCPeerConnectionState::Disconnected
@@ -525,4 +588,232 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
     }
 
     debug!(session_id = %args.session_id, "Capture stream loop terminated");
+}
+
+fn normalize_ip_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let without_zone = unbracketed.split('%').next().unwrap_or(unbracketed);
+    let lower = without_zone.to_ascii_lowercase();
+    lower
+        .strip_prefix("::ffff:")
+        .map(str::to_string)
+        .unwrap_or(lower)
+}
+
+fn is_unspecified_ip(ip: &str) -> bool {
+    ip.is_empty() || ip == "0.0.0.0" || ip == "::"
+}
+
+fn is_loopback_ip(ip: &str) -> bool {
+    ip == "127.0.0.1" || ip == "::1" || ip.starts_with("127.") || ip == "localhost"
+}
+
+/// Returns true when the selected WebRTC ICE candidate pair terminates on the same machine.
+pub(crate) fn is_same_machine_ice_pair(
+    local_addr: &str,
+    remote_addr: &str,
+    local_ips: &HashSet<String>,
+) -> bool {
+    let remote = normalize_ip_addr(remote_addr);
+    if is_unspecified_ip(&remote) {
+        return false;
+    }
+    if is_loopback_ip(&remote) {
+        return true;
+    }
+    let local = normalize_ip_addr(local_addr);
+    if !is_unspecified_ip(&local) && local == remote {
+        return true;
+    }
+    local_ips.iter().any(|ip| {
+        let norm = normalize_ip_addr(ip);
+        !is_unspecified_ip(&norm) && norm == remote
+    })
+}
+
+/// Parses `RTCIceCandidatePair::fmt::Display` (`"(local) <proto> <typ> <ip>:<port>... <-> (remote) ..."`).
+fn parse_ice_pair_display(display: &str) -> Option<(String, String, String, String)> {
+    let (local_raw, remote_raw) = display.split_once(" <-> ")?;
+    let parse_side = |raw: &str, prefix: &str| -> Option<(String, String)> {
+        let rest = raw.trim().strip_prefix(prefix)?.trim();
+        let mut parts = rest.split_whitespace();
+        let _proto = parts.next()?;
+        let typ = parts.next()?.to_ascii_lowercase();
+        let addr_port = parts.next()?;
+        // For host/prflx candidates, related_address is empty so rsplit_once(':') yields the exact IP.
+        let (addr, _) = addr_port.rsplit_once(':')?;
+        Some((typ, addr.to_string()))
+    };
+    let (local_typ, local_addr) = parse_side(local_raw, "(local)")?;
+    let (remote_typ, remote_addr) = parse_side(remote_raw, "(remote)")?;
+    Some((local_typ, local_addr, remote_typ, remote_addr))
+}
+
+async fn detect_same_machine_connection(
+    pc: &RTCPeerConnection,
+    local_host_ips: &Mutex<HashSet<String>>,
+) -> Option<(String, String)> {
+    let mut local_ips = local_host_ips.lock().await.clone();
+
+    let stats = pc.get_stats().await;
+    let mut local_cands: HashMap<&str, &ICECandidateStats> = HashMap::new();
+    let mut remote_cands: HashMap<&str, &ICECandidateStats> = HashMap::new();
+    let mut pairs: Vec<&ICECandidatePairStats> = Vec::new();
+
+    for report in stats.reports.values() {
+        match report {
+            StatsReportType::LocalCandidate(cand) => {
+                if cand.candidate_type == CandidateType::Host {
+                    let ip = normalize_ip_addr(&cand.ip);
+                    if !is_unspecified_ip(&ip) {
+                        local_ips.insert(ip);
+                    }
+                }
+                local_cands.insert(cand.id.as_str(), cand);
+            }
+            StatsReportType::RemoteCandidate(cand) => {
+                remote_cands.insert(cand.id.as_str(), cand);
+            }
+            StatsReportType::CandidatePair(pair) => {
+                pairs.push(pair);
+            }
+            _ => {}
+        }
+    }
+
+    let selected_pair = pairs
+        .iter()
+        .copied()
+        .find(|p| p.nominated && p.state == CandidatePairState::Succeeded)
+        .or_else(|| pairs.iter().copied().find(|p| p.nominated))
+        .or_else(|| {
+            pairs
+                .iter()
+                .copied()
+                .find(|p| p.state == CandidatePairState::Succeeded)
+        });
+
+    if let Some(pair) = selected_pair {
+        if let (Some(local_cand), Some(remote_cand)) = (
+            local_cands.get(pair.local_candidate_id.as_str()),
+            remote_cands.get(pair.remote_candidate_id.as_str()),
+        ) {
+            if local_cand.candidate_type != CandidateType::Relay
+                && remote_cand.candidate_type != CandidateType::Relay
+            {
+                // Avoid NAT-hairpinning false positives (two different LAN devices behind the
+                // same router sharing a public srflx IP) by only equating local_addr when local
+                // is a host interface candidate.
+                let local_for_cmp = if local_cand.candidate_type == CandidateType::Host {
+                    local_cand.ip.as_str()
+                } else {
+                    ""
+                };
+                if is_same_machine_ice_pair(local_for_cmp, &remote_cand.ip, &local_ips) {
+                    return Some((local_cand.ip.clone(), remote_cand.ip.clone()));
+                }
+            }
+            return None;
+        }
+    }
+
+    if let Some(pair) = pc
+        .sctp()
+        .transport()
+        .ice_transport()
+        .get_selected_candidate_pair()
+        .await
+    {
+        if let Some((local_typ, local_addr, remote_typ, remote_addr)) =
+            parse_ice_pair_display(&pair.to_string())
+        {
+            if local_typ != "relay" && remote_typ != "relay" {
+                let local_for_cmp = if local_typ == "host" {
+                    local_addr.as_str()
+                } else {
+                    ""
+                };
+                if is_same_machine_ice_pair(local_for_cmp, &remote_addr, &local_ips) {
+                    return Some((local_addr, remote_addr));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_machine_detects_loopback_ipv4_and_ipv6() {
+        let local_ips = HashSet::new();
+        assert!(is_same_machine_ice_pair("192.168.1.175", "127.0.0.1", &local_ips));
+        assert!(is_same_machine_ice_pair("192.168.1.175", "127.0.1.1", &local_ips));
+        assert!(is_same_machine_ice_pair("", "::1", &local_ips));
+        assert!(is_same_machine_ice_pair("", "[::1]", &local_ips));
+        assert!(is_same_machine_ice_pair("", "::ffff:127.0.0.1", &local_ips));
+    }
+
+    #[test]
+    fn same_machine_detects_matching_lan_ip() {
+        let local_ips = HashSet::new();
+        assert!(is_same_machine_ice_pair(
+            "192.168.1.175",
+            "192.168.1.175",
+            &local_ips
+        ));
+        assert!(is_same_machine_ice_pair(
+            "[FE80::1234%en0]",
+            "fe80::1234",
+            &local_ips
+        ));
+    }
+
+    #[test]
+    fn same_machine_detects_secondary_nic_ip_in_local_ips() {
+        let mut local_ips = HashSet::new();
+        local_ips.insert("192.168.1.175".to_string());
+        local_ips.insert("10.0.0.42".to_string());
+        assert!(is_same_machine_ice_pair(
+            "192.168.1.175",
+            "10.0.0.42",
+            &local_ips
+        ));
+    }
+
+    #[test]
+    fn distinct_peer_lan_ip_and_empty_addrs_are_allowed() {
+        let mut local_ips = HashSet::new();
+        local_ips.insert("192.168.1.175".to_string());
+        local_ips.insert("10.0.0.42".to_string());
+        assert!(!is_same_machine_ice_pair(
+            "192.168.1.175",
+            "192.168.1.42",
+            &local_ips
+        ));
+        assert!(!is_same_machine_ice_pair("", "", &local_ips));
+        assert!(!is_same_machine_ice_pair("0.0.0.0", "0.0.0.0", &local_ips));
+    }
+
+    #[test]
+    fn parses_ice_candidate_pair_display_strings() {
+        let sample = "(local) udp host 192.168.1.175:51234 <-> (remote) udp prflx 192.168.1.175:54321";
+        let parsed = parse_ice_pair_display(sample).expect("pair display should parse");
+        assert_eq!(parsed.0, "host");
+        assert_eq!(parsed.1, "192.168.1.175");
+        assert_eq!(parsed.2, "prflx");
+        assert_eq!(parsed.3, "192.168.1.175");
+
+        let v6 = "(local) udp host fe80::1:51234 <-> (remote) udp host ::1:54321";
+        let parsed_v6 = parse_ice_pair_display(v6).expect("ipv6 pair display should parse");
+        assert_eq!(parsed_v6.1, "fe80::1");
+        assert_eq!(parsed_v6.3, "::1");
+    }
 }
