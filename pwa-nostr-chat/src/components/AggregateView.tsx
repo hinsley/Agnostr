@@ -78,7 +78,6 @@ const SPECIAL_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hin
 
 const MIN_LOCAL_ZOOM = 1.0
 const MAX_LOCAL_ZOOM = 3.5
-const SOFT_KEY_SENTINEL = ' '
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -722,6 +721,11 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
   const moveRafRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
+  const softPrevValueRef = useRef<string>('')
+  const softComposingRef = useRef<boolean>(false)
+  const softLastBackspaceAtRef = useRef<number>(0)
+  const softKeyboardOpenRef = useRef<boolean>(false)
+  const softKeyboardBlurredAtRef = useRef<number>(0)
 
   // Active touch gesture tracking
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map())
@@ -866,11 +870,12 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   )
 
   const clearLatchedModifiers = useCallback(() => {
-    setModifiers((prev) =>
-      prev.ctrl || prev.alt || prev.meta || prev.shift
-        ? { ctrl: false, alt: false, meta: false, shift: false }
-        : prev
-    )
+    const cur = modifiersRef.current
+    if (cur.ctrl || cur.alt || cur.meta || cur.shift) {
+      const cleared: ModifierLatchState = { ctrl: false, alt: false, meta: false, shift: false }
+      modifiersRef.current = cleared
+      setModifiers(cleared)
+    }
   }, [])
 
   const toggleDragLock = useCallback(() => {
@@ -1195,92 +1200,232 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     })
   }
 
-  // Native Mobile Soft Keyboard Bridge
+  // Native Mobile Soft Keyboard Bridge (IME-safe LCP diff buffer + explicit modifier chords)
+  const sendKeyTapWithLatchedMods = useCallback(
+    (key: string, code: string, extraMods?: Partial<ModifierLatchState>) => {
+      const m = modifiersRef.current
+      const ctrl = Boolean(m.ctrl || extraMods?.ctrl)
+      const alt = Boolean(m.alt || extraMods?.alt)
+      const meta = Boolean(m.meta || extraMods?.meta)
+      const shift = Boolean(m.shift || extraMods?.shift)
+
+      const activeModKeys: Array<{ key: string; code: string }> = []
+      if (ctrl) activeModKeys.push({ key: 'Control', code: 'ControlLeft' })
+      if (alt) activeModKeys.push({ key: 'Alt', code: 'AltLeft' })
+      if (meta) activeModKeys.push({ key: 'Meta', code: 'MetaLeft' })
+      if (shift) activeModKeys.push({ key: 'Shift', code: 'ShiftLeft' })
+
+      for (const mod of activeModKeys) {
+        aggregate.sendKey('down', {
+          code: mod.code,
+          key: mod.key,
+          ctrl,
+          alt,
+          meta,
+          shift,
+        })
+      }
+
+      const effectiveCode = code || key
+      aggregate.sendKey('down', {
+        code: effectiveCode,
+        key,
+        ctrl,
+        alt,
+        meta,
+        shift,
+      })
+      aggregate.sendKey('up', {
+        code: effectiveCode,
+        key,
+        ctrl,
+        alt,
+        meta,
+        shift,
+      })
+
+      for (let i = activeModKeys.length - 1; i >= 0; i--) {
+        const mod = activeModKeys[i]
+        aggregate.sendKey('up', {
+          code: mod.code,
+          key: mod.key,
+          ctrl: false,
+          alt: false,
+          meta: false,
+          shift: false,
+        })
+      }
+
+      if (m.ctrl || m.alt || m.meta || m.shift) {
+        clearLatchedModifiers()
+      }
+    },
+    [aggregate, clearLatchedModifiers]
+  )
+
+  const sendDedupedSoftBackspace = useCallback(
+    (extraMods?: Partial<ModifierLatchState>) => {
+      const now = performance.now()
+      if (now - softLastBackspaceAtRef.current < 40) return
+      softLastBackspaceAtRef.current = now
+      sendKeyTapWithLatchedMods('Backspace', 'Backspace', extraMods)
+    },
+    [sendKeyTapWithLatchedMods]
+  )
+
+  const syncSoftInputValue = useCallback(
+    (nextRaw: string, inputEl: HTMLInputElement) => {
+      const prevRaw = softPrevValueRef.current
+      if (nextRaw === prevRaw) {
+        if (
+          !softComposingRef.current &&
+          nextRaw.length > 0 &&
+          (nextRaw.length >= 48 || /[\s.,!?;:]$/.test(nextRaw))
+        ) {
+          inputEl.value = ''
+          softPrevValueRef.current = ''
+        }
+        return
+      }
+
+      const prevChars = Array.from(prevRaw)
+      const nextChars = Array.from(nextRaw)
+      const minLen = Math.min(prevChars.length, nextChars.length)
+      let lcp = 0
+      while (lcp < minLen && prevChars[lcp] === nextChars[lcp]) {
+        lcp++
+      }
+
+      const deletes = prevChars.length - lcp
+      for (let i = 0; i < deletes; i++) {
+        aggregate.sendKey('down', { code: 'Backspace', key: 'Backspace' })
+        aggregate.sendKey('up', { code: 'Backspace', key: 'Backspace' })
+      }
+
+      const inserted = nextChars.slice(lcp).join('')
+      let usedShortcut = false
+      if (inserted.length > 0) {
+        const m = modifiersRef.current
+        const hasChordMod = m.ctrl || m.alt || m.meta
+        if (hasChordMod && inserted.length === 1) {
+          usedShortcut = true
+          sendKeyTapWithLatchedMods(inserted, keyCodeForSingleChar(inserted))
+        } else {
+          const textToSend =
+            m.shift && inserted.length === 1 ? inserted.toUpperCase() : inserted
+          aggregate.sendText(textToSend)
+          if (m.shift) clearLatchedModifiers()
+        }
+      }
+
+      softPrevValueRef.current = nextRaw
+
+      if (
+        !softComposingRef.current &&
+        (usedShortcut || nextRaw.length >= 48 || /[\s.,!?;:]$/.test(nextRaw))
+      ) {
+        inputEl.value = ''
+        softPrevValueRef.current = ''
+      }
+    },
+    [aggregate, clearLatchedModifiers, sendKeyTapWithLatchedMods]
+  )
+
+  const preserveSoftKeyboardFocus = useCallback(() => {
+    const input = softKeyInputRef.current
+    if (!input) return
+    const wasOpen =
+      softKeyboardOpenRef.current || performance.now() - softKeyboardBlurredAtRef.current < 350
+    if (wasOpen && document.activeElement !== input) {
+      input.focus({ preventScroll: true })
+    }
+  }, [])
+
+  const toggleModifierLatch = useCallback(
+    (mod: keyof ModifierLatchState) => {
+      onPlaySound?.('click')
+      const next: ModifierLatchState = {
+        ...modifiersRef.current,
+        [mod]: !modifiersRef.current[mod],
+      }
+      modifiersRef.current = next
+      setModifiers(next)
+      preserveSoftKeyboardFocus()
+    },
+    [onPlaySound, preserveSoftKeyboardFocus]
+  )
+
   const handleToggleSoftKeyboard = useCallback(() => {
     onPlaySound?.('click')
     const input = softKeyInputRef.current
     if (!input) return
     if (softKeyboardOpen && document.activeElement === input) {
+      softKeyboardOpenRef.current = false
       input.blur()
       setSoftKeyboardOpen(false)
     } else {
-      input.value = SOFT_KEY_SENTINEL
+      input.value = ''
+      softPrevValueRef.current = ''
+      softComposingRef.current = false
+      softKeyboardOpenRef.current = true
       input.focus({ preventScroll: true })
-      try {
-        input.setSelectionRange(1, 1)
-      } catch {
-        // ignore
-      }
       setSoftKeyboardOpen(true)
     }
   }, [onPlaySound, softKeyboardOpen])
 
-  const handleSoftInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value
-    if (val.length === 0) {
-      // Backspace deleted the sentinel character
-      const m = modifiersRef.current
-      aggregate.sendKey('down', {
-        code: 'Backspace',
-        key: 'Backspace',
-        ctrl: m.ctrl,
-        alt: m.alt,
-        meta: m.meta,
-        shift: m.shift,
-      })
-      aggregate.sendKey('up', {
-        code: 'Backspace',
-        key: 'Backspace',
-        ctrl: m.ctrl,
-        alt: m.alt,
-        meta: m.meta,
-        shift: m.shift,
-      })
-      clearLatchedModifiers()
-    } else {
-      const inserted = val.startsWith(SOFT_KEY_SENTINEL) ? val.slice(1) : val
-      if (inserted.length > 0) {
-        const m = modifiersRef.current
-        const hasMod = m.ctrl || m.alt || m.meta
-        if (hasMod && inserted.length === 1) {
-          const ch = inserted[0]
-          const code = keyCodeForSingleChar(ch)
-          aggregate.sendKey('down', {
-            code,
-            key: ch,
-            ctrl: m.ctrl,
-            alt: m.alt,
-            meta: m.meta,
-            shift: m.shift,
-          })
-          aggregate.sendKey('up', {
-            code,
-            key: ch,
-            ctrl: m.ctrl,
-            alt: m.alt,
-            meta: m.meta,
-            shift: m.shift,
-          })
-          clearLatchedModifiers()
-        } else {
-          aggregate.sendText(inserted)
-          if (m.shift) clearLatchedModifiers()
+  // Attach native `beforeinput` listener (React's synthetic `onBeforeInput` only maps
+  // keypress/textInput/compositionend/paste and never receives `deleteContentBackward`).
+  useEffect(() => {
+    const inputEl = softKeyInputRef.current
+    if (!inputEl) return
+    const onNativeBeforeInput = (ev: InputEvent) => {
+      if (
+        (ev.inputType === 'deleteContentBackward' ||
+          ev.inputType === 'deleteWordBackward' ||
+          ev.inputType === 'deleteSoftLineBackward') &&
+        inputEl.value.length === 0
+      ) {
+        ev.preventDefault()
+        sendDedupedSoftBackspace()
+        return
+      }
+      if (ev.inputType === 'insertLineBreak' || ev.inputType === 'insertParagraph') {
+        ev.preventDefault()
+        if (inputEl.value !== softPrevValueRef.current) {
+          syncSoftInputValue(inputEl.value, inputEl)
         }
+        inputEl.value = ''
+        softPrevValueRef.current = ''
+        softComposingRef.current = false
+        sendKeyTapWithLatchedMods('Enter', 'Enter')
       }
     }
-    e.target.value = SOFT_KEY_SENTINEL
-    try {
-      e.target.setSelectionRange(1, 1)
-    } catch {
-      // ignore
+    inputEl.addEventListener('beforeinput', onNativeBeforeInput)
+    return () => {
+      inputEl.removeEventListener('beforeinput', onNativeBeforeInput)
     }
-  }
+  }, [sendDedupedSoftBackspace, sendKeyTapWithLatchedMods, syncSoftInputValue])
 
   const handleSoftInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace' || e.code === 'Backspace') {
+      if (e.currentTarget.value.length === 0) {
+        e.preventDefault()
+        sendDedupedSoftBackspace({
+          ctrl: e.ctrlKey,
+          alt: e.altKey,
+          meta: e.metaKey,
+          shift: e.shiftKey,
+        })
+      }
+      return
+    }
+
     const specialKeys = new Set([
+      'Backspace',
       'Enter',
       'Tab',
       'Escape',
+      'Delete',
       'ArrowUp',
       'ArrowDown',
       'ArrowLeft',
@@ -1288,24 +1433,20 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     ])
     if (!specialKeys.has(e.key)) return
     e.preventDefault()
-    const m = modifiersRef.current
-    aggregate.sendKey('down', {
-      code: e.code || e.key,
-      key: e.key,
-      ctrl: e.ctrlKey || m.ctrl,
-      alt: e.altKey || m.alt,
-      meta: e.metaKey || m.meta,
-      shift: e.shiftKey || m.shift,
+    if (e.key === 'Enter') {
+      if (e.currentTarget.value !== softPrevValueRef.current) {
+        syncSoftInputValue(e.currentTarget.value, e.currentTarget)
+      }
+      e.currentTarget.value = ''
+      softPrevValueRef.current = ''
+      softComposingRef.current = false
+    }
+    sendKeyTapWithLatchedMods(e.key, e.code || e.key, {
+      ctrl: e.ctrlKey,
+      alt: e.altKey,
+      meta: e.metaKey,
+      shift: e.shiftKey,
     })
-    aggregate.sendKey('up', {
-      code: e.code || e.key,
-      key: e.key,
-      ctrl: e.ctrlKey || m.ctrl,
-      alt: e.altKey || m.alt,
-      meta: e.metaKey || m.meta,
-      shift: e.shiftKey || m.shift,
-    })
-    clearLatchedModifiers()
   }
 
   const handleToggleFullscreen = async () => {
@@ -1335,24 +1476,13 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const handleSendQuickKey = (key: string, code: string) => {
     onPlaySound?.('click')
-    const m = modifiersRef.current
-    aggregate.sendKey('down', {
-      code,
-      key,
-      ctrl: m.ctrl,
-      alt: m.alt,
-      meta: m.meta,
-      shift: m.shift,
-    })
-    aggregate.sendKey('up', {
-      code,
-      key,
-      ctrl: m.ctrl,
-      alt: m.alt,
-      meta: m.meta,
-      shift: m.shift,
-    })
-    clearLatchedModifiers()
+    const input = softKeyInputRef.current
+    if (input && !softComposingRef.current && input.value.length > 0) {
+      input.value = ''
+      softPrevValueRef.current = ''
+    }
+    sendKeyTapWithLatchedMods(key, code)
+    preserveSoftKeyboardFocus()
   }
 
   const phaseHeadline =
@@ -1380,18 +1510,36 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       <input
         ref={softKeyInputRef}
         type="text"
+        inputMode="text"
         className="ag-agg-softkey-input"
-        defaultValue={SOFT_KEY_SENTINEL}
+        defaultValue=""
         autoComplete="off"
         autoCorrect="off"
-        autoCapitalize="off"
+        autoCapitalize="none"
         spellCheck={false}
-        enterKeyHint="send"
+        enterKeyHint="enter"
         aria-label="Remote desktop keyboard input"
-        onChange={handleSoftInputChange}
+        onCompositionStart={() => {
+          softComposingRef.current = true
+        }}
+        onCompositionEnd={(e) => {
+          softComposingRef.current = false
+          syncSoftInputValue(e.currentTarget.value, e.currentTarget)
+        }}
+        onChange={(e) => syncSoftInputValue(e.target.value, e.target)}
         onKeyDown={handleSoftInputKeyDown}
-        onFocus={() => setSoftKeyboardOpen(true)}
-        onBlur={() => setSoftKeyboardOpen(false)}
+        onFocus={(e) => {
+          softPrevValueRef.current = e.currentTarget.value
+          softComposingRef.current = false
+          softKeyboardOpenRef.current = true
+          setSoftKeyboardOpen(true)
+        }}
+        onBlur={() => {
+          softComposingRef.current = false
+          softKeyboardOpenRef.current = false
+          softKeyboardBlurredAtRef.current = performance.now()
+          setSoftKeyboardOpen(false)
+        }}
       />
 
       {/* Top Viewer Control Bar */}
@@ -1489,6 +1637,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           <button
             type="button"
             className={`ag-agg-ctrl-btn${softKeyboardOpen ? ' active' : ''}`}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={handleToggleSoftKeyboard}
             aria-pressed={softKeyboardOpen}
             title="Toggle on-screen keyboard"
@@ -1921,6 +2070,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 type="button"
                 className={`ag-agg-touch-btn${softKeyboardOpen ? ' active' : ''}`}
                 aria-pressed={softKeyboardOpen}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={handleToggleSoftKeyboard}
               >
                 <Keyboard size={13} />
@@ -1966,10 +2116,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                   type="button"
                   className={`ag-agg-touch-btn mono${modifiers[mod.id] ? ' active' : ''}`}
                   aria-pressed={modifiers[mod.id]}
-                  onClick={() => {
-                    onPlaySound?.('click')
-                    setModifiers((prev) => ({ ...prev, [mod.id]: !prev[mod.id] }))
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => toggleModifierLatch(mod.id)}
                 >
                   {mod.label}
                 </button>
@@ -1978,6 +2126,18 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
               <button
                 type="button"
                 className="ag-agg-touch-btn mono"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleSendQuickKey('Backspace', 'Backspace')}
+                aria-label="Backspace"
+                title="Backspace"
+              >
+                ⌫
+              </button>
+
+              <button
+                type="button"
+                className="ag-agg-touch-btn mono"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleSendQuickKey('Escape', 'Escape')}
               >
                 Esc
@@ -1986,6 +2146,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
               <button
                 type="button"
                 className="ag-agg-touch-btn mono"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleSendQuickKey('Tab', 'Tab')}
               >
                 Tab
