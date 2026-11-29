@@ -7,6 +7,9 @@ import type {
   AggregateInstallCommands,
   AggregateOs,
   AggregateQualityPreset,
+  AggregateScaleMode,
+  AggregateSyncedSettings,
+  AggregateTouchMode,
 } from '../types/aggregate.ts'
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
 
@@ -28,8 +31,13 @@ export const AGGREGATE_SIGNAL_TAG = 'agnostr-aggregate-v1'
 /** NIP-78 `d` tag for self-encrypted Aggregate authorized host list */
 export const AGGREGATE_HOSTS_D_TAG = 'agnostr:aggregate:hosts:v1'
 
-/** LocalStorage key storing per-owner Aggregate authorized host lists */
+/** LocalStorage key storing per-owner Aggregate authorized host lists (legacy compatible) */
 export const AGGREGATE_HOSTS_STORAGE_KEY = 'agnostr:v1:aggregate_hosts'
+
+/** LocalStorage key storing full per-owner Aggregate synced state (hosts + tombstones + settings) */
+export const AGGREGATE_SYNC_STATE_STORAGE_KEY = 'agnostr:v1:aggregate_sync_state'
+
+const MAX_AGGREGATE_REMOVED_TOMBSTONES = 128
 
 /** Default Nostr relays shared byte-for-byte with the native aggregate-host daemon */
 export const AGGREGATE_DEFAULT_RELAYS: readonly string[] = [
@@ -196,6 +204,7 @@ export interface StoredAggregateHostRecord {
   deviceId: string
   name: string
   customLabel?: string
+  labelUpdatedAt?: number
   os: AggregateOs
   arch: string
   version: string
@@ -203,12 +212,29 @@ export interface StoredAggregateHostRecord {
   capabilities: string[]
   addedAt: number
   lastSeenAt: number
+  updatedAt?: number
 }
 
 export interface AggregateSyncedHostListPayload {
   v: 1
   updatedAt: number
   hosts: StoredAggregateHostRecord[]
+  removedHosts?: Record<string, number>
+  settings?: AggregateSyncedSettings
+}
+
+export interface CachedAggregateSyncState {
+  hosts: StoredAggregateHostRecord[]
+  removedHosts: Record<string, number>
+  settings: AggregateSyncedSettings
+  updatedAt: number
+}
+
+export interface AggregateSyncMergeResult {
+  state: CachedAggregateSyncState
+  changed: boolean
+  needsRepublish: boolean
+  addedHostPubkeys: string[]
 }
 
 export interface ParsedAggregateSignal {
@@ -1001,8 +1027,185 @@ export async function parseAggregateSignalEvent(
 }
 
 /* --------------------------------------------------------------------------
-   NIP-78 (kind: 30078) Encrypted Authorized Host Fleet Sync + Local Cache
+   NIP-78 (kind: 30078) Encrypted Authorized Host Fleet & Settings CRDT Sync
    -------------------------------------------------------------------------- */
+
+function isValidQualityPreset(raw: unknown): raw is AggregateQualityPreset {
+  return raw === 'auto' || raw === 'crisp' || raw === 'balanced' || raw === 'low'
+}
+
+function isValidScaleMode(raw: unknown): raw is AggregateScaleMode {
+  return raw === 'fit' || raw === 'actual'
+}
+
+function isValidTouchMode(raw: unknown): raw is AggregateTouchMode {
+  return raw === 'trackpad' || raw === 'direct'
+}
+
+function sanitizeTimestamp(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+}
+
+export function createDefaultAggregateSettings(): AggregateSyncedSettings {
+  return {
+    defaultQuality: 'auto',
+    scaleMode: 'fit',
+    mobileTouchMode: 'trackpad',
+    desktopTouchMode: 'direct',
+    touchBarCollapsed: false,
+    preferredDisplayByHost: {},
+    preferredQualityByHost: {},
+    fieldUpdatedAt: {
+      defaultQuality: 0,
+      scaleMode: 0,
+      mobileTouchMode: 0,
+      desktopTouchMode: 0,
+      touchBarCollapsed: 0,
+    },
+    preferredDisplayUpdatedAt: {},
+    preferredQualityUpdatedAt: {},
+    updatedAt: 0,
+  }
+}
+
+export function sanitizeRemovedHosts(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const entries: Array<[string, number]> = []
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isHex64(key)) continue
+    const ts = sanitizeTimestamp(val)
+    if (ts <= 0) continue
+    entries.push([key.trim().toLowerCase(), ts])
+  }
+  entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  const out: Record<string, number> = {}
+  for (const [pk, ts] of entries.slice(0, MAX_AGGREGATE_REMOVED_TOMBSTONES)) {
+    out[pk] = ts
+  }
+  return out
+}
+
+export function sanitizeAggregateSettings(
+  raw: unknown,
+  fallbackUpdatedAt = 0
+): AggregateSyncedSettings {
+  const defaults = createDefaultAggregateSettings()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaults
+  }
+  const r = raw as Record<string, unknown>
+  const fb = sanitizeTimestamp(fallbackUpdatedAt)
+  const rawFieldTs =
+    r.fieldUpdatedAt && typeof r.fieldUpdatedAt === 'object' && !Array.isArray(r.fieldUpdatedAt)
+      ? (r.fieldUpdatedAt as Record<string, unknown>)
+      : {}
+
+  const defaultQuality: AggregateQualityPreset = isValidQualityPreset(r.defaultQuality)
+    ? r.defaultQuality
+    : defaults.defaultQuality
+  const scaleMode: AggregateScaleMode = isValidScaleMode(r.scaleMode)
+    ? r.scaleMode
+    : defaults.scaleMode
+  const mobileTouchMode: AggregateTouchMode = isValidTouchMode(r.mobileTouchMode)
+    ? r.mobileTouchMode
+    : defaults.mobileTouchMode
+  const desktopTouchMode: AggregateTouchMode = isValidTouchMode(r.desktopTouchMode)
+    ? r.desktopTouchMode
+    : defaults.desktopTouchMode
+  const touchBarCollapsed: boolean =
+    typeof r.touchBarCollapsed === 'boolean' ? r.touchBarCollapsed : defaults.touchBarCollapsed
+
+  const fieldUpdatedAt = {
+    defaultQuality:
+      sanitizeTimestamp(rawFieldTs.defaultQuality) ||
+      (defaultQuality !== defaults.defaultQuality ? fb : 0),
+    scaleMode:
+      sanitizeTimestamp(rawFieldTs.scaleMode) || (scaleMode !== defaults.scaleMode ? fb : 0),
+    mobileTouchMode:
+      sanitizeTimestamp(rawFieldTs.mobileTouchMode) ||
+      (mobileTouchMode !== defaults.mobileTouchMode ? fb : 0),
+    desktopTouchMode:
+      sanitizeTimestamp(rawFieldTs.desktopTouchMode) ||
+      (desktopTouchMode !== defaults.desktopTouchMode ? fb : 0),
+    touchBarCollapsed:
+      sanitizeTimestamp(rawFieldTs.touchBarCollapsed) ||
+      (touchBarCollapsed !== defaults.touchBarCollapsed ? fb : 0),
+  }
+
+  const preferredDisplayByHost: Record<string, number> = {}
+  const preferredDisplayUpdatedAt: Record<string, number> = {}
+  const rawDispTs =
+    r.preferredDisplayUpdatedAt &&
+    typeof r.preferredDisplayUpdatedAt === 'object' &&
+    !Array.isArray(r.preferredDisplayUpdatedAt)
+      ? (r.preferredDisplayUpdatedAt as Record<string, unknown>)
+      : {}
+  if (
+    r.preferredDisplayByHost &&
+    typeof r.preferredDisplayByHost === 'object' &&
+    !Array.isArray(r.preferredDisplayByHost)
+  ) {
+    let count = 0
+    for (const [key, val] of Object.entries(r.preferredDisplayByHost as Record<string, unknown>)) {
+      if (count >= 64 || !isHex64(key)) continue
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue
+      const pk = key.trim().toLowerCase()
+      preferredDisplayByHost[pk] = Math.max(0, Math.min(15, Math.trunc(val)))
+      const ts = sanitizeTimestamp(rawDispTs[key] ?? rawDispTs[pk]) || fb
+      if (ts > 0) preferredDisplayUpdatedAt[pk] = ts
+      count += 1
+    }
+  }
+
+  const preferredQualityByHost: Record<string, AggregateQualityPreset> = {}
+  const preferredQualityUpdatedAt: Record<string, number> = {}
+  const rawQualTs =
+    r.preferredQualityUpdatedAt &&
+    typeof r.preferredQualityUpdatedAt === 'object' &&
+    !Array.isArray(r.preferredQualityUpdatedAt)
+      ? (r.preferredQualityUpdatedAt as Record<string, unknown>)
+      : {}
+  if (
+    r.preferredQualityByHost &&
+    typeof r.preferredQualityByHost === 'object' &&
+    !Array.isArray(r.preferredQualityByHost)
+  ) {
+    let count = 0
+    for (const [key, val] of Object.entries(r.preferredQualityByHost as Record<string, unknown>)) {
+      if (count >= 64 || !isHex64(key) || !isValidQualityPreset(val)) continue
+      const pk = key.trim().toLowerCase()
+      preferredQualityByHost[pk] = val
+      const ts = sanitizeTimestamp(rawQualTs[key] ?? rawQualTs[pk]) || fb
+      if (ts > 0) preferredQualityUpdatedAt[pk] = ts
+      count += 1
+    }
+  }
+
+  const maxTs = Math.max(
+    sanitizeTimestamp(r.updatedAt),
+    fieldUpdatedAt.defaultQuality,
+    fieldUpdatedAt.scaleMode,
+    fieldUpdatedAt.mobileTouchMode,
+    fieldUpdatedAt.desktopTouchMode,
+    fieldUpdatedAt.touchBarCollapsed,
+    ...Object.values(preferredDisplayUpdatedAt),
+    ...Object.values(preferredQualityUpdatedAt)
+  )
+
+  return {
+    defaultQuality,
+    scaleMode,
+    mobileTouchMode,
+    desktopTouchMode,
+    touchBarCollapsed,
+    preferredDisplayByHost,
+    preferredQualityByHost,
+    fieldUpdatedAt,
+    preferredDisplayUpdatedAt,
+    preferredQualityUpdatedAt,
+    updatedAt: maxTs,
+  }
+}
 
 function sanitizeStoredHostRecord(raw: unknown): StoredAggregateHostRecord | null {
   if (!raw || typeof raw !== 'object') return null
@@ -1021,6 +1224,7 @@ function sanitizeStoredHostRecord(raw: unknown): StoredAggregateHostRecord | nul
     typeof r.customLabel === 'string' && r.customLabel.trim()
       ? r.customLabel.trim().slice(0, 64)
       : undefined
+  const labelUpdatedAt = sanitizeTimestamp(r.labelUpdatedAt)
   const os = sanitizeOs(r.os)
   const arch = typeof r.arch === 'string' ? r.arch.trim().slice(0, 32) : 'unknown'
   const version = typeof r.version === 'string' ? r.version.trim().slice(0, 32) : '0.1.0'
@@ -1039,12 +1243,14 @@ function sanitizeStoredHostRecord(raw: unknown): StoredAggregateHostRecord | nul
     typeof r.lastSeenAt === 'number' && Number.isFinite(r.lastSeenAt) && r.lastSeenAt >= 0
       ? r.lastSeenAt
       : 0
+  const updatedAt = sanitizeTimestamp(r.updatedAt)
 
   return {
     hostPubkey,
     deviceId,
     name,
     ...(customLabel ? { customLabel } : {}),
+    ...(labelUpdatedAt > 0 ? { labelUpdatedAt } : {}),
     os,
     arch,
     version,
@@ -1052,6 +1258,7 @@ function sanitizeStoredHostRecord(raw: unknown): StoredAggregateHostRecord | nul
     capabilities,
     addedAt,
     lastSeenAt,
+    ...(updatedAt > 0 ? { updatedAt } : {}),
   }
 }
 
@@ -1075,7 +1282,9 @@ export function loadCachedAuthorizedHosts(ownerPubkey: string): StoredAggregateH
       const clean = sanitizeStoredHostRecord(item)
       if (clean) byPk.set(clean.hostPubkey, clean)
     }
-    return Array.from(byPk.values()).sort((a, b) => a.addedAt - b.addedAt)
+    return Array.from(byPk.values()).sort(
+      (a, b) => a.addedAt - b.addedAt || a.hostPubkey.localeCompare(b.hostPubkey)
+    )
   } catch {
     return []
   }
@@ -1111,24 +1320,544 @@ export function clearCachedAuthorizedHosts(): void {
   }
 }
 
+export function loadCachedAggregateSyncState(ownerPubkey: string): CachedAggregateSyncState {
+  const emptyState: CachedAggregateSyncState = {
+    hosts: [],
+    removedHosts: {},
+    settings: createDefaultAggregateSettings(),
+    updatedAt: 0,
+  }
+  if (!isHex64(ownerPubkey)) return emptyState
+  const ownerPk = ownerPubkey.trim().toLowerCase()
+  try {
+    const raw = localStorage.getItem(AGGREGATE_SYNC_STATE_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const entry = (parsed as Record<string, unknown>)[ownerPk]
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          const rec = entry as Record<string, unknown>
+          const hosts: StoredAggregateHostRecord[] = []
+          const seen = new Set<string>()
+          if (Array.isArray(rec.hosts)) {
+            for (const item of rec.hosts) {
+              const clean = sanitizeStoredHostRecord(item)
+              if (!clean || seen.has(clean.hostPubkey)) continue
+              seen.add(clean.hostPubkey)
+              hosts.push(clean)
+            }
+          }
+          hosts.sort((a, b) => a.addedAt - b.addedAt || a.hostPubkey.localeCompare(b.hostPubkey))
+          const updatedAt = sanitizeTimestamp(rec.updatedAt)
+          return {
+            hosts: hosts.slice(0, 64),
+            removedHosts: sanitizeRemovedHosts(rec.removedHosts),
+            settings: sanitizeAggregateSettings(rec.settings, updatedAt),
+            updatedAt,
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to legacy migration
+  }
+
+  // Migrate smoothly from legacy host-only cache if new sync-state key is absent
+  const legacyHosts = loadCachedAuthorizedHosts(ownerPk)
+  const latestHostTs = legacyHosts.reduce(
+    (max, h) => Math.max(max, h.updatedAt ?? h.addedAt),
+    0
+  )
+  return {
+    hosts: legacyHosts,
+    removedHosts: {},
+    settings: createDefaultAggregateSettings(),
+    updatedAt: latestHostTs,
+  }
+}
+
+export function saveCachedAggregateSyncState(
+  ownerPubkey: string,
+  state: CachedAggregateSyncState
+): void {
+  if (!isHex64(ownerPubkey)) return
+  const ownerPk = ownerPubkey.trim().toLowerCase()
+  const cleanHosts = state.hosts.slice(0, 64)
+  try {
+    let map: Record<string, CachedAggregateSyncState> = {}
+    const existingRaw = localStorage.getItem(AGGREGATE_SYNC_STATE_STORAGE_KEY)
+    if (existingRaw) {
+      const parsed = JSON.parse(existingRaw) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        map = { ...(parsed as Record<string, CachedAggregateSyncState>) }
+      }
+    }
+    map[ownerPk] = {
+      hosts: cleanHosts,
+      removedHosts: sanitizeRemovedHosts(state.removedHosts),
+      settings: sanitizeAggregateSettings(state.settings, state.updatedAt),
+      updatedAt: sanitizeTimestamp(state.updatedAt),
+    }
+    localStorage.setItem(AGGREGATE_SYNC_STATE_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore storage quota errors
+  }
+  // Keep legacy host list storage in sync for backward compatibility
+  saveCachedAuthorizedHosts(ownerPk, cleanHosts)
+}
+
+export function clearCachedAggregateSyncState(): void {
+  try {
+    localStorage.removeItem(AGGREGATE_SYNC_STATE_STORAGE_KEY)
+  } catch {
+    // Ignore storage errors
+  }
+  clearCachedAuthorizedHosts()
+}
+
+function sameDisplays(
+  a: readonly AggregateDisplayInfo[],
+  b: readonly AggregateDisplayInfo[]
+): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].name !== b[i].name ||
+      a[i].width !== b[i].width ||
+      a[i].height !== b[i].height ||
+      a[i].isPrimary !== b[i].isPrimary
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function sameNumberRecord(
+  a: Readonly<Record<string, number>>,
+  b: Readonly<Record<string, number>>
+): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false
+  }
+  return true
+}
+
+function sameStringRecord(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>
+): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false
+  }
+  return true
+}
+
+function sameHostRecord(
+  a: StoredAggregateHostRecord,
+  b: StoredAggregateHostRecord,
+  includeLastSeen: boolean
+): boolean {
+  const labelTsA = a.labelUpdatedAt ?? (a.customLabel ? (a.updatedAt ?? a.addedAt) : 0)
+  const labelTsB = b.labelUpdatedAt ?? (b.customLabel ? (b.updatedAt ?? b.addedAt) : 0)
+  const updatedTsA = a.updatedAt ?? a.addedAt
+  const updatedTsB = b.updatedAt ?? b.addedAt
+  return (
+    a.hostPubkey === b.hostPubkey &&
+    a.deviceId === b.deviceId &&
+    a.name === b.name &&
+    (a.customLabel ?? '') === (b.customLabel ?? '') &&
+    labelTsA === labelTsB &&
+    a.os === b.os &&
+    a.arch === b.arch &&
+    a.version === b.version &&
+    a.addedAt === b.addedAt &&
+    updatedTsA === updatedTsB &&
+    (!includeLastSeen || a.lastSeenAt === b.lastSeenAt) &&
+    sameDisplays(a.displays, b.displays) &&
+    sameStringList(a.capabilities, b.capabilities)
+  )
+}
+
+function sameSyncedSettings(a: AggregateSyncedSettings, b: AggregateSyncedSettings): boolean {
+  return (
+    a.defaultQuality === b.defaultQuality &&
+    a.scaleMode === b.scaleMode &&
+    a.mobileTouchMode === b.mobileTouchMode &&
+    a.desktopTouchMode === b.desktopTouchMode &&
+    a.touchBarCollapsed === b.touchBarCollapsed &&
+    a.fieldUpdatedAt.defaultQuality === b.fieldUpdatedAt.defaultQuality &&
+    a.fieldUpdatedAt.scaleMode === b.fieldUpdatedAt.scaleMode &&
+    a.fieldUpdatedAt.mobileTouchMode === b.fieldUpdatedAt.mobileTouchMode &&
+    a.fieldUpdatedAt.desktopTouchMode === b.fieldUpdatedAt.desktopTouchMode &&
+    a.fieldUpdatedAt.touchBarCollapsed === b.fieldUpdatedAt.touchBarCollapsed &&
+    sameNumberRecord(a.preferredDisplayByHost, b.preferredDisplayByHost) &&
+    sameNumberRecord(a.preferredDisplayUpdatedAt, b.preferredDisplayUpdatedAt) &&
+    sameStringRecord(a.preferredQualityByHost, b.preferredQualityByHost) &&
+    sameNumberRecord(a.preferredQualityUpdatedAt, b.preferredQualityUpdatedAt)
+  )
+}
+
+function sameSyncStates(
+  a: CachedAggregateSyncState,
+  b: CachedAggregateSyncState,
+  includeLastSeen: boolean
+): boolean {
+  if (a.hosts.length !== b.hosts.length) return false
+  for (let i = 0; i < a.hosts.length; i += 1) {
+    if (!sameHostRecord(a.hosts[i], b.hosts[i], includeLastSeen)) return false
+  }
+  if (!sameNumberRecord(a.removedHosts, b.removedHosts)) return false
+  if (!sameSyncedSettings(a.settings, b.settings)) return false
+  return true
+}
+
+function mergeLwwScalar<T extends string | boolean>(
+  localVal: T,
+  localTs: number,
+  remoteVal: T,
+  remoteTs: number
+): { value: T; ts: number } {
+  if (remoteTs > localTs) return { value: remoteVal, ts: remoteTs }
+  if (localTs > remoteTs) return { value: localVal, ts: localTs }
+  if (localVal === remoteVal) return { value: localVal, ts: localTs }
+  // Deterministic commutative tie-break when two devices mutate the same field in the exact same ms
+  return String(localVal) <= String(remoteVal)
+    ? { value: localVal, ts: localTs }
+    : { value: remoteVal, ts: remoteTs }
+}
+
+/**
+ * Pure deterministic CRDT / LWW merge between local cached sync state and an incoming
+ * NIP-78 (`kind: 30078`) remote payload. Commutative, idempotent, and echo-loop-free.
+ */
+export function mergeAggregateSyncState(
+  local: CachedAggregateSyncState,
+  remote: AggregateSyncedHostListPayload
+): AggregateSyncMergeResult {
+  const localRemoved = sanitizeRemovedHosts(local.removedHosts)
+  const remoteRemoved = sanitizeRemovedHosts(remote.removedHosts)
+
+  // 1. Tombstone union (max timestamp per host)
+  const combinedRemoved: Record<string, number> = { ...localRemoved }
+  for (const [pk, rTs] of Object.entries(remoteRemoved)) {
+    combinedRemoved[pk] = Math.max(combinedRemoved[pk] ?? 0, rTs)
+  }
+
+  // 2. Host union + tombstone dominance + per-host customLabel/metadata LWW
+  const localByPk = new Map<string, StoredAggregateHostRecord>()
+  for (const h of local.hosts) localByPk.set(h.hostPubkey, h)
+
+  const remoteByPk = new Map<string, StoredAggregateHostRecord>()
+  for (const h of remote.hosts) remoteByPk.set(h.hostPubkey, h)
+
+  const allHostPks = new Set<string>([...localByPk.keys(), ...remoteByPk.keys()])
+  const mergedHosts: StoredAggregateHostRecord[] = []
+  const addedHostPubkeys: string[] = []
+
+  for (const pk of allHostPks) {
+    const lh = localByPk.get(pk)
+    const rh = remoteByPk.get(pk)
+    const effectiveAddedAt = Math.max(lh?.addedAt ?? 0, rh?.addedAt ?? 0)
+    const removedAt = combinedRemoved[pk] ?? 0
+
+    if (removedAt > 0 && removedAt >= effectiveAddedAt) {
+      // Tombstone wins: host remains deleted
+      continue
+    }
+    if (removedAt > 0 && effectiveAddedAt > removedAt) {
+      // Re-added after removal: clear stale tombstone
+      delete combinedRemoved[pk]
+    }
+
+    if (lh && !rh) {
+      mergedHosts.push(lh)
+      continue
+    }
+    if (!lh && rh) {
+      mergedHosts.push(rh)
+      addedHostPubkeys.push(pk)
+      continue
+    }
+    if (!lh || !rh) continue
+
+    // Both sides have this host: merge customLabel with explicit LWW (preserving clears!)
+    const localLabelTs =
+      lh.labelUpdatedAt ?? (lh.customLabel ? (lh.updatedAt ?? lh.addedAt) : 0)
+    const remoteLabelTs =
+      rh.labelUpdatedAt ?? (rh.customLabel ? (rh.updatedAt ?? rh.addedAt) : 0)
+
+    let mergedLabel: string | undefined
+    let mergedLabelTs = 0
+    if (remoteLabelTs > localLabelTs) {
+      mergedLabel = rh.customLabel
+      mergedLabelTs = remoteLabelTs
+    } else if (localLabelTs > remoteLabelTs) {
+      mergedLabel = lh.customLabel
+      mergedLabelTs = localLabelTs
+    } else {
+      mergedLabelTs = localLabelTs
+      if (lh.customLabel && rh.customLabel) {
+        mergedLabel = lh.customLabel <= rh.customLabel ? lh.customLabel : rh.customLabel
+      } else {
+        // Legacy backward-compat when timestamps tie (e.g. both 0): keep non-empty label
+        mergedLabel = lh.customLabel || rh.customLabel
+      }
+    }
+
+    const localMetaScore = Math.max(lh.lastSeenAt, lh.updatedAt ?? lh.addedAt)
+    const remoteMetaScore = Math.max(rh.lastSeenAt, rh.updatedAt ?? rh.addedAt)
+    let pickRemote = remoteMetaScore > localMetaScore
+    if (remoteMetaScore === localMetaScore) {
+      if (isNewerHostVersion(lh.version, rh.version)) {
+        pickRemote = true
+      } else if (isNewerHostVersion(rh.version, lh.version)) {
+        pickRemote = false
+      } else if (rh.displays.length !== lh.displays.length) {
+        pickRemote = rh.displays.length > lh.displays.length
+      } else {
+        pickRemote = rh.name < lh.name
+      }
+    }
+    const primary = pickRemote ? rh : lh
+    const secondary = primary === rh ? lh : rh
+
+    const mergedUpdatedAt = Math.max(
+      lh.updatedAt ?? lh.addedAt,
+      rh.updatedAt ?? rh.addedAt,
+      mergedLabelTs
+    )
+
+    mergedHosts.push({
+      hostPubkey: pk,
+      deviceId: primary.deviceId || secondary.deviceId,
+      name: primary.name || secondary.name,
+      ...(mergedLabel ? { customLabel: mergedLabel } : {}),
+      ...(mergedLabelTs > 0 ? { labelUpdatedAt: mergedLabelTs } : {}),
+      os: primary.os !== 'unknown' ? primary.os : secondary.os,
+      arch: primary.arch !== 'unknown' ? primary.arch : secondary.arch,
+      version: primary.version || secondary.version,
+      displays: primary.displays.length > 0 ? primary.displays : secondary.displays,
+      capabilities:
+        primary.capabilities.length > 0 ? primary.capabilities : secondary.capabilities,
+      addedAt: effectiveAddedAt,
+      lastSeenAt: Math.max(lh.lastSeenAt, rh.lastSeenAt),
+      ...(mergedUpdatedAt > 0 ? { updatedAt: mergedUpdatedAt } : {}),
+    })
+  }
+
+  mergedHosts.sort((a, b) => a.addedAt - b.addedAt || a.hostPubkey.localeCompare(b.hostPubkey))
+  const finalHosts = mergedHosts.slice(0, 64)
+  const finalRemoved = sanitizeRemovedHosts(combinedRemoved)
+  const activeHostSet = new Set(finalHosts.map((h) => h.hostPubkey))
+
+  // 3. Settings per-field & per-host LWW merge
+  const ls = sanitizeAggregateSettings(local.settings, local.updatedAt)
+  const rs = remote.settings
+    ? sanitizeAggregateSettings(remote.settings, remote.updatedAt)
+    : createDefaultAggregateSettings()
+
+  const mDefaultQuality = mergeLwwScalar(
+    ls.defaultQuality,
+    ls.fieldUpdatedAt.defaultQuality,
+    rs.defaultQuality,
+    rs.fieldUpdatedAt.defaultQuality
+  )
+  const mScaleMode = mergeLwwScalar(
+    ls.scaleMode,
+    ls.fieldUpdatedAt.scaleMode,
+    rs.scaleMode,
+    rs.fieldUpdatedAt.scaleMode
+  )
+  const mMobileTouch = mergeLwwScalar(
+    ls.mobileTouchMode,
+    ls.fieldUpdatedAt.mobileTouchMode,
+    rs.mobileTouchMode,
+    rs.fieldUpdatedAt.mobileTouchMode
+  )
+  const mDesktopTouch = mergeLwwScalar(
+    ls.desktopTouchMode,
+    ls.fieldUpdatedAt.desktopTouchMode,
+    rs.desktopTouchMode,
+    rs.fieldUpdatedAt.desktopTouchMode
+  )
+  const mTouchBarCollapsed = mergeLwwScalar(
+    ls.touchBarCollapsed,
+    ls.fieldUpdatedAt.touchBarCollapsed,
+    rs.touchBarCollapsed,
+    rs.fieldUpdatedAt.touchBarCollapsed
+  )
+
+  const preferredDisplayByHost: Record<string, number> = {}
+  const preferredDisplayUpdatedAt: Record<string, number> = {}
+  const dispKeys = new Set([
+    ...Object.keys(ls.preferredDisplayByHost),
+    ...Object.keys(rs.preferredDisplayByHost),
+  ])
+  for (const pk of dispKeys) {
+    if (finalRemoved[pk] || !activeHostSet.has(pk)) continue
+    const hasL = pk in ls.preferredDisplayByHost
+    const hasR = pk in rs.preferredDisplayByHost
+    const lt = ls.preferredDisplayUpdatedAt[pk] ?? 0
+    const rt = rs.preferredDisplayUpdatedAt[pk] ?? 0
+    if (hasR && (!hasL || rt > lt || (rt === lt && rs.preferredDisplayByHost[pk] < ls.preferredDisplayByHost[pk]))) {
+      preferredDisplayByHost[pk] = rs.preferredDisplayByHost[pk]
+      if (rt > 0) preferredDisplayUpdatedAt[pk] = rt
+    } else if (hasL) {
+      preferredDisplayByHost[pk] = ls.preferredDisplayByHost[pk]
+      if (lt > 0) preferredDisplayUpdatedAt[pk] = lt
+    }
+  }
+
+  const preferredQualityByHost: Record<string, AggregateQualityPreset> = {}
+  const preferredQualityUpdatedAt: Record<string, number> = {}
+  const qualKeys = new Set([
+    ...Object.keys(ls.preferredQualityByHost),
+    ...Object.keys(rs.preferredQualityByHost),
+  ])
+  for (const pk of qualKeys) {
+    if (finalRemoved[pk] || !activeHostSet.has(pk)) continue
+    const hasL = pk in ls.preferredQualityByHost
+    const hasR = pk in rs.preferredQualityByHost
+    const lt = ls.preferredQualityUpdatedAt[pk] ?? 0
+    const rt = rs.preferredQualityUpdatedAt[pk] ?? 0
+    if (
+      hasR &&
+      (!hasL ||
+        rt > lt ||
+        (rt === lt && rs.preferredQualityByHost[pk] < ls.preferredQualityByHost[pk]))
+    ) {
+      preferredQualityByHost[pk] = rs.preferredQualityByHost[pk]
+      if (rt > 0) preferredQualityUpdatedAt[pk] = rt
+    } else if (hasL) {
+      preferredQualityByHost[pk] = ls.preferredQualityByHost[pk]
+      if (lt > 0) preferredQualityUpdatedAt[pk] = lt
+    }
+  }
+
+  const mergedSettingsUpdatedAt = Math.max(
+    ls.updatedAt,
+    rs.updatedAt,
+    mDefaultQuality.ts,
+    mScaleMode.ts,
+    mMobileTouch.ts,
+    mDesktopTouch.ts,
+    mTouchBarCollapsed.ts,
+    ...Object.values(preferredDisplayUpdatedAt),
+    ...Object.values(preferredQualityUpdatedAt)
+  )
+
+  const mergedSettings: AggregateSyncedSettings = {
+    defaultQuality: mDefaultQuality.value,
+    scaleMode: mScaleMode.value,
+    mobileTouchMode: mMobileTouch.value,
+    desktopTouchMode: mDesktopTouch.value,
+    touchBarCollapsed: mTouchBarCollapsed.value,
+    preferredDisplayByHost,
+    preferredQualityByHost,
+    fieldUpdatedAt: {
+      defaultQuality: mDefaultQuality.ts,
+      scaleMode: mScaleMode.ts,
+      mobileTouchMode: mMobileTouch.ts,
+      desktopTouchMode: mDesktopTouch.ts,
+      touchBarCollapsed: mTouchBarCollapsed.ts,
+    },
+    preferredDisplayUpdatedAt,
+    preferredQualityUpdatedAt,
+    updatedAt: mergedSettingsUpdatedAt,
+  }
+
+  const mergedUpdatedAt = Math.max(
+    sanitizeTimestamp(local.updatedAt),
+    sanitizeTimestamp(remote.updatedAt),
+    mergedSettingsUpdatedAt,
+    ...finalHosts.map((h) => Math.max(h.updatedAt ?? h.addedAt, h.labelUpdatedAt ?? 0)),
+    ...Object.values(finalRemoved)
+  )
+
+  const mergedState: CachedAggregateSyncState = {
+    hosts: finalHosts,
+    removedHosts: finalRemoved,
+    settings: mergedSettings,
+    updatedAt: mergedUpdatedAt,
+  }
+
+  const normalizedLocal: CachedAggregateSyncState = {
+    hosts: [...local.hosts]
+      .sort((a, b) => a.addedAt - b.addedAt || a.hostPubkey.localeCompare(b.hostPubkey))
+      .slice(0, 64),
+    removedHosts: localRemoved,
+    settings: ls,
+    updatedAt: sanitizeTimestamp(local.updatedAt),
+  }
+
+  const normalizedRemote: CachedAggregateSyncState = {
+    hosts: [...remote.hosts]
+      .sort((a, b) => a.addedAt - b.addedAt || a.hostPubkey.localeCompare(b.hostPubkey))
+      .slice(0, 64),
+    removedHosts: remoteRemoved,
+    settings: rs,
+    updatedAt: sanitizeTimestamp(remote.updatedAt),
+  }
+
+  const changed = !sameSyncStates(normalizedLocal, mergedState, true)
+  const needsRepublish = !sameSyncStates(normalizedRemote, mergedState, false)
+
+  return {
+    state: mergedState,
+    changed,
+    needsRepublish,
+    addedHostPubkeys,
+  }
+}
+
 export async function buildAuthorizedHostsSyncTemplate(params: {
   material: SigningKeyMaterial
   hosts: readonly StoredAggregateHostRecord[]
+  removedHosts?: Readonly<Record<string, number>>
+  settings?: AggregateSyncedSettings
+  updatedAt?: number
+  createdAtSec?: number
 }): Promise<EventTemplate> {
   const ownerPk = params.material.pubkey.trim().toLowerCase()
+  const updatedAt = sanitizeTimestamp(params.updatedAt) || Date.now()
+  const cleanRemoved = params.removedHosts ? sanitizeRemovedHosts(params.removedHosts) : {}
   const payload: AggregateSyncedHostListPayload = {
     v: 1,
-    updatedAt: Date.now(),
+    updatedAt,
     hosts: params.hosts.slice(0, 64),
+    ...(Object.keys(cleanRemoved).length > 0 ? { removedHosts: cleanRemoved } : {}),
+    ...(params.settings
+      ? { settings: sanitizeAggregateSettings(params.settings, updatedAt) }
+      : {}),
   }
   const encrypted = await encryptNip44WithMaterial(
     params.material,
     ownerPk,
     JSON.stringify(payload)
   )
+  const createdAt =
+    typeof params.createdAtSec === 'number' && Number.isFinite(params.createdAtSec) && params.createdAtSec > 0
+      ? Math.trunc(params.createdAtSec)
+      : Math.floor(Date.now() / 1000)
   return {
     kind: KIND_AGGREGATE_HOST_LIST,
-    created_at: Math.floor(Date.now() / 1000),
+    created_at: createdAt,
     tags: [['d', AGGREGATE_HOSTS_D_TAG]],
     content: encrypted,
   }
@@ -1148,7 +1877,19 @@ export async function parseAuthorizedHostsSyncEvent(
   }
   const hasDTag = event.tags.some((t) => t[0] === 'd' && t[1] === AGGREGATE_HOSTS_D_TAG)
   if (!hasDTag) return null
-  if (!verifyEvent(event)) return null
+  if (
+    !verifyEvent({
+      id: event.id,
+      pubkey: event.pubkey,
+      created_at: event.created_at,
+      kind: event.kind,
+      tags: event.tags,
+      content: event.content,
+      sig: event.sig,
+    })
+  ) {
+    return null
+  }
 
   const decrypted = await decryptNip44WithMaterial(material, ownerPk, event.content)
   if (!decrypted) return null
@@ -1167,10 +1908,18 @@ export async function parseAuthorizedHostsSyncEvent(
       hosts.push(clean)
     }
     const updatedAt =
-      typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
+      typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) && r.updatedAt > 0
         ? r.updatedAt
         : event.created_at * 1000
-    return { v: 1, updatedAt, hosts }
+    const removedHosts = r.removedHosts ? sanitizeRemovedHosts(r.removedHosts) : undefined
+    const settings = r.settings ? sanitizeAggregateSettings(r.settings, updatedAt) : undefined
+    return {
+      v: 1,
+      updatedAt,
+      hosts,
+      ...(removedHosts && Object.keys(removedHosts).length > 0 ? { removedHosts } : {}),
+      ...(settings ? { settings } : {}),
+    }
   } catch {
     return null
   }

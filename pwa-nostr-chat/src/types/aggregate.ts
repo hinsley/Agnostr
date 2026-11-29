@@ -1,5 +1,7 @@
 export type AggregateOs = 'macos' | 'linux' | 'windows' | 'unknown'
 export type AggregateQualityPreset = 'auto' | 'crisp' | 'balanced' | 'low'
+export type AggregateScaleMode = 'fit' | 'actual'
+export type AggregateTouchMode = 'trackpad' | 'direct'
 export type AggregateConnectionPhase =
   | 'idle'
   | 'signaling'
@@ -106,6 +108,36 @@ export interface AggregateInstallCommands {
   sourceBuildCmd: string
 }
 
+export interface AggregateSyncedSettingsFieldTimestamps {
+  defaultQuality: number
+  scaleMode: number
+  mobileTouchMode: number
+  desktopTouchMode: number
+  touchBarCollapsed: number
+}
+
+export interface AggregateSyncedSettings {
+  defaultQuality: AggregateQualityPreset
+  scaleMode: AggregateScaleMode
+  mobileTouchMode: AggregateTouchMode
+  desktopTouchMode: AggregateTouchMode
+  touchBarCollapsed: boolean
+  preferredDisplayByHost: Record<string, number>
+  preferredQualityByHost: Record<string, AggregateQualityPreset>
+  fieldUpdatedAt: AggregateSyncedSettingsFieldTimestamps
+  preferredDisplayUpdatedAt: Record<string, number>
+  preferredQualityUpdatedAt: Record<string, number>
+  updatedAt: number
+}
+
+export interface AggregateSettingsPatch {
+  defaultQuality?: AggregateQualityPreset
+  scaleMode?: AggregateScaleMode
+  mobileTouchMode?: AggregateTouchMode
+  desktopTouchMode?: AggregateTouchMode
+  touchBarCollapsed?: boolean
+}
+
 export interface AggregateEngine {
   active: boolean
   activate: () => void
@@ -117,6 +149,7 @@ export interface AggregateEngine {
   onlineAuthorizedCount: number
   latestHostVersion: string
   outdatedHostCount: number
+  settings: AggregateSyncedSettings
   activeSession: AggregateActiveSession | null
   pairingSession: AggregatePairingSession | null
   refreshing: boolean
@@ -128,6 +161,9 @@ export interface AggregateEngine {
   renameHost: (hostPubkey: string, label: string) => Promise<void>
   removeHost: (hostPubkey: string) => Promise<void>
   setHostIsLocalMachine: (hostPubkey: string, isLocal: boolean) => void
+  updateSettings: (patch: AggregateSettingsPatch) => Promise<void>
+  setHostPreferredDisplay: (hostPubkey: string, displayIndex: number) => Promise<void>
+  setHostPreferredQuality: (hostPubkey: string, preset: AggregateQualityPreset) => Promise<void>
   updateHost: (hostPubkey: string) => Promise<{
     ok: boolean
     mode: 'remote' | 'manual'

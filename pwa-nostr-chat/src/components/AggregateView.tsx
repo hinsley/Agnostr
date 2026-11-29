@@ -41,6 +41,8 @@ import type {
   AggregateHostUpdateState,
   AggregateOs,
   AggregateQualityPreset,
+  AggregateScaleMode,
+  AggregateTouchMode,
 } from '../types/aggregate.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
 import { shortPubkey } from '../utils/identicon.ts'
@@ -54,7 +56,6 @@ export interface AggregateViewProps {
 }
 
 type InstallOs = 'macos' | 'linux' | 'windows'
-type TouchControlMode = 'trackpad' | 'direct'
 
 interface ModifierLatchState {
   ctrl: boolean
@@ -747,12 +748,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const textBoxInputRef = useRef<HTMLInputElement | null>(null)
 
-  const [touchMode, setTouchMode] = useState<TouchControlMode>(() =>
-    isTouchClient || isMobileViewport ? 'trackpad' : 'direct'
-  )
-  const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit')
+  const isTouchPrimary = isTouchClient || isMobileViewport
+  const touchMode: AggregateTouchMode = isTouchPrimary
+    ? aggregate.settings.mobileTouchMode
+    : aggregate.settings.desktopTouchMode
+  const fitMode: AggregateScaleMode = aggregate.settings.scaleMode
+  const touchBarCollapsed = aggregate.settings.touchBarCollapsed
+
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [touchBarCollapsed, setTouchBarCollapsed] = useState(false)
   const [textBoxOpen, setTextBoxOpen] = useState(false)
   const [textBoxDraft, setTextBoxDraft] = useState('')
   const [dragLock, setDragLock] = useState(false)
@@ -1583,21 +1586,40 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     [onPlaySound]
   )
 
+  const handleToggleTouchMode = useCallback(() => {
+    onPlaySound?.('click')
+    const nextMode: AggregateTouchMode = touchMode === 'trackpad' ? 'direct' : 'trackpad'
+    void aggregate.updateSettings(
+      isTouchPrimary ? { mobileTouchMode: nextMode } : { desktopTouchMode: nextMode }
+    )
+  }, [aggregate, isTouchPrimary, onPlaySound, touchMode])
+
+  const handleToggleFitMode = useCallback(() => {
+    onPlaySound?.('click')
+    const nextScale: AggregateScaleMode = fitMode === 'fit' ? 'actual' : 'fit'
+    void aggregate.updateSettings({ scaleMode: nextScale })
+  }, [aggregate, fitMode, onPlaySound])
+
+  const handleToggleTouchBarCollapsed = useCallback(() => {
+    onPlaySound?.('click')
+    void aggregate.updateSettings({ touchBarCollapsed: !touchBarCollapsed })
+  }, [aggregate, onPlaySound, touchBarCollapsed])
+
   const handleToggleKeyboard = useCallback(() => {
     onPlaySound?.('click')
-    setTextBoxOpen((prev) => {
-      const next = !prev
-      if (next) {
-        setTouchBarCollapsed(false)
-        window.requestAnimationFrame(() => {
-          textBoxInputRef.current?.focus({ preventScroll: true })
-        })
-      } else {
-        textBoxInputRef.current?.blur()
+    const next = !textBoxOpen
+    setTextBoxOpen(next)
+    if (next) {
+      if (touchBarCollapsed) {
+        void aggregate.updateSettings({ touchBarCollapsed: false })
       }
-      return next
-    })
-  }, [onPlaySound])
+      window.requestAnimationFrame(() => {
+        textBoxInputRef.current?.focus({ preventScroll: true })
+      })
+    } else {
+      textBoxInputRef.current?.blur()
+    }
+  }, [aggregate, onPlaySound, textBoxOpen, touchBarCollapsed])
 
   const handleSubmitBufferedText = useCallback(
     (withEnter: boolean) => {
@@ -1747,10 +1769,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           <button
             type="button"
             className={`ag-agg-ctrl-btn${touchMode === 'trackpad' ? ' active' : ''}`}
-            onClick={() => {
-              onPlaySound?.('click')
-              setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
-            }}
+            onClick={handleToggleTouchMode}
             title={
               touchMode === 'trackpad'
                 ? 'Trackpad mode (drag moves virtual cursor) — tap for Direct Touch'
@@ -1887,10 +1906,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
               <button
                 type="button"
                 className={`ag-agg-ctrl-btn${fitMode === 'actual' ? ' active' : ''}`}
-                onClick={() => {
-                  onPlaySound?.('click')
-                  setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'))
-                }}
+                onClick={handleToggleFitMode}
                 title={fitMode === 'fit' ? 'Switch to 1:1 native pixels' : 'Fit screen to viewport'}
               >
                 <span className="mono">{fitMode === 'fit' ? 'Fit' : '1:1'}</span>
@@ -1995,7 +2011,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                       type="button"
                       className="ag-agg-btn sm"
                       onClick={() => {
-                        setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'))
+                        handleToggleFitMode()
                         setOpenMenu(null)
                       }}
                     >
@@ -2280,10 +2296,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           <button
             type="button"
             className="ag-agg-touch-collapse-btn"
-            onClick={() => {
-              onPlaySound?.('click')
-              setTouchBarCollapsed((v) => !v)
-            }}
+            onClick={handleToggleTouchBarCollapsed}
             aria-expanded={!touchBarCollapsed}
             aria-label={touchBarCollapsed ? 'Show touch controls' : 'Hide touch controls'}
           >
@@ -2384,10 +2397,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 <button
                   type="button"
                   className={`ag-agg-touch-btn${touchMode === 'trackpad' ? ' active' : ''}`}
-                  onClick={() => {
-                    onPlaySound?.('click')
-                    setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
-                  }}
+                  onClick={handleToggleTouchMode}
                 >
                   {touchMode === 'trackpad' ? 'Trackpad' : 'Touch'}
                 </button>
@@ -2433,7 +2443,6 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   const [manualLabel, setManualLabel] = useState('')
   const [manualError, setManualError] = useState<string | null>(null)
   const [manualBusy, setManualBusy] = useState(false)
-  const [displayChoiceByHost, setDisplayChoiceByHost] = useState<Record<string, number>>({})
   const [renamingPk, setRenamingPk] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [confirmRemovePk, setConfirmRemovePk] = useState<string | null>(null)
@@ -2559,17 +2568,19 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     setConfirmRemovePk(null)
   }
 
-  const handleCommitRename = async (hostPubkey: string) => {
+  const handleCommitRename = async (host: AggregateHostDevice) => {
     const clean = renameDraft.trim()
     setRenamingPk(null)
-    if (!clean) return
-    await aggregate.renameHost(hostPubkey, clean)
+    const currentCustom = (host.customLabel ?? '').trim()
+    if (clean === currentCustom) return
+    if (!currentCustom && (!clean || clean === host.name.trim())) return
+    await aggregate.renameHost(host.hostPubkey, clean)
     onPlaySound?.('click')
   }
 
   const handleConnect = (hostPubkey: string) => {
     onPlaySound?.('click')
-    const chosen = displayChoiceByHost[hostPubkey] ?? 0
+    const chosen = aggregate.settings.preferredDisplayByHost[hostPubkey]
     void aggregate.connectToHost(hostPubkey, chosen)
   }
 
@@ -2857,7 +2868,10 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   const displayName = host.customLabel || host.name
                   const primaryDisplay =
                     host.displays.find((d) => d.isPrimary) ?? host.displays[0] ?? null
-                  const selectedDisplayIdx = displayChoiceByHost[host.hostPubkey] ?? 0
+                  const selectedDisplayIdx = Math.min(
+                    aggregate.settings.preferredDisplayByHost[host.hostPubkey] ?? 0,
+                    Math.max(0, host.displays.length - 1)
+                  )
                   const isRenaming = renamingPk === host.hostPubkey
                   const isConfirmingRemove = confirmRemovePk === host.hostPubkey
 
@@ -2879,7 +2893,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                               className="ag-agg-rename-form"
                               onSubmit={(e) => {
                                 e.preventDefault()
-                                void handleCommitRename(host.hostPubkey)
+                                void handleCommitRename(host)
                               }}
                             >
                               <input
@@ -3068,12 +3082,13 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                             <select
                               className="ag-agg-display-select"
                               value={selectedDisplayIdx}
-                              onChange={(e) =>
-                                setDisplayChoiceByHost((prev) => ({
-                                  ...prev,
-                                  [host.hostPubkey]: Number(e.target.value),
-                                }))
-                              }
+                              onChange={(e) => {
+                                onPlaySound?.('click')
+                                void aggregate.setHostPreferredDisplay(
+                                  host.hostPubkey,
+                                  Number(e.target.value)
+                                )
+                              }}
                               aria-label={`Display for ${displayName}`}
                             >
                               {host.displays.map((d, idx) => (

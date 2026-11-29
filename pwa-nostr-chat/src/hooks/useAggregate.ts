@@ -12,6 +12,8 @@ import type {
   AggregatePairingSession,
   AggregateQualityPreset,
   AggregateSessionStats,
+  AggregateSettingsPatch,
+  AggregateSyncedSettings,
 } from '../types/aggregate.ts'
 import type { TurnServerConfig } from '../types/calls.ts'
 import type { ToastLevel } from '../types/protocol.ts'
@@ -33,8 +35,9 @@ import {
   buildInstallCommands,
   buildManualUpdateCommand,
   clamp01,
-  clearCachedAuthorizedHosts,
+  clearCachedAggregateSyncState,
   computeNip44ConversationKey,
+  createDefaultAggregateSettings,
   decryptAggregatePacket,
   deriveAggregateSessionKey,
   encryptAggregatePacket,
@@ -48,16 +51,19 @@ import {
   KIND_AGGREGATE_HOST_LIST,
   KIND_AGGREGATE_SIGNAL,
   LATEST_AGGREGATE_HOST_VERSION,
-  loadCachedAuthorizedHosts,
+  loadCachedAggregateSyncState,
+  mergeAggregateSyncState,
   PacketReplayGuard,
   parseAggregateSignalEvent,
   parseAuthorizedHostsSyncEvent,
-  saveCachedAuthorizedHosts,
+  sanitizeRemovedHosts,
+  saveCachedAggregateSyncState,
   verifyPairingProof,
   type AggregateControlMessage,
   type AggregateIceCandidatePayload,
   type AggregatePresencePayload,
   type AggregateSignalPayload,
+  type CachedAggregateSyncState,
   type StoredAggregateHostRecord,
 } from '../lib/aggregateProtocol.ts'
 import { normalizeRelayUrl } from '../lib/geoRelays.ts'
@@ -238,6 +244,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const myPubkeyRef = useRef<string>(myPubkey)
   myPubkeyRef.current = myPubkey
+  const prevPubkeyRef = useRef<string>(myPubkey)
 
   const turnConfigRef = useRef<TurnServerConfig | null>(turnConfig)
   turnConfigRef.current = turnConfig
@@ -246,12 +253,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   pushToastRef.current = options.pushToast
 
   const relays = useMemo(() => {
-    const out = new Set<string>(AGGREGATE_DEFAULT_RELAYS)
+    const out = new Set<string>()
     for (const raw of customRelays) {
       const clean = normalizeRelayUrl(raw)
       if (clean && clean.startsWith('wss://')) out.add(clean)
     }
-    return Array.from(out).slice(0, 8)
+    for (const r of AGGREGATE_DEFAULT_RELAYS) out.add(r)
+    return Array.from(out).slice(0, 10)
   }, [customRelays])
   const relaysRef = useRef<string[]>(relays)
   relaysRef.current = relays
@@ -260,11 +268,29 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const activeRef = useRef(false)
   activeRef.current = active
 
-  const [authorizedRecords, setAuthorizedRecords] = useState<StoredAggregateHostRecord[]>(() =>
-    loadCachedAuthorizedHosts(myPubkey)
+  const initialSyncStateRef = useRef<CachedAggregateSyncState | null>(null)
+  if (initialSyncStateRef.current === null) {
+    initialSyncStateRef.current = loadCachedAggregateSyncState(myPubkey)
+  }
+
+  const [authorizedRecords, setAuthorizedRecords] = useState<StoredAggregateHostRecord[]>(
+    () => initialSyncStateRef.current?.hosts ?? []
   )
   const authorizedRecordsRef = useRef<StoredAggregateHostRecord[]>(authorizedRecords)
   authorizedRecordsRef.current = authorizedRecords
+
+  const removedHostsRef = useRef<Record<string, number>>(
+    initialSyncStateRef.current?.removedHosts ?? {}
+  )
+
+  const [settings, setSettings] = useState<AggregateSyncedSettings>(
+    () => initialSyncStateRef.current?.settings ?? createDefaultAggregateSettings()
+  )
+  const settingsRef = useRef<AggregateSyncedSettings>(settings)
+  settingsRef.current = settings
+
+  const syncUpdatedAtRef = useRef<number>(initialSyncStateRef.current?.updatedAt ?? 0)
+  const [syncEpoch, setSyncEpoch] = useState(0)
 
   // Strictly device-local (NEVER synced via kind:30078) pubkeys belonging to this physical computer
   const [localHostPubkeys, setLocalHostPubkeys] = useState<string[]>(() =>
@@ -302,9 +328,12 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const rtcRef = useRef<ActiveRtcRuntime | null>(null)
   const seenSignalIdsRef = useRef<Set<string>>(new Set())
+  const seenSyncEventIdsRef = useRef<Set<string>>(new Set())
+  const lastSyncCreatedAtSecRef = useRef<number>(0)
+  const convergencePublishTimerRef = useRef<number | null>(null)
+  const lastWakeSyncAtRef = useRef<number>(0)
   const refreshTimerRef = useRef<number | null>(null)
   const syncSubCancelRef = useRef<(() => void) | null>(null)
-  const remoteSyncUpdatedAtRef = useRef<number>(0)
 
   const activate = useCallback(() => {
     setActive(true)
@@ -334,22 +363,43 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [identityManager, relayPool]
   )
 
-  const persistAndSyncAuthorizedHosts = useCallback(
-    async (nextRecords: StoredAggregateHostRecord[]) => {
+  const publishSyncState = useCallback(
+    async (nextState: CachedAggregateSyncState): Promise<void> => {
       const ownerPk = myPubkeyRef.current
-      authorizedRecordsRef.current = nextRecords
-      setAuthorizedRecords(nextRecords)
-      saveCachedAuthorizedHosts(ownerPk, nextRecords)
-      remoteSyncUpdatedAtRef.current = Date.now()
+      if (convergencePublishTimerRef.current !== null) {
+        window.clearTimeout(convergencePublishTimerRef.current)
+        convergencePublishTimerRef.current = null
+      }
+      authorizedRecordsRef.current = nextState.hosts
+      removedHostsRef.current = nextState.removedHosts
+      settingsRef.current = nextState.settings
+      syncUpdatedAtRef.current = nextState.updatedAt
+      setAuthorizedRecords(nextState.hosts)
+      setSettings(nextState.settings)
+      saveCachedAggregateSyncState(ownerPk, nextState)
 
       if (!isHex64(ownerPk)) return
       try {
         const material = identityManager.getMasterKeyMaterial()
+        const createdAtSec = Math.max(
+          Math.floor(Date.now() / 1000),
+          lastSyncCreatedAtSecRef.current + 1
+        )
+        lastSyncCreatedAtSecRef.current = createdAtSec
         const template = await buildAuthorizedHostsSyncTemplate({
           material,
-          hosts: nextRecords,
+          hosts: nextState.hosts,
+          removedHosts: nextState.removedHosts,
+          settings: nextState.settings,
+          updatedAt: nextState.updatedAt,
+          createdAtSec,
         })
         const signed = await identityManager.signEventWithMaterial(template, material)
+        seenSyncEventIdsRef.current.add(signed.id)
+        if (seenSyncEventIdsRef.current.size > 128) {
+          const first = seenSyncEventIdsRef.current.values().next().value
+          if (typeof first === 'string') seenSyncEventIdsRef.current.delete(first)
+        }
         await relayPool.publish(relaysRef.current, signed)
       } catch {
         // Local persistence still succeeded; remote sync will reconcile on next update
@@ -632,6 +682,16 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const nowMs = Date.now()
 
       const existing = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
+      const prevRemovedAt = removedHostsRef.current[pk] ?? 0
+      const nextRemoved = { ...removedHostsRef.current }
+      delete nextRemoved[pk]
+
+      const effectiveAddedAt =
+        prevRemovedAt > 0
+          ? Math.max(nowMs, prevRemovedAt + 1)
+          : (existing?.addedAt ?? nowMs)
+      const labelUpdatedAt = cleanLabel ? nowMs : existing?.labelUpdatedAt
+
       const nextRecord: StoredAggregateHostRecord = {
         hostPubkey: pk,
         deviceId: presenceOverride?.deviceId || live?.deviceId || existing?.deviceId || pk.slice(0, 16),
@@ -646,6 +706,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           : existing?.customLabel
             ? { customLabel: existing.customLabel }
             : {}),
+        ...(labelUpdatedAt ? { labelUpdatedAt } : {}),
         os: presenceOverride?.os || live?.os || existing?.os || 'unknown',
         arch: presenceOverride?.arch || live?.arch || existing?.arch || 'unknown',
         version: presenceOverride?.version || live?.version || existing?.version || '0.1.0',
@@ -661,18 +722,24 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             : live?.capabilities && live.capabilities.length > 0
               ? live.capabilities
               : existing?.capabilities ?? ['video', 'input'],
-        addedAt: existing?.addedAt ?? nowMs,
+        addedAt: effectiveAddedAt,
         lastSeenAt: Math.max(existing?.lastSeenAt ?? 0, live?.lastSeenAt ?? 0, presenceOverride ? nowMs : 0),
+        updatedAt: nowMs,
       }
 
       const nextList = existing
         ? authorizedRecordsRef.current.map((r) => (r.hostPubkey === pk ? nextRecord : r))
         : [...authorizedRecordsRef.current, nextRecord]
 
-      await persistAndSyncAuthorizedHosts(nextList)
+      await publishSyncState({
+        hosts: nextList,
+        removedHosts: nextRemoved,
+        settings: settingsRef.current,
+        updatedAt: Math.max(nowMs, syncUpdatedAtRef.current + 1),
+      })
       return true
     },
-    [persistAndSyncAuthorizedHosts]
+    [publishSyncState]
   )
 
   const authorizeHost = useCallback(
@@ -721,19 +788,133 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     async (hostPubkey: string, label: string): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
       const clean = label.trim().slice(0, 64)
+      const nowMs = Date.now()
+      let updatedRecord: StoredAggregateHostRecord | null = null
       const next = authorizedRecordsRef.current.map((r) => {
         if (r.hostPubkey !== pk) return r
-        const updated = { ...r }
+        const updated: StoredAggregateHostRecord = {
+          ...r,
+          labelUpdatedAt: Math.max(nowMs, (r.labelUpdatedAt ?? 0) + 1),
+          updatedAt: Math.max(nowMs, (r.updatedAt ?? 0) + 1),
+        }
         if (clean) updated.customLabel = clean
         else delete updated.customLabel
+        updatedRecord = updated
         return updated
       })
-      await persistAndSyncAuthorizedHosts(next)
-      if (activeSessionRef.current?.hostPubkey === pk && clean) {
-        setActiveSession((prev) => (prev && prev.hostPubkey === pk ? { ...prev, hostName: clean } : prev))
+      if (!updatedRecord) return
+      await publishSyncState({
+        hosts: next,
+        removedHosts: removedHostsRef.current,
+        settings: settingsRef.current,
+        updatedAt: Math.max(nowMs, syncUpdatedAtRef.current + 1),
+      })
+      if (activeSessionRef.current?.hostPubkey === pk) {
+        const live = livePresenceRef.current[pk]
+        const nextName =
+          clean || live?.name || (updatedRecord as StoredAggregateHostRecord).name
+        setActiveSession((prev) =>
+          prev && prev.hostPubkey === pk ? { ...prev, hostName: nextName } : prev
+        )
       }
     },
-    [persistAndSyncAuthorizedHosts]
+    [publishSyncState]
+  )
+
+  const updateSettings = useCallback(
+    async (patch: AggregateSettingsPatch): Promise<void> => {
+      const nowMs = Date.now()
+      const cur = settingsRef.current
+      const nextFieldTs = { ...cur.fieldUpdatedAt }
+      const nextSettings: AggregateSyncedSettings = {
+        ...cur,
+        fieldUpdatedAt: nextFieldTs,
+      }
+      let mutated = false
+
+      if (patch.defaultQuality !== undefined) {
+        nextSettings.defaultQuality = patch.defaultQuality
+        nextFieldTs.defaultQuality = Math.max(nowMs, cur.fieldUpdatedAt.defaultQuality + 1)
+        mutated = true
+      }
+      if (patch.scaleMode !== undefined) {
+        nextSettings.scaleMode = patch.scaleMode
+        nextFieldTs.scaleMode = Math.max(nowMs, cur.fieldUpdatedAt.scaleMode + 1)
+        mutated = true
+      }
+      if (patch.mobileTouchMode !== undefined) {
+        nextSettings.mobileTouchMode = patch.mobileTouchMode
+        nextFieldTs.mobileTouchMode = Math.max(nowMs, cur.fieldUpdatedAt.mobileTouchMode + 1)
+        mutated = true
+      }
+      if (patch.desktopTouchMode !== undefined) {
+        nextSettings.desktopTouchMode = patch.desktopTouchMode
+        nextFieldTs.desktopTouchMode = Math.max(nowMs, cur.fieldUpdatedAt.desktopTouchMode + 1)
+        mutated = true
+      }
+      if (patch.touchBarCollapsed !== undefined) {
+        nextSettings.touchBarCollapsed = patch.touchBarCollapsed
+        nextFieldTs.touchBarCollapsed = Math.max(nowMs, cur.fieldUpdatedAt.touchBarCollapsed + 1)
+        mutated = true
+      }
+      if (!mutated) return
+
+      nextSettings.updatedAt = Math.max(nowMs, cur.updatedAt + 1)
+      await publishSyncState({
+        hosts: authorizedRecordsRef.current,
+        removedHosts: removedHostsRef.current,
+        settings: nextSettings,
+        updatedAt: Math.max(nowMs, syncUpdatedAtRef.current + 1),
+      })
+    },
+    [publishSyncState]
+  )
+
+  const setHostPreferredDisplay = useCallback(
+    async (hostPubkey: string, displayIndex: number): Promise<void> => {
+      if (!isHex64(hostPubkey)) return
+      const pk = hostPubkey.trim().toLowerCase()
+      const safeIdx = Math.max(0, Math.min(15, Math.trunc(displayIndex)))
+      const nowMs = Date.now()
+      const cur = settingsRef.current
+      const nextTs = Math.max(nowMs, (cur.preferredDisplayUpdatedAt[pk] ?? 0) + 1)
+      const nextSettings: AggregateSyncedSettings = {
+        ...cur,
+        preferredDisplayByHost: { ...cur.preferredDisplayByHost, [pk]: safeIdx },
+        preferredDisplayUpdatedAt: { ...cur.preferredDisplayUpdatedAt, [pk]: nextTs },
+        updatedAt: Math.max(nextTs, cur.updatedAt + 1),
+      }
+      await publishSyncState({
+        hosts: authorizedRecordsRef.current,
+        removedHosts: removedHostsRef.current,
+        settings: nextSettings,
+        updatedAt: Math.max(nextTs, syncUpdatedAtRef.current + 1),
+      })
+    },
+    [publishSyncState]
+  )
+
+  const setHostPreferredQuality = useCallback(
+    async (hostPubkey: string, preset: AggregateQualityPreset): Promise<void> => {
+      if (!isHex64(hostPubkey)) return
+      const pk = hostPubkey.trim().toLowerCase()
+      const nowMs = Date.now()
+      const cur = settingsRef.current
+      const nextTs = Math.max(nowMs, (cur.preferredQualityUpdatedAt[pk] ?? 0) + 1)
+      const nextSettings: AggregateSyncedSettings = {
+        ...cur,
+        preferredQualityByHost: { ...cur.preferredQualityByHost, [pk]: preset },
+        preferredQualityUpdatedAt: { ...cur.preferredQualityUpdatedAt, [pk]: nextTs },
+        updatedAt: Math.max(nextTs, cur.updatedAt + 1),
+      }
+      await publishSyncState({
+        hosts: authorizedRecordsRef.current,
+        removedHosts: removedHostsRef.current,
+        settings: nextSettings,
+        updatedAt: Math.max(nextTs, syncUpdatedAtRef.current + 1),
+      })
+    },
+    [publishSyncState]
   )
 
   const setHostIsLocalMachine = useCallback((hostPubkey: string, isLocal: boolean) => {
@@ -933,14 +1114,43 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const removeHost = useCallback(
     async (hostPubkey: string): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
-      const wasAuthorized = authorizedRecordsRef.current.some((r) => r.hostPubkey === pk)
+      const existingRec = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
+      const wasAuthorized = Boolean(existingRec)
       if (rtcRef.current?.hostPubkey === pk) {
         teardownRtc(true, 'Host revoked by owner')
         setActiveSession(null)
       }
       if (wasAuthorized) {
-        const next = authorizedRecordsRef.current.filter((r) => r.hostPubkey !== pk)
-        await persistAndSyncAuthorizedHosts(next)
+        const nowMs = Date.now()
+        const tombstoneTs = Math.max(nowMs, (existingRec?.addedAt ?? 0) + 1)
+        const nextHosts = authorizedRecordsRef.current.filter((r) => r.hostPubkey !== pk)
+        const nextRemoved = sanitizeRemovedHosts({
+          ...removedHostsRef.current,
+          [pk]: tombstoneTs,
+        })
+        const curSettings = settingsRef.current
+        const nextDisp = { ...curSettings.preferredDisplayByHost }
+        const nextDispTs = { ...curSettings.preferredDisplayUpdatedAt }
+        const nextQual = { ...curSettings.preferredQualityByHost }
+        const nextQualTs = { ...curSettings.preferredQualityUpdatedAt }
+        delete nextDisp[pk]
+        delete nextDispTs[pk]
+        delete nextQual[pk]
+        delete nextQualTs[pk]
+        const nextSettings: AggregateSyncedSettings = {
+          ...curSettings,
+          preferredDisplayByHost: nextDisp,
+          preferredDisplayUpdatedAt: nextDispTs,
+          preferredQualityByHost: nextQual,
+          preferredQualityUpdatedAt: nextQualTs,
+          updatedAt: Math.max(nowMs, curSettings.updatedAt + 1),
+        }
+        await publishSyncState({
+          hosts: nextHosts,
+          removedHosts: nextRemoved,
+          settings: nextSettings,
+          updatedAt: Math.max(nowMs, syncUpdatedAtRef.current + 1),
+        })
       }
       if (localHostPubkeysRef.current.has(pk)) {
         setHostIsLocalMachine(pk, false)
@@ -961,7 +1171,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           : 'Dismissed pending host announcement.'
       )
     },
-    [clearHostUpdateState, persistAndSyncAuthorizedHosts, setHostIsLocalMachine, teardownRtc]
+    [clearHostUpdateState, publishSyncState, setHostIsLocalMachine, teardownRtc]
   )
 
   const refreshHosts = useCallback(() => {
@@ -1021,7 +1231,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   )
 
   const connectToHost = useCallback(
-    async (hostPubkey: string, displayIndex = 0): Promise<void> => {
+    async (hostPubkey: string, displayIndex?: number): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
       if (!isHex64(pk)) return
 
@@ -1041,8 +1251,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         live?.displays && live.displays.length > 0
           ? live.displays
           : record?.displays ?? []
+      const desiredDisplayIdx = displayIndex ?? settingsRef.current.preferredDisplayByHost[pk] ?? 0
       const safeDisplayIdx =
-        displays.length > 0 ? Math.max(0, Math.min(displays.length - 1, Math.trunc(displayIndex))) : 0
+        displays.length > 0
+          ? Math.max(0, Math.min(displays.length - 1, Math.trunc(desiredDisplayIdx)))
+          : 0
+      const qualityPreset: AggregateQualityPreset =
+        settingsRef.current.preferredQualityByHost[pk] ?? settingsRef.current.defaultQuality
 
       const material = identityManager.getMasterKeyMaterial()
       if (!material.secretKey) {
@@ -1056,7 +1271,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           error: msg,
           activeDisplayIndex: safeDisplayIdx,
           displays,
-          quality: 'auto',
+          quality: qualityPreset,
           remoteStream: null,
           fallbackFrameDataUrl: null,
           fallbackFrameSize: null,
@@ -1078,7 +1293,6 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const sessionId = generateSessionId()
       const clientNonce = generateSessionNonce()
       const conversationKey = computeNip44ConversationKey(material.secretKey, pk)
-      const qualityPreset: AggregateQualityPreset = 'auto'
       const { maxFps, maxBitrateKbps } = getQualityParams(qualityPreset)
 
       setActiveSession({
@@ -1552,7 +1766,12 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           )
           authorizedRecordsRef.current = updated
           setAuthorizedRecords(updated)
-          saveCachedAuthorizedHosts(myPubkeyRef.current, updated)
+          saveCachedAggregateSyncState(myPubkeyRef.current, {
+            hosts: updated,
+            removedHosts: removedHostsRef.current,
+            settings: settingsRef.current,
+            updatedAt: syncUpdatedAtRef.current,
+          })
         }
 
         // Detect completed remote self-update once the host reconnects with the new version
@@ -1785,8 +2004,12 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const safeIdx = Math.max(0, Math.min(15, Math.trunc(index)))
       setActiveSession((prev) => (prev ? { ...prev, activeDisplayIndex: safeIdx } : prev))
       sendEncryptedMessage({ t: 'ds', index: safeIdx }, 'control')
+      const activeHostPk = activeSessionRef.current?.hostPubkey
+      if (activeHostPk && isHex64(activeHostPk)) {
+        void setHostPreferredDisplay(activeHostPk, safeIdx)
+      }
     },
-    [sendEncryptedMessage]
+    [sendEncryptedMessage, setHostPreferredDisplay]
   )
 
   const setQualityPreset = useCallback(
@@ -1794,8 +2017,40 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const { maxFps, maxBitrateKbps } = getQualityParams(preset)
       setActiveSession((prev) => (prev ? { ...prev, quality: preset } : prev))
       sendEncryptedMessage({ t: 'q', fps: maxFps, bitrateKbps: maxBitrateKbps }, 'control')
+
+      // Persist both per-host preferred quality (when connected) and global defaultQuality atomically
+      const nowMs = Date.now()
+      const cur = settingsRef.current
+      const activeHostPk = activeSessionRef.current?.hostPubkey?.trim().toLowerCase()
+      const nextDefaultTs = Math.max(nowMs, cur.fieldUpdatedAt.defaultQuality + 1)
+      const nextPrefQual = { ...cur.preferredQualityByHost }
+      const nextPrefQualTs = { ...cur.preferredQualityUpdatedAt }
+      let maxTs = nextDefaultTs
+      if (activeHostPk && isHex64(activeHostPk)) {
+        const hostTs = Math.max(nowMs, (cur.preferredQualityUpdatedAt[activeHostPk] ?? 0) + 1)
+        nextPrefQual[activeHostPk] = preset
+        nextPrefQualTs[activeHostPk] = hostTs
+        if (hostTs > maxTs) maxTs = hostTs
+      }
+      const nextSettings: AggregateSyncedSettings = {
+        ...cur,
+        defaultQuality: preset,
+        preferredQualityByHost: nextPrefQual,
+        preferredQualityUpdatedAt: nextPrefQualTs,
+        fieldUpdatedAt: {
+          ...cur.fieldUpdatedAt,
+          defaultQuality: nextDefaultTs,
+        },
+        updatedAt: Math.max(maxTs, cur.updatedAt + 1),
+      }
+      void publishSyncState({
+        hosts: authorizedRecordsRef.current,
+        removedHosts: removedHostsRef.current,
+        settings: nextSettings,
+        updatedAt: Math.max(maxTs, syncUpdatedAtRef.current + 1),
+      })
     },
-    [sendEncryptedMessage]
+    [publishSyncState, sendEncryptedMessage]
   )
 
   const sendPointerMove = useCallback(
@@ -1929,10 +2184,16 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   // Reset per-identity state on identity switch / rotation
   useEffect(() => {
+    if (prevPubkeyRef.current === myPubkey) return
+    prevPubkeyRef.current = myPubkey
     teardownRtc(false)
     setActiveSession(null)
     pairingSessionRef.current = null
     setPairingSession(null)
+    if (convergencePublishTimerRef.current !== null) {
+      window.clearTimeout(convergencePublishTimerRef.current)
+      convergencePublishTimerRef.current = null
+    }
     for (const timerId of updateTimersRef.current.values()) {
       window.clearTimeout(timerId)
     }
@@ -1940,10 +2201,15 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     hostUpdateStatesRef.current = {}
     setHostUpdateStates({})
     seenSignalIdsRef.current.clear()
-    remoteSyncUpdatedAtRef.current = 0
-    const loaded = loadCachedAuthorizedHosts(myPubkey)
-    authorizedRecordsRef.current = loaded
-    setAuthorizedRecords(loaded)
+    seenSyncEventIdsRef.current.clear()
+    lastSyncCreatedAtSecRef.current = 0
+    const loaded = loadCachedAggregateSyncState(myPubkey)
+    authorizedRecordsRef.current = loaded.hosts
+    removedHostsRef.current = loaded.removedHosts
+    settingsRef.current = loaded.settings
+    syncUpdatedAtRef.current = loaded.updatedAt
+    setAuthorizedRecords(loaded.hosts)
+    setSettings(loaded.settings)
     livePresenceRef.current = {}
     setLivePresenceByPk({})
   }, [myPubkey, teardownRtc])
@@ -1997,96 +2263,231 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     }
   }, [shouldListenPresence, myPubkey, relays, relayPool, identityManager, handleParsedSignal])
 
-  // Fetch NIP-78 synced authorized host fleet & ping hosts when Aggregate activates
+  // Permanent live multi-device NIP-78 (kind:30078) sync for authorized hosts, tombstones & settings
   useEffect(() => {
-    if (!active || !isHex64(myPubkey)) return
+    if (!isHex64(myPubkey)) return
 
     let cancelled = false
-    let bestEvent: NostrEvent | null = null
-    let eoseCount = 0
-    let settled = false
-    let unsub: (() => void) | null = null
+    let mergeChain: Promise<void> = Promise.resolve()
+    const pingTimers = new Set<number>()
 
-    const finish = () => {
-      if (settled) return
-      settled = true
-      window.clearTimeout(timer)
-      if (unsub) {
-        unsub()
-        unsub = null
+    const pingAddedHosts = (pubkeys: readonly string[], delayMs: number) => {
+      if (pubkeys.length === 0) return
+      const run = () => {
+        if (cancelled) return
+        const pingTs = Date.now()
+        for (const pk of pubkeys) {
+          void signAndPublishSignal(pk, {
+            v: 1,
+            type: 'ping-hosts',
+            ts: pingTs,
+          })
+        }
       }
-      syncSubCancelRef.current = null
-      if (cancelled) return
-
-      const material = identityManager.getMasterKeyMaterial()
-      if (bestEvent) {
-        void parseAuthorizedHostsSyncEvent(bestEvent, material).then((synced) => {
-          if (cancelled || !synced) return
-          if (synced.updatedAt <= remoteSyncUpdatedAtRef.current) return
-          remoteSyncUpdatedAtRef.current = synced.updatedAt
-          // Merge remote list as authoritative while preserving brand-new local additions after remote.updatedAt
-          const byPk = new Map<string, StoredAggregateHostRecord>()
-          for (const h of synced.hosts) byPk.set(h.hostPubkey, h)
-          for (const local of authorizedRecordsRef.current) {
-            if (local.addedAt > synced.updatedAt && !byPk.has(local.hostPubkey)) {
-              byPk.set(local.hostPubkey, local)
-            }
-          }
-          const merged = Array.from(byPk.values()).sort((a, b) => a.addedAt - b.addedAt)
-          authorizedRecordsRef.current = merged
-          setAuthorizedRecords(merged)
-          saveCachedAuthorizedHosts(myPubkey, merged)
-          for (const h of merged) {
-            void signAndPublishSignal(h.hostPubkey, {
-              v: 1,
-              type: 'ping-hosts',
-              ts: Date.now(),
-            })
-          }
-        })
+      if (delayMs <= 0) {
+        run()
+        return
       }
+      const tid = window.setTimeout(() => {
+        pingTimers.delete(tid)
+        run()
+      }, delayMs)
+      pingTimers.add(tid)
     }
 
-    const timer = window.setTimeout(finish, 3600)
-    syncSubCancelRef.current = finish
+    const handleSyncEvent = (ev: NostrEvent) => {
+      if (cancelled) return
+      if (ev.pubkey.toLowerCase() !== myPubkey) return
+      if (seenSyncEventIdsRef.current.has(ev.id)) return
+      seenSyncEventIdsRef.current.add(ev.id)
+      if (seenSyncEventIdsRef.current.size > 128) {
+        const first = seenSyncEventIdsRef.current.values().next().value
+        if (typeof first === 'string') seenSyncEventIdsRef.current.delete(first)
+      }
+      if (ev.created_at > lastSyncCreatedAtSecRef.current) {
+        lastSyncCreatedAtSecRef.current = ev.created_at
+      }
 
-    unsub = relayPool.subscribe(
-      `agg-sync-${myPubkey.slice(0, 10)}`,
+      mergeChain = mergeChain.then(async () => {
+        if (cancelled) return
+        const material = identityManager.getMasterKeyMaterial()
+        const synced = await parseAuthorizedHostsSyncEvent(ev, material)
+        if (cancelled || !synced) return
+
+        const prevHosts = authorizedRecordsRef.current
+        const prevHostSet = new Set(prevHosts.map((h) => h.hostPubkey))
+        const localSnapshot: CachedAggregateSyncState = {
+          hosts: prevHosts,
+          removedHosts: removedHostsRef.current,
+          settings: settingsRef.current,
+          updatedAt: syncUpdatedAtRef.current,
+        }
+        const merged = mergeAggregateSyncState(localSnapshot, synced)
+
+        if (merged.changed) {
+          const nextHostByPk = new Map(merged.state.hosts.map((h) => [h.hostPubkey, h]))
+          authorizedRecordsRef.current = merged.state.hosts
+          removedHostsRef.current = merged.state.removedHosts
+          settingsRef.current = merged.state.settings
+          syncUpdatedAtRef.current = merged.state.updatedAt
+          setAuthorizedRecords(merged.state.hosts)
+          setSettings(merged.state.settings)
+          saveCachedAggregateSyncState(myPubkey, merged.state)
+
+          // Clean up any hosts that were revoked remotely
+          const revokedPks: string[] = []
+          for (const pk of prevHostSet) {
+            if (!nextHostByPk.has(pk) && (merged.state.removedHosts[pk] ?? 0) > 0) {
+              revokedPks.push(pk)
+              clearHostUpdateState(pk)
+            }
+          }
+          if (revokedPks.length > 0) {
+            setLivePresenceByPk((prev) => {
+              let mutated = false
+              const copy = { ...prev }
+              for (const pk of revokedPks) {
+                if (pk in copy) {
+                  delete copy[pk]
+                  mutated = true
+                }
+              }
+              if (!mutated) return prev
+              livePresenceRef.current = copy
+              return copy
+            })
+          }
+
+          // Reconcile active session on remote revoke or rename
+          const curSession = activeSessionRef.current
+          if (curSession) {
+            const activeRec = nextHostByPk.get(curSession.hostPubkey)
+            if (!activeRec && (merged.state.removedHosts[curSession.hostPubkey] ?? 0) > 0) {
+              teardownRtc(true, 'Host revoked on another device')
+              setActiveSession(null)
+              pushToastRef.current?.(
+                'info',
+                'Computer removed on another device',
+                'Disconnected because this computer was removed from your account.'
+              )
+            } else if (activeRec) {
+              const nextName =
+                activeRec.customLabel ||
+                livePresenceRef.current[curSession.hostPubkey]?.name ||
+                activeRec.name
+              if (nextName !== curSession.hostName) {
+                setActiveSession((prev) =>
+                  prev && prev.hostPubkey === curSession.hostPubkey
+                    ? { ...prev, hostName: nextName }
+                    : prev
+                )
+              }
+            }
+          }
+
+          // Ping newly synced hosts so live online status & badge hydrate immediately
+          if (
+            merged.addedHostPubkeys.length > 0 &&
+            (activeRef.current || merged.state.hosts.length > 0)
+          ) {
+            const presenceAlreadyOpen = activeRef.current || prevHosts.length > 0
+            pingAddedHosts(merged.addedHostPubkeys, presenceAlreadyOpen ? 0 : 350)
+          }
+        }
+
+        if (merged.needsRepublish) {
+          if (convergencePublishTimerRef.current !== null) {
+            window.clearTimeout(convergencePublishTimerRef.current)
+          }
+          convergencePublishTimerRef.current = window.setTimeout(() => {
+            convergencePublishTimerRef.current = null
+            if (cancelled) return
+            void publishSyncState({
+              hosts: authorizedRecordsRef.current,
+              removedHosts: removedHostsRef.current,
+              settings: settingsRef.current,
+              updatedAt: Math.max(Date.now(), syncUpdatedAtRef.current + 1),
+            })
+          }, 400)
+        }
+      })
+    }
+
+    const unsub = relayPool.subscribe(
+      `agg-sync-${myPubkey.slice(0, 10)}-${syncEpoch}`,
       relays,
       [
         {
           kinds: [KIND_AGGREGATE_HOST_LIST],
           authors: [myPubkey],
           '#d': [AGGREGATE_HOSTS_D_TAG],
-          limit: 2,
+          limit: 5,
         },
       ],
       {
-        onEvent: (ev) => {
-          if (ev.pubkey.toLowerCase() !== myPubkey) return
-          if (!bestEvent || ev.created_at > bestEvent.created_at) {
-            bestEvent = ev
-          }
-        },
-        onEose: () => {
-          eoseCount += 1
-          if (eoseCount >= Math.min(2, relays.length)) {
-            finish()
-          }
-        },
+        onEvent: handleSyncEvent,
       }
     )
 
-    // Immediately ping any already-cached hosts for fresh live presence
-    if (authorizedRecordsRef.current.length > 0) {
-      refreshHosts()
-    }
+    syncSubCancelRef.current = unsub
 
     return () => {
       cancelled = true
-      finish()
+      unsub()
+      if (syncSubCancelRef.current === unsub) {
+        syncSubCancelRef.current = null
+      }
+      for (const tid of pingTimers) {
+        window.clearTimeout(tid)
+      }
+      pingTimers.clear()
+      if (convergencePublishTimerRef.current !== null) {
+        window.clearTimeout(convergencePublishTimerRef.current)
+        convergencePublishTimerRef.current = null
+      }
     }
-  }, [active, myPubkey, relays, relayPool, identityManager, refreshHosts, signAndPublishSignal])
+  }, [
+    myPubkey,
+    relays,
+    syncEpoch,
+    relayPool,
+    identityManager,
+    clearHostUpdateState,
+    publishSyncState,
+    signAndPublishSignal,
+    teardownRtc,
+  ])
+
+  // Ping saved hosts immediately whenever the user opens the Aggregate tab
+  useEffect(() => {
+    if (!active || !isHex64(myPubkey)) return
+    if (authorizedRecordsRef.current.length > 0) {
+      refreshHosts()
+    }
+  }, [active, myPubkey, refreshHosts])
+
+  // Refresh live kind:30078 sync subscription when returning from background or regaining network
+  useEffect(() => {
+    if (!isHex64(myPubkey)) return
+    const triggerWakeResync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastWakeSyncAtRef.current < 3000) return
+      lastWakeSyncAtRef.current = now
+      setSyncEpoch((n) => n + 1)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerWakeResync()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', triggerWakeResync)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', triggerWakeResync)
+    }
+  }, [myPubkey])
 
   // Gentle once-per-session fetch of aggregate/version.json to detect newly deployed host versions
   useEffect(() => {
@@ -2133,6 +2534,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       window.clearTimeout(refreshTimerRef.current)
       refreshTimerRef.current = null
     }
+    if (convergencePublishTimerRef.current !== null) {
+      window.clearTimeout(convergencePublishTimerRef.current)
+      convergencePublishTimerRef.current = null
+    }
     for (const timerId of updateTimersRef.current.values()) {
       window.clearTimeout(timerId)
     }
@@ -2140,10 +2545,15 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     syncSubCancelRef.current?.()
     syncSubCancelRef.current = null
     seenSignalIdsRef.current.clear()
-    remoteSyncUpdatedAtRef.current = 0
-    clearCachedAuthorizedHosts()
+    seenSyncEventIdsRef.current.clear()
+    lastSyncCreatedAtSecRef.current = 0
+    syncUpdatedAtRef.current = 0
+    clearCachedAggregateSyncState()
     clearLocalHostPubkeys()
+    const freshSettings = createDefaultAggregateSettings()
     authorizedRecordsRef.current = []
+    removedHostsRef.current = {}
+    settingsRef.current = freshSettings
     localHostPubkeysRef.current = new Set()
     livePresenceRef.current = {}
     hostUpdateStatesRef.current = {}
@@ -2152,6 +2562,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setActive(false)
     setRefreshing(false)
     setAuthorizedRecords([])
+    setSettings(freshSettings)
     setLocalHostPubkeys([])
     setLivePresenceByPk({})
     setHostUpdateStates({})
@@ -2166,6 +2577,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       teardownRtc(false)
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current)
+      }
+      if (convergencePublishTimerRef.current !== null) {
+        window.clearTimeout(convergencePublishTimerRef.current)
+        convergencePublishTimerRef.current = null
       }
       for (const timerId of timers.values()) {
         window.clearTimeout(timerId)
@@ -2260,6 +2675,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       onlineAuthorizedCount,
       latestHostVersion,
       outdatedHostCount,
+      settings,
       activeSession,
       pairingSession,
       refreshing,
@@ -2270,6 +2686,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       addHostByNpub,
       renameHost,
       removeHost,
+      updateSettings,
+      setHostPreferredDisplay,
+      setHostPreferredQuality,
       setHostIsLocalMachine,
       updateHost,
       updateAllOutdatedHosts,
@@ -2300,6 +2719,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       onlineAuthorizedCount,
       latestHostVersion,
       outdatedHostCount,
+      settings,
       activeSession,
       pairingSession,
       refreshing,
@@ -2310,6 +2730,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       addHostByNpub,
       renameHost,
       removeHost,
+      updateSettings,
+      setHostPreferredDisplay,
+      setHostPreferredQuality,
       setHostIsLocalMachine,
       updateHost,
       updateAllOutdatedHosts,
