@@ -37,7 +37,6 @@ export const AGGREGATE_ANDROID_HOST_DEVICE_ID_KEY = 'agnostr:v1:aggregate_androi
 
 const PRESENCE_HEARTBEAT_MS = 25_000
 const ICE_BATCH_FLUSH_MS = 80
-const MAX_PENDING_GUEST_INVITES = 16
 const MAX_SEEN_SIGNAL_IDS = 512
 const MAX_CONTROL_DC_BUFFERED_BYTES = 196_608 // 192 KB backpressure guard
 
@@ -490,9 +489,24 @@ export class AndroidAggregateHostRuntime {
         })
         return
       }
-      if (this.pendingInvites.size >= MAX_PENDING_GUEST_INVITES) {
-        const oldestKey = this.pendingInvites.keys().next().value
-        if (typeof oldestKey === 'string') this.pendingInvites.delete(oldestKey)
+      // Strictly at most 1 active guest link/session per host: evict all prior pending invites
+      const replacedIds = Array.from(this.pendingInvites.keys()).filter(
+        (id) => id !== payload.inviteId
+      )
+      this.pendingInvites.clear()
+      const nowMs = Date.now()
+      for (const oldId of replacedIds) {
+        await this.publishSignal(this.ownerPubkey, {
+          v: 1,
+          type: 'guest-invite-status',
+          inviteId: oldId,
+          status: 'revoked',
+          ts: nowMs,
+        })
+      }
+      // Terminate any currently active guest session started from an earlier invite
+      if (this.activeSession && !this.activeSession.closed && this.activeSession.isGuest) {
+        this.teardownActiveSession(true, 'invite-replaced')
       }
       this.pendingInvites.set(payload.inviteId, {
         inviteId: payload.inviteId,

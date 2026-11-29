@@ -2935,6 +2935,7 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
   const [creating, setCreating] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
+  const copiedTimerRef = useRef<number | null>(null)
 
   useBackHandler(Boolean(host), onClose)
 
@@ -2951,6 +2952,10 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
     return () => {
       window.clearInterval(tick)
       window.removeEventListener('keydown', onKey)
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
     }
   }, [host, onClose])
 
@@ -2958,14 +2963,44 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
 
   const displayName = host.customLabel || host.name
   const invites = aggregate.guestInvitesByHost[host.hostPubkey] ?? []
+  const hasLiveInvite = invites.some(
+    (inv) =>
+      inv.status === 'claimed' ||
+      inv.status === 'creating' ||
+      (inv.status === 'active' && inv.expiresAt > nowMs)
+  )
   const canGenerate = host.online && host.supportsGuestInvite && !creating
+
+  const markCopiedTemporarily = (inviteId: string, durationMs: number) => {
+    setCopiedId(inviteId)
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null
+      setCopiedId((cur) => (cur === inviteId ? null : cur))
+    }, durationMs)
+  }
 
   const handleGenerate = async () => {
     if (!canGenerate) return
     onPlaySound?.('click')
     setCreating(true)
     try {
-      await aggregate.createGuestInvite(host.hostPubkey, { ttlMinutes, viewOnly })
+      const created = await aggregate.createGuestInvite(host.hostPubkey, { ttlMinutes, viewOnly })
+      if (created?.url) {
+        const ok = await copyTextSafe(created.url)
+        if (ok) {
+          markCopiedTemporarily(created.inviteId, 2500)
+          engine.pushToast('success', 'One-time link copied to clipboard')
+        } else {
+          engine.pushToast(
+            'info',
+            'One-time link ready',
+            'Tap Copy to copy the link to your clipboard.'
+          )
+        }
+      }
     } finally {
       setCreating(false)
     }
@@ -2975,9 +3010,8 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
     const ok = await copyTextSafe(invite.url)
     if (ok) {
       onPlaySound?.('click')
-      setCopiedId(invite.inviteId)
+      markCopiedTemporarily(invite.inviteId, 2000)
       engine.pushToast('success', 'One-time link copied')
-      window.setTimeout(() => setCopiedId((cur) => (cur === invite.inviteId ? null : cur)), 2000)
     } else {
       engine.pushToast('error', 'Clipboard copy failed')
     }
@@ -3094,8 +3128,18 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
               ) : (
                 <Link2 size={14} aria-hidden="true" />
               )}
-              <span>{creating ? 'Generating…' : 'Generate One-Time Link'}</span>
+              <span>
+                {creating
+                  ? 'Generating…'
+                  : hasLiveInvite
+                    ? 'Replace & Copy New Link'
+                    : 'Generate & Copy One-Time Link'}
+              </span>
             </button>
+            <p className="ag-agg-install-hint">
+              Only 1 active one-time link is allowed per host — generating a new link automatically
+              revokes any existing link or guest session.
+            </p>
           </section>
 
           {invites.length > 0 && (

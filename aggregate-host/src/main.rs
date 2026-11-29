@@ -23,7 +23,6 @@ use crate::nostr_signal::{now_unix_ms, NostrSignalPool, SignalPayload};
 use crate::rtc::{ActiveRtcSession, OfferParams};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_PENDING_GUEST_INVITES: usize = 16;
 
 fn sha256_hex_lowercase(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -61,6 +60,8 @@ impl GuestInviteStore {
         self.pending.retain(|_, inv| inv.expires_at > now_ms);
     }
 
+    /// Registers a single active pending guest invite, evicting all previously pending invites
+    /// and returning any evicted invite IDs other than `clean_id`.
     fn insert(
         &mut self,
         invite_id: String,
@@ -69,7 +70,7 @@ impl GuestInviteStore {
         view_only: bool,
         label: Option<String>,
         now_ms: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<Vec<String>, String> {
         self.prune_expired(now_ms);
         let clean_id = invite_id.trim().to_string();
         if clean_id.is_empty() || clean_id.len() > 64 {
@@ -82,11 +83,13 @@ impl GuestInviteStore {
         if expires_at <= now_ms {
             return Err("Invite expiry timestamp is already in the past".to_string());
         }
-        if !self.pending.contains_key(&clean_id) && self.pending.len() >= MAX_PENDING_GUEST_INVITES {
-            return Err(format!(
-                "Maximum of {MAX_PENDING_GUEST_INVITES} concurrent pending guest invites reached"
-            ));
-        }
+        // Strictly 1 active pending guest invite per host: evict all prior pending invites.
+        let replaced_ids: Vec<String> = self
+            .pending
+            .drain()
+            .map(|(id, _)| id)
+            .filter(|id| id != &clean_id)
+            .collect();
         self.pending.insert(
             clean_id.clone(),
             PendingGuestInvite {
@@ -97,7 +100,7 @@ impl GuestInviteStore {
                 label,
             },
         );
-        Ok(())
+        Ok(replaced_ids)
     }
 
     fn revoke(&mut self, invite_id: &str) -> bool {
@@ -338,11 +341,57 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             label,
                             now_ms,
                         ) {
-                            Ok(()) => {
+                            Ok(replaced_ids) => {
+                                for old_id in &replaced_ids {
+                                    info!(
+                                        replaced_invite_id = %old_id,
+                                        new_invite_id = %invite_id,
+                                        "Revoked previous pending guest invite due to new link generation"
+                                    );
+                                    let _ = pool.publish_payload(
+                                        &SignalPayload::GuestInviteStatus {
+                                            v: 1,
+                                            invite_id: old_id.clone(),
+                                            status: "revoked".to_string(),
+                                            session_id: None,
+                                            guest_pubkey: None,
+                                            ts: now_ms,
+                                        },
+                                        vec![],
+                                    );
+                                }
+                                if active_session
+                                    .as_ref()
+                                    .and_then(|s| s.guest_invite_id.as_ref())
+                                    .is_some()
+                                {
+                                    if let Some(prev_guest) = active_session.take() {
+                                        info!(
+                                            session_id = %prev_guest.session_id,
+                                            previous_invite_id = ?prev_guest.guest_invite_id,
+                                            new_invite_id = %invite_id,
+                                            "Terminating active guest session because owner generated a replacement link"
+                                        );
+                                        let _ = pool.publish_payload_to(
+                                            &prev_guest.peer_pubkey,
+                                            &SignalPayload::Disconnect {
+                                                v: 1,
+                                                session_id: prev_guest.session_id.clone(),
+                                                reason: Some("invite-replaced".to_string()),
+                                                ts: now_ms,
+                                            },
+                                            vec![],
+                                        );
+                                        prev_guest.notify_guest_ended_once("ended");
+                                        prev_guest.close().await;
+                                        publish_presence(&pool, &cfg, false);
+                                    }
+                                }
                                 info!(
                                     invite_id = %invite_id,
                                     view_only = view_only.unwrap_or(false),
                                     expires_at,
+                                    replaced_count = replaced_ids.len(),
                                     "Registered RAM-only single-use guest invite"
                                 );
                                 SignalPayload::GuestInviteAck {
@@ -869,14 +918,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guest_invite_store_enforces_single_use_expiry_revocation_and_cap() {
+    fn guest_invite_store_enforces_single_active_link_burn_expiry_and_revocation() {
         let mut store = GuestInviteStore::default();
         let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let secret_hash = sha256_hex_lowercase(secret.as_bytes());
         let invite_id = secret_hash[..16].to_string();
 
         // Insert valid invite
-        store
+        let replaced = store
             .insert(
                 invite_id.clone(),
                 secret_hash.clone(),
@@ -886,6 +935,8 @@ mod tests {
                 1_000,
             )
             .expect("valid invite should register");
+        assert!(replaced.is_empty());
+        assert_eq!(store.pending.len(), 1);
 
         // Wrong secret fails without burning
         assert_eq!(
@@ -929,28 +980,39 @@ mod tests {
             "invite-invalid"
         );
 
-        // Max 16 pending invites enforced
-        for i in 0..MAX_PENDING_GUEST_INVITES {
-            store
-                .insert(
-                    format!("inv-{i:02}"),
-                    secret_hash.clone(),
-                    9_000,
-                    false,
-                    None,
-                    1_000,
-                )
-                .unwrap();
-        }
+        // Strictly 1 active link per host: inserting a second invite immediately kills/evicts the first
+        let secret2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let secret_hash2 = sha256_hex_lowercase(secret2.as_bytes());
+        let invite_id2 = secret_hash2[..16].to_string();
+
+        let rep1 = store
+            .insert(invite_id.clone(), secret_hash.clone(), 9_000, false, None, 1_000)
+            .unwrap();
+        assert!(rep1.is_empty());
+        assert_eq!(store.pending.len(), 1);
+
+        // Invalid insert (bad hash or past expiry) must NOT evict existing active invite
         assert!(store
-            .insert(
-                "inv-overflow".to_string(),
-                secret_hash,
-                9_000,
-                false,
-                None,
-                1_000
-            )
+            .insert("bad-inv".to_string(), "not-hex".to_string(), 9_000, false, None, 1_000)
             .is_err());
+        assert_eq!(store.pending.len(), 1);
+
+        let rep2 = store
+            .insert(invite_id2.clone(), secret_hash2, 9_000, true, None, 1_000)
+            .unwrap();
+        assert_eq!(rep2, vec![invite_id.clone()]);
+        assert_eq!(store.pending.len(), 1);
+
+        // First invite is now dead; second invite works and burns on claim
+        assert_eq!(
+            store.claim_atomic(&invite_id, secret, 1_500).unwrap_err(),
+            "invite-invalid"
+        );
+        let claimed2 = store
+            .claim_atomic(&invite_id2, secret2, 1_500)
+            .expect("second invite should be active");
+        assert!(claimed2.view_only);
+        assert_eq!(claimed2.invite_id, invite_id2);
+        assert!(store.pending.is_empty());
     }
 }

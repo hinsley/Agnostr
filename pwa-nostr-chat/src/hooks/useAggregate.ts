@@ -2050,15 +2050,47 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         status: 'creating',
       }
 
+      // Strictly 1 active one-time guest link per host: revoke prior pending links & disconnect active guest session
+      const priorInvites = (guestInvitesByHostRef.current[pk] ?? []).filter(
+        (item) =>
+          item.inviteId !== inviteId &&
+          (item.status === 'creating' || item.status === 'active' || item.status === 'claimed')
+      )
+      for (const prior of priorInvites) {
+        clearGuestInviteAckTimer(prior.inviteId)
+      }
+
       setGuestInvitesByHost((prev) => {
-        const existing = (prev[pk] ?? []).filter(
-          (item) => item.status === 'claimed' || item.expiresAt > nowMs
-        )
-        const nextList = [initialLink, ...existing].slice(0, 8)
-        const next = { ...prev, [pk]: nextList }
+        const next = { ...prev, [pk]: [initialLink] }
         guestInvitesByHostRef.current = next
         return next
       })
+
+      const priorOps: Promise<boolean>[] = []
+      for (const prior of priorInvites) {
+        priorOps.push(
+          signAndPublishSignal(pk, {
+            v: 1,
+            type: 'revoke-guest-invite',
+            inviteId: prior.inviteId,
+            ts: nowMs,
+          })
+        )
+        if (prior.status === 'claimed' && prior.sessionId) {
+          priorOps.push(
+            signAndPublishSignal(pk, {
+              v: 1,
+              type: 'disconnect',
+              sessionId: prior.sessionId,
+              reason: 'invite-replaced',
+              ts: nowMs,
+            })
+          )
+        }
+      }
+      if (priorOps.length > 0) {
+        await Promise.all(priorOps)
+      }
 
       const sent = await signAndPublishSignal(pk, {
         v: 1,
@@ -2619,6 +2651,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
       if (payload.type === 'guest-invite-ack') {
         clearGuestInviteAckTimer(payload.inviteId)
+        const tracked = (guestInvitesByHostRef.current[senderPubkey] ?? []).some(
+          (item) => item.inviteId === payload.inviteId
+        )
+        if (!tracked) return
         setGuestInvitesByHost((prev) => {
           const curList = prev[senderPubkey]
           if (!curList || curList.length === 0) return prev
@@ -2650,6 +2686,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
       if (payload.type === 'guest-invite-status') {
         clearGuestInviteAckTimer(payload.inviteId)
+        const tracked = (guestInvitesByHostRef.current[senderPubkey] ?? []).some(
+          (item) => item.inviteId === payload.inviteId
+        )
+        if (!tracked) return
         setGuestInvitesByHost((prev) => {
           const curList = prev[senderPubkey]
           if (!curList || curList.length === 0) return prev
