@@ -1328,33 +1328,31 @@
   will-change: transform;
 }
 
+.ag-agg-media-frame {
+  position: relative;
+  flex: 0 0 auto;
+  width: 100%;
+  height: 100%;
+}
+
 .ag-agg-video {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: fill;
   display: block;
   pointer-events: none;
 }
 
-.ag-agg-stage.is-actual .ag-agg-video {
-  width: auto;
-  height: auto;
-  max-width: none;
-  max-height: none;
-}
-
-/* Virtual Cursor Overlay */
+/* Virtual Cursor Overlay (positioned 1:1 inside .ag-agg-media-frame; transform owned inline for exact zoom counter-scaling) */
 .ag-agg-vcursor {
   position: absolute;
+  width: 20px;
+  height: 20px;
+  line-height: 0;
   z-index: 6;
   pointer-events: none;
-  transform: translate(-3px, -2px);
   filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.7));
   transition: transform 80ms ease;
-}
-
-.ag-agg-vcursor.is-pulse {
-  transform: translate(-3px, -2px) scale(1.22);
 }
 
 .ag-agg-vcursor.is-drag-locked::after {
@@ -1596,6 +1594,40 @@
   color: #ffffff;
 }
 
+.ag-agg-touch-backspace-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 56px;
+  height: 38px;
+  padding: 0 0.85rem;
+  border-radius: var(--radius-md);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+  color: #f8fafc;
+  background-color: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    transform 80ms ease;
+}
+
+.ag-agg-touch-backspace-btn:hover {
+  background-color: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+.ag-agg-touch-backspace-btn:active {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  transform: scale(0.96);
+}
+
 /* 5. Daylight Theme Refinements */
 [data-theme='daylight'] .ag-agg-device-card,
 [data-theme='daylight'] .ag-agg-manual-card,
@@ -1647,7 +1679,8 @@
     animation: none;
   }
 
-  .ag-agg-vcursor {
+  .ag-agg-vcursor,
+  .ag-agg-touch-backspace-btn {
     transition: none;
   }
 }

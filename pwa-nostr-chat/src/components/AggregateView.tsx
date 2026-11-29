@@ -78,7 +78,9 @@ const SPECIAL_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hin
 ]
 
 const MIN_LOCAL_ZOOM = 1.0
-const MAX_LOCAL_ZOOM = 3.5
+const MAX_LOCAL_ZOOM = 5.0
+const EDGE_PAN_BAND_PX = 44
+const MOUSE_EDGE_PAN_MAX_SPEED_PX = 520
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -704,6 +706,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const viewerRootRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const mediaSurfaceRef = useRef<HTMLDivElement | null>(null)
+  const mediaFrameRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const textBoxInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -734,9 +737,48 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const [cursorNorm, setCursorNorm] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 })
   const [cursorPulse, setCursorPulse] = useState(false)
   const [videoDims, setVideoDims] = useState<{ width: number; height: number } | null>(null)
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  })
+
+  const activeDisplay =
+    session.displays[session.activeDisplayIndex] ?? session.displays[0] ?? null
+  const intrinsicW =
+    videoDims?.width ??
+    session.fallbackFrameSize?.width ??
+    activeDisplay?.width ??
+    1920
+  const intrinsicH =
+    videoDims?.height ??
+    session.fallbackFrameSize?.height ??
+    activeDisplay?.height ??
+    1080
+
+  const frameDims = useMemo(() => {
+    const stageW = stageSize.width
+    const stageH = stageSize.height
+    if (fitMode === 'actual') {
+      return {
+        width: Math.max(1, intrinsicW),
+        height: Math.max(1, intrinsicH),
+      }
+    }
+    if (stageW <= 0 || stageH <= 0 || intrinsicW <= 0 || intrinsicH <= 0) {
+      return { width: 0, height: 0 }
+    }
+    const boxAspect = stageW / stageH
+    const mediaAspect = intrinsicW / intrinsicH
+    if (boxAspect > mediaAspect) {
+      return { width: stageH * mediaAspect, height: stageH }
+    }
+    return { width: stageW, height: stageW / mediaAspect }
+  }, [fitMode, intrinsicH, intrinsicW, stageSize.height, stageSize.width])
 
   const cursorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 })
   const zoomRef = useRef(zoomState)
+  const stageSizeRef = useRef(stageSize)
+  const frameDimsRef = useRef(frameDims)
   const dragLockRef = useRef(dragLock)
   const touchModeRef = useRef(touchMode)
   const modifiersRef = useRef(modifiers)
@@ -744,6 +786,9 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
   const moveRafRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
+  const mouseEdgeClientRef = useRef<{ x: number; y: number } | null>(null)
+  const mouseEdgePanRafRef = useRef<number | null>(null)
+  const mouseEdgeLastTsRef = useRef<number>(0)
 
   // Active touch gesture tracking
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map())
@@ -786,6 +831,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   }, [zoomState])
 
   useEffect(() => {
+    stageSizeRef.current = stageSize
+  }, [stageSize])
+
+  useEffect(() => {
+    frameDimsRef.current = frameDims
+  }, [frameDims])
+
+  useEffect(() => {
     dragLockRef.current = dragLock
   }, [dragLock])
 
@@ -796,6 +849,25 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   useEffect(() => {
     modifiersRef.current = modifiers
   }, [modifiers])
+
+  // Track live stage dimensions for exact 1:1 aspect-fitted media frame & edge-pan bounds
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const update = () => {
+      const w = el.clientWidth
+      const h = el.clientHeight
+      setStageSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+    }
+    update()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(update)
+      ro.observe(el)
+      return () => ro.disconnect()
+    }
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [])
 
   // Intercept hardware/browser back to disconnect viewer before leaving Aggregate
   useBackHandler(true, () => {
@@ -831,6 +903,10 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     return () => {
       if (moveRafRef.current !== null) window.cancelAnimationFrame(moveRafRef.current)
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+      if (mouseEdgePanRafRef.current !== null) {
+        window.cancelAnimationFrame(mouseEdgePanRafRef.current)
+        mouseEdgePanRafRef.current = null
+      }
       if (gRef.current.longPressTimer !== null) {
         window.clearTimeout(gRef.current.longPressTimer)
       }
@@ -906,35 +982,27 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     })
   }, [aggregate, onPlaySound])
 
-  // Compute exact rendered content rectangle inside the stage (accounts for aspect-ratio letterboxing & local zoom/pan)
+  // Exact rendered remote media rectangle in viewport coordinates (accounts for zoom, pan, and aspect framing)
   const getMediaRect = useCallback((): {
     left: number
     top: number
     width: number
     height: number
   } | null => {
+    const frame = mediaFrameRef.current
+    if (frame) {
+      const r = frame.getBoundingClientRect()
+      if (r.width > 0 && r.height > 0) {
+        return { left: r.left, top: r.top, width: r.width, height: r.height }
+      }
+    }
     const surface = mediaSurfaceRef.current
     if (!surface) return null
     const rect = surface.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return null
-
-    const activeDisplay =
-      session.displays[session.activeDisplayIndex] ?? session.displays[0] ?? null
-    const intrinsicW =
-      videoDims?.width ??
-      session.fallbackFrameSize?.width ??
-      activeDisplay?.width ??
-      1920
-    const intrinsicH =
-      videoDims?.height ??
-      session.fallbackFrameSize?.height ??
-      activeDisplay?.height ??
-      1080
-
     if (intrinsicW <= 0 || intrinsicH <= 0) {
       return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
     }
-
     const boxAspect = rect.width / rect.height
     const mediaAspect = intrinsicW / intrinsicH
     if (boxAspect > mediaAspect) {
@@ -945,7 +1013,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     const renderedH = rect.width / mediaAspect
     const padY = (rect.height - renderedH) / 2
     return { left: rect.left, top: rect.top + padY, width: rect.width, height: renderedH }
-  }, [session.activeDisplayIndex, session.displays, session.fallbackFrameSize, videoDims])
+  }, [intrinsicH, intrinsicW])
 
   const clientPointToNormalized = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
@@ -961,9 +1029,12 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const clampPan = useCallback((scale: number, panX: number, panY: number) => {
     if (scale <= 1.001) return { scale: 1, panX: 0, panY: 0 }
-    const stage = stageRef.current
-    const maxX = stage ? (stage.clientWidth * (scale - 1)) / 2 : 300
-    const maxY = stage ? (stage.clientHeight * (scale - 1)) / 2 : 200
+    const stageW = stageSizeRef.current.width || stageRef.current?.clientWidth || 360
+    const stageH = stageSizeRef.current.height || stageRef.current?.clientHeight || 600
+    const frameW = frameDimsRef.current.width > 0 ? frameDimsRef.current.width : stageW
+    const frameH = frameDimsRef.current.height > 0 ? frameDimsRef.current.height : stageH
+    const maxX = Math.max(0, (frameW * scale - stageW) / 2)
+    const maxY = Math.max(0, (frameH * scale - stageH) / 2)
     return {
       scale,
       panX: clamp(panX, -maxX, maxX),
@@ -971,10 +1042,101 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     }
   }, [])
 
+  // Keep pan clamped if stage or media aspect dimensions change while zoomed in
+  useEffect(() => {
+    if (zoomRef.current.scale <= 1.001) return
+    const next = clampPan(zoomRef.current.scale, zoomRef.current.panX, zoomRef.current.panY)
+    if (next.panX !== zoomRef.current.panX || next.panY !== zoomRef.current.panY) {
+      zoomRef.current = next
+      setZoomState(next)
+    }
+  }, [clampPan, frameDims.height, frameDims.width, stageSize.height, stageSize.width])
+
+  const stopMouseEdgePan = useCallback(() => {
+    mouseEdgeClientRef.current = null
+    if (mouseEdgePanRafRef.current !== null) {
+      window.cancelAnimationFrame(mouseEdgePanRafRef.current)
+      mouseEdgePanRafRef.current = null
+    }
+  }, [])
+
+  const startMouseEdgePan = useCallback(() => {
+    if (mouseEdgePanRafRef.current !== null) return
+    mouseEdgeLastTsRef.current = performance.now()
+    const tick = (now: number) => {
+      mouseEdgePanRafRef.current = null
+      const mouse = mouseEdgeClientRef.current
+      const stageEl = stageRef.current
+      const cur = zoomRef.current
+      if (!mouse || !stageEl || cur.scale <= 1.02) {
+        mouseEdgeClientRef.current = null
+        return
+      }
+      const sr = stageEl.getBoundingClientRect()
+      if (sr.width <= 0 || sr.height <= 0) return
+
+      const distLeft = mouse.x - sr.left
+      const distRight = sr.right - mouse.x
+      const distTop = mouse.y - sr.top
+      const distBottom = sr.bottom - mouse.y
+
+      let vx = 0
+      let vy = 0
+      if (distLeft < EDGE_PAN_BAND_PX) {
+        vx += ((EDGE_PAN_BAND_PX - Math.max(0, distLeft)) / EDGE_PAN_BAND_PX) * MOUSE_EDGE_PAN_MAX_SPEED_PX
+      } else if (distRight < EDGE_PAN_BAND_PX) {
+        vx -= ((EDGE_PAN_BAND_PX - Math.max(0, distRight)) / EDGE_PAN_BAND_PX) * MOUSE_EDGE_PAN_MAX_SPEED_PX
+      }
+      if (distTop < EDGE_PAN_BAND_PX) {
+        vy += ((EDGE_PAN_BAND_PX - Math.max(0, distTop)) / EDGE_PAN_BAND_PX) * MOUSE_EDGE_PAN_MAX_SPEED_PX
+      } else if (distBottom < EDGE_PAN_BAND_PX) {
+        vy -= ((EDGE_PAN_BAND_PX - Math.max(0, distBottom)) / EDGE_PAN_BAND_PX) * MOUSE_EDGE_PAN_MAX_SPEED_PX
+      }
+
+      if (vx === 0 && vy === 0) {
+        mouseEdgeClientRef.current = null
+        return
+      }
+
+      const dt = Math.min(0.05, Math.max(0.008, (now - mouseEdgeLastTsRef.current) / 1000))
+      mouseEdgeLastTsRef.current = now
+
+      const clamped = clampPan(cur.scale, cur.panX + vx * dt, cur.panY + vy * dt)
+      if (clamped.panX !== cur.panX || clamped.panY !== cur.panY) {
+        zoomRef.current = clamped
+        setZoomState(clamped)
+        const frameW = frameDimsRef.current.width > 0 ? frameDimsRef.current.width : sr.width
+        const frameH = frameDimsRef.current.height > 0 ? frameDimsRef.current.height : sr.height
+        const scaledW = frameW * clamped.scale
+        const scaledH = frameH * clamped.scale
+        const mediaLeft = sr.left + sr.width / 2 - scaledW / 2 + clamped.panX
+        const mediaTop = sr.top + sr.height / 2 - scaledH / 2 + clamped.panY
+        if (scaledW > 0 && scaledH > 0) {
+          schedulePointerMove(
+            clamp((mouse.x - mediaLeft) / scaledW, 0, 1),
+            clamp((mouse.y - mediaTop) / scaledH, 0, 1)
+          )
+        }
+      }
+
+      mouseEdgePanRafRef.current = window.requestAnimationFrame(tick)
+    }
+    mouseEdgePanRafRef.current = window.requestAnimationFrame(tick)
+  }, [clampPan, schedulePointerMove])
+
+  useEffect(() => {
+    if (session.phase !== 'connected' || zoomState.scale <= 1.02) {
+      stopMouseEdgePan()
+    }
+  }, [session.phase, stopMouseEdgePan, zoomState.scale])
+
   const resetZoom = useCallback(() => {
     onPlaySound?.('click')
-    setZoomState({ scale: 1, panX: 0, panY: 0 })
-  }, [onPlaySound])
+    stopMouseEdgePan()
+    const reset = { scale: 1, panX: 0, panY: 0 }
+    zoomRef.current = reset
+    setZoomState(reset)
+  }, [onPlaySound, stopMouseEdgePan])
 
   const clearLongPressTimer = () => {
     if (gestureRef.current.longPressTimer !== null) {
@@ -1067,6 +1229,23 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     if (e.pointerType === 'mouse') {
       const pt = clientPointToNormalized(e.clientX, e.clientY)
       if (pt) schedulePointerMove(pt.x, pt.y)
+
+      if (zoomRef.current.scale > 1.02 && stageRef.current) {
+        const sr = stageRef.current.getBoundingClientRect()
+        const inEdgeBand =
+          e.clientX - sr.left < EDGE_PAN_BAND_PX ||
+          sr.right - e.clientX < EDGE_PAN_BAND_PX ||
+          e.clientY - sr.top < EDGE_PAN_BAND_PX ||
+          sr.bottom - e.clientY < EDGE_PAN_BAND_PX
+        if (inEdgeBand) {
+          mouseEdgeClientRef.current = { x: e.clientX, y: e.clientY }
+          startMouseEdgePan()
+        } else {
+          stopMouseEdgePan()
+        }
+      } else {
+        stopMouseEdgePan()
+      }
       return
     }
 
@@ -1085,18 +1264,44 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       if (g.totalMove > 10) clearLongPressTimer()
 
       if (touchModeRef.current === 'trackpad') {
-        const mediaRect = getMediaRect()
-        const denomW = Math.max(240, mediaRect?.width ?? 360)
-        const denomH = Math.max(180, mediaRect?.height ?? 240)
-        const sensitivity = 1.35 / Math.max(1, zoomRef.current.scale * 0.7)
-        const nextX = clamp(cursorRef.current.x + (dx / denomW) * sensitivity, 0, 1)
-        const nextY = clamp(cursorRef.current.y + (dy / denomH) * sensitivity, 0, 1)
+        const stageW = stageSizeRef.current.width || stageRef.current?.clientWidth || 360
+        const stageH = stageSizeRef.current.height || stageRef.current?.clientHeight || 600
+        const frameW = frameDimsRef.current.width > 0 ? frameDimsRef.current.width : stageW
+        const frameH = frameDimsRef.current.height > 0 ? frameDimsRef.current.height : stageH
+        const curZoom = zoomRef.current
+        const baseW = Math.max(220, frameW) * curZoom.scale
+        const baseH = Math.max(160, frameH) * curZoom.scale
+        const sensitivity = 1.25
+        const nextX = clamp(cursorRef.current.x + (dx / baseW) * sensitivity, 0, 1)
+        const nextY = clamp(cursorRef.current.y + (dy / baseH) * sensitivity, 0, 1)
         schedulePointerMove(nextX, nextY)
+
+        if (curZoom.scale > 1.02) {
+          const relX = (nextX - 0.5) * frameW * curZoom.scale + curZoom.panX
+          const relY = (nextY - 0.5) * frameH * curZoom.scale + curZoom.panY
+          const halfVisX = Math.max(20, stageW / 2 - Math.min(EDGE_PAN_BAND_PX, stageW * 0.14))
+          const halfVisY = Math.max(20, stageH / 2 - Math.min(EDGE_PAN_BAND_PX, stageH * 0.14))
+          let nextPanX = curZoom.panX
+          let nextPanY = curZoom.panY
+          if (relX > halfVisX) nextPanX -= relX - halfVisX
+          else if (relX < -halfVisX) nextPanX -= relX + halfVisX
+          if (relY > halfVisY) nextPanY -= relY - halfVisY
+          else if (relY < -halfVisY) nextPanY -= relY + halfVisY
+          if (nextPanX !== curZoom.panX || nextPanY !== curZoom.panY) {
+            const clamped = clampPan(curZoom.scale, nextPanX, nextPanY)
+            if (clamped.panX !== curZoom.panX || clamped.panY !== curZoom.panY) {
+              zoomRef.current = clamped
+              setZoomState(clamped)
+            }
+          }
+        }
       } else if (dragLockRef.current) {
         const pt = clientPointToNormalized(e.clientX, e.clientY)
         if (pt) schedulePointerMove(pt.x, pt.y)
       } else if (zoomRef.current.scale > 1.02) {
-        setZoomState((prev) => clampPan(prev.scale, prev.panX + dx, prev.panY + dy))
+        const next = clampPan(zoomRef.current.scale, zoomRef.current.panX + dx, zoomRef.current.panY + dy)
+        zoomRef.current = next
+        setZoomState(next)
       }
     } else if (touches.length >= 2 && g.kind === 'two') {
       const [t0, t1] = touches
@@ -1113,7 +1318,9 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       const isPinching = Math.abs(pinchRatio - 1) > 0.08
       if (isPinching) {
         const targetScale = clamp(g.pinchStartScale * pinchRatio, MIN_LOCAL_ZOOM, MAX_LOCAL_ZOOM)
-        setZoomState((prev) => clampPan(targetScale, prev.panX + dMidX, prev.panY + dMidY))
+        const next = clampPan(targetScale, zoomRef.current.panX + dMidX, zoomRef.current.panY + dMidY)
+        zoomRef.current = next
+        setZoomState(next)
       } else if (Math.abs(dMidX) + Math.abs(dMidY) > 1.5) {
         // Two-finger smooth scroll wheel (or pan when zoomed if primarily horizontal/zoomed)
         aggregate.sendWheel(-dMidX * 1.4, -dMidY * 1.8)
@@ -1762,6 +1969,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
         onPointerCancel={handleStagePointerUp}
+        onPointerLeave={stopMouseEdgePan}
         onWheel={handleStageWheel}
         onKeyDown={handleStageKeyDown}
         onKeyUp={handleStageKeyUp}
@@ -1776,56 +1984,74 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             )}px) scale(${zoomState.scale.toFixed(3)})`,
           }}
         >
-          {session.remoteStream ? (
-            <video
-              ref={videoRef}
-              className="ag-agg-video"
-              autoPlay
-              playsInline
-              muted
-              onLoadedMetadata={(e) => {
-                const v = e.currentTarget
-                if (v.videoWidth > 0 && v.videoHeight > 0) {
-                  setVideoDims({ width: v.videoWidth, height: v.videoHeight })
-                }
-                v.play().catch(() => {})
-              }}
-              onCanPlay={(e) => {
-                e.currentTarget.play().catch(() => {})
-              }}
-            />
-          ) : session.fallbackFrameDataUrl ? (
-            <img
-              src={session.fallbackFrameDataUrl}
-              alt={`Live remote screen of ${session.hostName}`}
-              className="ag-agg-video"
-              draggable={false}
-            />
-          ) : null}
+          <div
+            ref={mediaFrameRef}
+            className="ag-agg-media-frame"
+            style={
+              frameDims.width > 0 && frameDims.height > 0
+                ? {
+                    width: `${frameDims.width}px`,
+                    height: `${frameDims.height}px`,
+                  }
+                : undefined
+            }
+          >
+            {session.remoteStream ? (
+              <video
+                ref={videoRef}
+                className="ag-agg-video"
+                autoPlay
+                playsInline
+                muted
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    setVideoDims({ width: v.videoWidth, height: v.videoHeight })
+                  }
+                  v.play().catch(() => {})
+                }}
+                onCanPlay={(e) => {
+                  e.currentTarget.play().catch(() => {})
+                }}
+              />
+            ) : session.fallbackFrameDataUrl ? (
+              <img
+                src={session.fallbackFrameDataUrl}
+                alt={`Live remote screen of ${session.hostName}`}
+                className="ag-agg-video"
+                draggable={false}
+              />
+            ) : null}
 
-          {/* Lightweight Virtual Cursor Overlay (Trackpad Mode) */}
-          {showVirtualCursor && hasStreamOrFrame && (
-            <div
-              className={`ag-agg-vcursor${cursorPulse ? ' is-pulse' : ''}${
-                dragLock ? ' is-drag-locked' : ''
-              }`}
-              style={{
-                left: `${(cursorNorm.x * 100).toFixed(2)}%`,
-                top: `${(cursorNorm.y * 100).toFixed(2)}%`,
-              }}
-              aria-hidden="true"
-            >
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                <path
-                  d="M3 2L16.5 9.8L10.3 11.4L7.7 17.3L3 2Z"
-                  fill="#ffffff"
-                  stroke="#0b0e14"
-                  strokeWidth="1.6"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </div>
-          )}
+            {/* Lightweight Virtual Cursor Overlay (1:1 locked to remote display frame) */}
+            {showVirtualCursor && hasStreamOrFrame && (
+              <div
+                className={`ag-agg-vcursor${cursorPulse ? ' is-pulse' : ''}${
+                  dragLock ? ' is-drag-locked' : ''
+                }`}
+                style={{
+                  left: `${(cursorNorm.x * 100).toFixed(3)}%`,
+                  top: `${(cursorNorm.y * 100).toFixed(3)}%`,
+                  transformOrigin: '3px 2px',
+                  transform: `translate(-3px, -2px) scale(${(
+                    (1 / Math.max(1, zoomState.scale)) *
+                    (cursorPulse ? 1.22 : 1)
+                  ).toFixed(4)})`,
+                }}
+                aria-hidden="true"
+              >
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                  <path
+                    d="M3 2L16.5 9.8L10.3 11.4L7.7 17.3L3 2Z"
+                    fill="#ffffff"
+                    stroke="#0b0e14"
+                    strokeWidth="1.6"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Floating Reset Zoom Pill */}
@@ -1976,22 +2202,118 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           </button>
 
           {!touchBarCollapsed && (
-            <div className="ag-agg-touch-strip">
-              {/* Quick Primary Touch Actions: Buffered Keyboard + Prominent Backspace & Enter */}
-              <button
-                type="button"
-                className={`ag-agg-touch-btn${textBoxOpen ? ' active' : ''}`}
-                aria-pressed={textBoxOpen}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={handleToggleKeyboard}
-              >
-                <Keyboard size={13} />
-                <span>Keyboard</span>
-              </button>
+            <>
+              <div className="ag-agg-touch-strip">
+                {/* Quick Primary Touch Actions: Buffered Keyboard + Prominent Enter */}
+                <button
+                  type="button"
+                  className={`ag-agg-touch-btn${textBoxOpen ? ' active' : ''}`}
+                  aria-pressed={textBoxOpen}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleToggleKeyboard}
+                >
+                  <Keyboard size={13} />
+                  <span>Keyboard</span>
+                </button>
 
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('Enter', 'Enter')}
+                  aria-label="Enter"
+                  title="Send Enter"
+                >
+                  <CornerDownLeft size={12} aria-hidden="true" />
+                  <span>Enter</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn"
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    const { x, y } = cursorRef.current
+                    aggregate.sendPointerButton('down', 2, x, y)
+                    aggregate.sendPointerButton('up', 2, x, y)
+                    triggerCursorPulse()
+                  }}
+                >
+                  <MousePointerClick size={13} />
+                  <span>Right-Click</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`ag-agg-touch-btn${dragLock ? ' active' : ''}`}
+                  aria-pressed={dragLock}
+                  onClick={toggleDragLock}
+                >
+                  <Hand size={13} />
+                  <span>Drag Lock</span>
+                </button>
+
+                {/* Latchable Modifiers */}
+                {(
+                  [
+                    { id: 'ctrl', label: 'Ctrl' },
+                    { id: 'alt', label: 'Alt' },
+                    { id: 'meta', label: 'Cmd' },
+                    { id: 'shift', label: 'Shift' },
+                  ] as const
+                ).map((mod) => (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    className={`ag-agg-touch-btn mono${modifiers[mod.id] ? ' active' : ''}`}
+                    aria-pressed={modifiers[mod.id]}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => toggleModifierLatch(mod.id)}
+                  >
+                    {mod.label}
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('Escape', 'Escape')}
+                >
+                  Esc
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('Tab', 'Tab')}
+                >
+                  Tab
+                </button>
+
+                <button
+                  type="button"
+                  className={`ag-agg-touch-btn${touchMode === 'trackpad' ? ' active' : ''}`}
+                  onClick={() => {
+                    onPlaySound?.('click')
+                    setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
+                  }}
+                >
+                  {touchMode === 'trackpad' ? 'Trackpad' : 'Touch'}
+                </button>
+
+                {zoomState.scale > 1.02 && (
+                  <button type="button" className="ag-agg-touch-btn active" onClick={resetZoom}>
+                    Reset Zoom
+                  </button>
+                )}
+              </div>
+
+              {/* Pinned Right-Thumb Backspace Button */}
               <button
                 type="button"
-                className="ag-agg-touch-btn mono"
+                className="ag-agg-touch-backspace-btn mono"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleSendQuickKey('Backspace', 'Backspace')}
                 aria-label="Backspace"
@@ -1999,100 +2321,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
               >
                 ⌫
               </button>
-
-              <button
-                type="button"
-                className="ag-agg-touch-btn mono"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleSendQuickKey('Enter', 'Enter')}
-                aria-label="Enter"
-                title="Send Enter"
-              >
-                <CornerDownLeft size={12} aria-hidden="true" />
-                <span>Enter</span>
-              </button>
-
-              <button
-                type="button"
-                className="ag-agg-touch-btn"
-                onClick={() => {
-                  onPlaySound?.('click')
-                  const { x, y } = cursorRef.current
-                  aggregate.sendPointerButton('down', 2, x, y)
-                  aggregate.sendPointerButton('up', 2, x, y)
-                  triggerCursorPulse()
-                }}
-              >
-                <MousePointerClick size={13} />
-                <span>Right-Click</span>
-              </button>
-
-              <button
-                type="button"
-                className={`ag-agg-touch-btn${dragLock ? ' active' : ''}`}
-                aria-pressed={dragLock}
-                onClick={toggleDragLock}
-              >
-                <Hand size={13} />
-                <span>Drag Lock</span>
-              </button>
-
-              {/* Latchable Modifiers */}
-              {(
-                [
-                  { id: 'ctrl', label: 'Ctrl' },
-                  { id: 'alt', label: 'Alt' },
-                  { id: 'meta', label: 'Cmd' },
-                  { id: 'shift', label: 'Shift' },
-                ] as const
-              ).map((mod) => (
-                <button
-                  key={mod.id}
-                  type="button"
-                  className={`ag-agg-touch-btn mono${modifiers[mod.id] ? ' active' : ''}`}
-                  aria-pressed={modifiers[mod.id]}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => toggleModifierLatch(mod.id)}
-                >
-                  {mod.label}
-                </button>
-              ))}
-
-              <button
-                type="button"
-                className="ag-agg-touch-btn mono"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleSendQuickKey('Escape', 'Escape')}
-              >
-                Esc
-              </button>
-
-              <button
-                type="button"
-                className="ag-agg-touch-btn mono"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleSendQuickKey('Tab', 'Tab')}
-              >
-                Tab
-              </button>
-
-              <button
-                type="button"
-                className={`ag-agg-touch-btn${touchMode === 'trackpad' ? ' active' : ''}`}
-                onClick={() => {
-                  onPlaySound?.('click')
-                  setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
-                }}
-              >
-                {touchMode === 'trackpad' ? 'Trackpad' : 'Touch'}
-              </button>
-
-              {zoomState.scale > 1.02 && (
-                <button type="button" className="ag-agg-touch-btn active" onClick={resetZoom}>
-                  Reset Zoom
-                </button>
-              )}
-            </div>
+            </>
           )}
         </div>
       )}
