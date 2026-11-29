@@ -425,6 +425,14 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                 }
             }
             Some(()) = displays_changed_rx.recv() => {
+                if let Some(ref sess) = active_session {
+                    if !sess.is_alive() {
+                        sess.notify_guest_ended_once("ended");
+                        sess.close().await;
+                        active_session = None;
+                        service::write_daemon_status(cfg_path, false);
+                    }
+                }
                 publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
             }
             _ = presence_tick.tick() => {
@@ -655,7 +663,27 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             }
                         };
 
+                        // Close any previous active session (and tear down its virtual displays)
+                        // BEFORE creating a new virtual display for this incoming connect-offer.
+                        if let Some(prev) = active_session.take() {
+                            if !prev.peer_pubkey.eq_ignore_ascii_case(&inbound.sender_pubkey) {
+                                let _ = pool.publish_payload_to(
+                                    &prev.peer_pubkey,
+                                    &SignalPayload::Disconnect {
+                                        v: 1,
+                                        session_id: prev.session_id.clone(),
+                                        reason: Some("replaced".to_string()),
+                                        ts: now_unix_ms(),
+                                    },
+                                    vec![],
+                                );
+                            }
+                            prev.notify_guest_ended_once("ended");
+                            prev.close().await;
+                        }
+
                         let mut effective_display_index = display_index;
+                        let mut created_virtual_for_offer = false;
                         if inbound.is_owner {
                             if let Some(spec) = create_virtual_display {
                                 let mgr = Arc::clone(&virtual_displays);
@@ -676,6 +704,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
 
                                 match created {
                                     Ok((Ok(handle), all)) => {
+                                        created_virtual_for_offer = true;
                                         effective_display_index = all
                                             .iter()
                                             .position(|d| {
@@ -720,23 +749,6 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             }
                         }
 
-                        if let Some(prev) = active_session.take() {
-                            if !prev.peer_pubkey.eq_ignore_ascii_case(&inbound.sender_pubkey) {
-                                let _ = pool.publish_payload_to(
-                                    &prev.peer_pubkey,
-                                    &SignalPayload::Disconnect {
-                                        v: 1,
-                                        session_id: prev.session_id.clone(),
-                                        reason: Some("replaced".to_string()),
-                                        ts: now_unix_ms(),
-                                    },
-                                    vec![],
-                                );
-                            }
-                            prev.notify_guest_ended_once("ended");
-                            prev.close().await;
-                        }
-
                         match ActiveRtcSession::accept_offer(OfferParams {
                             session_id: session_id.clone(),
                             peer_pubkey: inbound.sender_pubkey.clone(),
@@ -775,6 +787,16 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             }
                             Err(err) => {
                                 warn!(session_id = %session_id, error = %err, "Failed to establish WebRTC session");
+                                if created_virtual_for_offer {
+                                    let mgr = Arc::clone(&virtual_displays);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        mgr.lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove_all();
+                                        std::thread::sleep(Duration::from_millis(120));
+                                    })
+                                    .await;
+                                }
                                 let _ = pool.publish_payload_to(
                                     &inbound.sender_pubkey,
                                     &SignalPayload::Disconnect {
@@ -1316,5 +1338,16 @@ mod tests {
         assert!(!should_accept_disconnect_signal(
             active_sid, guest_pk, active_sid, stranger_pk, false
         ));
+    }
+
+    #[test]
+    fn virtual_display_manager_remove_all_is_idempotent() {
+        let mut mgr = VirtualDisplayManager::default();
+        mgr.remove_all();
+        mgr.remove_all();
+        let snap = mgr.snapshot();
+        assert!(snap.native_ids.is_empty());
+        assert!(snap.names.is_empty());
+        assert!(snap.regions.is_empty());
     }
 }

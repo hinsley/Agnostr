@@ -58,6 +58,8 @@ pub struct ActiveRtcSession {
     alive: Arc<AtomicBool>,
     ended_notified: Arc<AtomicBool>,
     signal_pool: NostrSignalPool,
+    virtual_displays: Arc<std::sync::Mutex<VirtualDisplayManager>>,
+    displays_changed_tx: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 pub struct OfferParams {
@@ -125,6 +127,36 @@ fn publish_guest_status_once(
     if let Err(err) = pool.publish_payload(&payload, vec![]) {
         debug!(error = %err, status, "Failed to publish guest-invite-status");
     }
+}
+
+/// Immediately tears down all active virtual extended displays (idempotently) and notifies
+/// the daemon loop so dead session state and `busy: false` presence publish right away.
+async fn cleanup_virtual_displays(
+    vdisp: &Arc<std::sync::Mutex<VirtualDisplayManager>>,
+    displays_changed_tx: &tokio::sync::mpsc::UnboundedSender<()>,
+    reason: &'static str,
+) {
+    let mgr = Arc::clone(vdisp);
+    let had_virtual = tokio::task::spawn_blocking(move || {
+        let mut guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.snapshot();
+        let had_any =
+            !snap.native_ids.is_empty() || !snap.names.is_empty() || !snap.regions.is_empty();
+        guard.remove_all();
+        if had_any {
+            // Brief settle so macOS WindowServer / Linux XRandR clears removed virtual monitors
+            // before presence enumerates remaining physical displays.
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        had_any
+    })
+    .await
+    .unwrap_or(false);
+
+    if had_virtual {
+        info!(reason, "Removed all virtual extended displays on session end");
+    }
+    let _ = displays_changed_tx.send(());
 }
 
 impl ActiveRtcSession {
@@ -315,6 +347,8 @@ impl ActiveRtcSession {
             let sig_pool = params.signal_pool.clone();
             let local_ips_ref = Arc::clone(&local_host_ips);
             let input_ref = input.clone();
+            let vdisp_state = Arc::clone(&virtual_displays);
+            let displays_changed_state = displays_changed_tx.clone();
             let pc_weak = Arc::downgrade(&pc);
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let alive_ref = Arc::clone(&alive_ref);
@@ -328,6 +362,8 @@ impl ActiveRtcSession {
                 let sig_pool = sig_pool.clone();
                 let local_ips_ref = Arc::clone(&local_ips_ref);
                 let input_ref = input_ref.clone();
+                let vdisp_cb = Arc::clone(&vdisp_state);
+                let displays_changed_cb = displays_changed_state.clone();
                 let pc_weak = pc_weak.clone();
                 Box::pin(async move {
                     info!(session_id = %sid, state = ?state, "WebRTC peer connection state changed");
@@ -389,10 +425,18 @@ impl ActiveRtcSession {
                                         "ended",
                                     );
                                     peer_connected_ref.store(false, Ordering::SeqCst);
-                                    alive_ref.store(false, Ordering::SeqCst);
+                                    let was_alive = alive_ref.swap(false, Ordering::SeqCst);
                                     let _ = shutdown.send(true);
                                     input_ref.shutdown();
                                     let _ = pc_ref.close().await;
+                                    if was_alive {
+                                        cleanup_virtual_displays(
+                                            &vdisp_cb,
+                                            &displays_changed_cb,
+                                            "self-connect-rejected",
+                                        )
+                                        .await;
+                                    }
                                 }
                             });
                         }
@@ -403,7 +447,7 @@ impl ActiveRtcSession {
                             | RTCPeerConnectionState::Closed
                     ) {
                         peer_connected_ref.store(false, Ordering::SeqCst);
-                        alive_ref.store(false, Ordering::SeqCst);
+                        let was_alive = alive_ref.swap(false, Ordering::SeqCst);
                         let _ = shutdown.send(true);
                         publish_guest_status_once(
                             &sig_pool,
@@ -413,6 +457,14 @@ impl ActiveRtcSession {
                             &target_pk,
                             "ended",
                         );
+                        if was_alive {
+                            cleanup_virtual_displays(
+                                &vdisp_cb,
+                                &displays_changed_cb,
+                                "peer-connection-ended",
+                            )
+                            .await;
+                        }
                     }
                 })
             }));
@@ -829,7 +881,7 @@ impl ActiveRtcSession {
             max_bitrate_kbps,
             force_keyframe,
             peer_connected,
-            virtual_displays,
+            virtual_displays: Arc::clone(&virtual_displays),
             shutdown_rx,
         }));
 
@@ -843,6 +895,8 @@ impl ActiveRtcSession {
             alive,
             ended_notified,
             signal_pool: params.signal_pool,
+            virtual_displays,
+            displays_changed_tx,
         })
     }
 
@@ -879,10 +933,18 @@ impl ActiveRtcSession {
     }
 
     pub async fn close(&self) {
-        self.alive.store(false, Ordering::SeqCst);
+        let was_alive = self.alive.swap(false, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
         self.input.shutdown();
         let _ = self.peer_connection.close().await;
+        if was_alive {
+            cleanup_virtual_displays(
+                &self.virtual_displays,
+                &self.displays_changed_tx,
+                "session-closed",
+            )
+            .await;
+        }
     }
 }
 
