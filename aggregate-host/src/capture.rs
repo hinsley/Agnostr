@@ -87,13 +87,11 @@ pub fn capture_display_rgba(display_index: usize, max_width: u32) -> Result<Capt
     #[cfg(target_os = "macos")]
     {
         let (screen_ok, _) = crate::service::check_os_permissions();
-        if !screen_ok {
-            if !SCREEN_CAPTURE_REQUESTED.swap(true, Ordering::Relaxed) {
-                let _ = crate::service::request_screen_capture_permission();
-            }
-            return Err(anyhow!(
-                "Screen Recording permission not yet granted to Aggregate Host (System Settings -> Privacy & Security -> Screen & System Audio Recording)"
-            ));
+        if !screen_ok && !SCREEN_CAPTURE_REQUESTED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "Screen Recording preflight returned false; requesting macOS Screen Recording access once and continuing capture attempt"
+            );
+            let _ = crate::service::request_screen_capture_permission();
         }
     }
 

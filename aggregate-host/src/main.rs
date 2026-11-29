@@ -37,7 +37,7 @@ struct Cli {
     verbose: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -129,7 +129,8 @@ fn publish_presence(pool: &NostrSignalPool, cfg: &HostConfig, busy: bool) {
     }
 }
 
-async fn run_daemon(cfg: HostConfig) -> Result<()> {
+async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
+    service::write_daemon_permission_status(cfg_path);
     let conversation_key = nip44_conversation_key(&cfg.host_secret_key, &cfg.owner_pubkey)?;
     info!(
         device = %cfg.device_name,
@@ -163,6 +164,7 @@ async fn run_daemon(cfg: HostConfig) -> Result<()> {
                 break;
             }
             _ = presence_tick.tick() => {
+                service::write_daemon_permission_status(cfg_path);
                 if let Some(ref sess) = active_session {
                     if !sess.is_alive() {
                         sess.close().await;
@@ -187,6 +189,7 @@ async fn run_daemon(cfg: HostConfig) -> Result<()> {
                         max_bitrate_kbps,
                         ..
                     } => {
+                        service::write_daemon_permission_status(cfg_path);
                         info!(session_id = %session_id, display_index, max_fps, max_bitrate_kbps, "Accepted verified owner connect-offer");
                         if let Some(prev) = active_session.take() {
                             prev.close().await;
@@ -265,7 +268,7 @@ async fn main() -> Result<()> {
         None => default_config_path()?,
     };
 
-    match cli.command {
+    match cli.command.unwrap_or(Commands::Run) {
         Commands::Setup {
             owner,
             name,
@@ -293,7 +296,7 @@ async fn main() -> Result<()> {
         }
         Commands::Run => {
             let cfg = HostConfig::load(&cfg_path)?;
-            run_daemon(cfg).await
+            run_daemon(cfg, &cfg_path).await
         }
         Commands::InstallService => {
             let _ = HostConfig::load(&cfg_path)?;
@@ -356,15 +359,28 @@ async fn main() -> Result<()> {
                         if bundle.exists() { "present" } else { "not installed" }
                     );
                 }
-                let (screen_ok, ax_ok) = service::check_os_permissions();
-                println!(
-                    "  Screen Rec:  {}",
-                    if screen_ok { "Granted" } else { "Not granted" }
-                );
-                println!(
-                    "  Accessibil.: {}",
-                    if ax_ok { "Granted" } else { "Not granted" }
-                );
+                if let Some(live) = service::read_live_daemon_permission_status(&cfg_path) {
+                    println!(
+                        "  Screen Rec:  {} (daemon pid {})",
+                        if live.screen_recording { "Granted" } else { "Not granted" },
+                        live.pid
+                    );
+                    println!(
+                        "  Accessibil.: {} (daemon pid {})",
+                        if live.accessibility { "Granted" } else { "Not granted" },
+                        live.pid
+                    );
+                } else {
+                    let (screen_ok, ax_ok) = service::check_os_permissions();
+                    println!(
+                        "  Screen Rec:  {} (current shell)",
+                        if screen_ok { "Granted" } else { "Not granted" }
+                    );
+                    println!(
+                        "  Accessibil.: {} (current shell)",
+                        if ax_ok { "Granted" } else { "Not granted" }
+                    );
+                }
             }
             match HostConfig::load(&cfg_path) {
                 Ok(cfg) => {

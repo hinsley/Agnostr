@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", test))]
 use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "macos", test))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 const MACOS_LABEL: &str = "com.agnostr.aggregate-host";
@@ -124,6 +126,87 @@ mod macos_tcc {
 
             (screen_granted, ax_granted)
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonPermissionStatus {
+    pub pid: u32,
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub updated_at: i64,
+}
+
+fn daemon_status_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join("daemon-status.json"))
+        .unwrap_or_else(|| PathBuf::from("daemon-status.json"))
+}
+
+pub fn write_daemon_permission_status(config_path: &Path) {
+    let (screen_recording, accessibility) = check_os_permissions();
+    let updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let status = DaemonPermissionStatus {
+        pid: std::process::id(),
+        screen_recording,
+        accessibility,
+        updated_at,
+    };
+    let path = daemon_status_path(config_path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&status) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+#[allow(dead_code)]
+pub fn read_live_daemon_permission_status(config_path: &Path) -> Option<DaemonPermissionStatus> {
+    let path = daemon_status_path(config_path);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let status: DaemonPermissionStatus = serde_json::from_str(&raw).ok()?;
+    if is_pid_alive(status.pid) {
+        Some(status)
+    } else {
+        None
     }
 }
 
@@ -402,28 +485,21 @@ fn macos_plist_path() -> Result<PathBuf> {
         .join(format!("{MACOS_LABEL}.plist")))
 }
 
-#[cfg(target_os = "macos")]
-pub fn install_service(config_path: &Path) -> Result<String> {
-    let source_exe = current_exe_path()?;
-    let bundle_root = ensure_macos_app_bundle(&source_exe)?;
-    let bundle_exe = macos_bundle_executable_path(&bundle_root);
-
-    let plist_path = macos_plist_path()?;
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("Unable to resolve home directory"))?;
-    let log_dir = home.join("Library").join("Logs");
-    std::fs::create_dir_all(&log_dir)?;
-    if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let log_path = log_dir.join("aggregate-host.log");
-    let plist = format!(
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_launch_agent_plist(exe: &str, cfg: &str, log: &str) -> String {
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>{label}</string>
+  <string>com.agnostr.aggregate-host</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.agnostr.aggregate-host</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>ProgramArguments</key>
   <array>
     <string>{exe}</string>
@@ -442,10 +518,31 @@ pub fn install_service(config_path: &Path) -> Result<String> {
 </dict>
 </plist>
 "#,
-        label = MACOS_LABEL,
-        exe = xml_escape(&bundle_exe.display().to_string()),
-        cfg = xml_escape(&config_path.display().to_string()),
-        log = xml_escape(&log_path.display().to_string()),
+        exe = xml_escape(exe),
+        cfg = xml_escape(cfg),
+        log = xml_escape(log),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_service(config_path: &Path) -> Result<String> {
+    let source_exe = current_exe_path()?;
+    let bundle_root = ensure_macos_app_bundle(&source_exe)?;
+    let bundle_exe = macos_bundle_executable_path(&bundle_root);
+
+    let plist_path = macos_plist_path()?;
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Unable to resolve home directory"))?;
+    let log_dir = home.join("Library").join("Logs");
+    std::fs::create_dir_all(&log_dir)?;
+    if let Some(parent) = plist_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let log_path = log_dir.join("aggregate-host.log");
+    let plist = build_macos_launch_agent_plist(
+        &bundle_exe.display().to_string(),
+        &config_path.display().to_string(),
+        &log_path.display().to_string(),
     );
 
     std::fs::write(&plist_path, plist)
@@ -767,5 +864,30 @@ mod tests {
             h1,
             hex::encode(Sha256::digest(b"agnostr-aggregate-idempotent"))
         );
+    }
+
+    #[test]
+    fn macos_launch_agent_plist_includes_gui_tcc_keys() {
+        let plist = build_macos_launch_agent_plist(
+            "/Users/test/Applications/Aggregate Host.app/Contents/MacOS/aggregate-host",
+            "/Users/test/Library/Application Support/agnostr/aggregate-host/config.toml",
+            "/Users/test/Library/Logs/aggregate-host.log",
+        );
+        assert!(plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(plist.contains("<string>com.agnostr.aggregate-host</string>"));
+        assert!(plist.contains("<key>LimitLoadToSessionType</key>"));
+        assert!(plist.contains("<string>Aqua</string>"));
+        assert!(plist.contains("<key>ProcessType</key>"));
+        assert!(plist.contains("<string>Interactive</string>"));
+    }
+
+    #[test]
+    fn daemon_permission_status_round_trips_for_current_pid() {
+        let dir = std::env::temp_dir().join(format!("agg-status-test-{}", std::process::id()));
+        let cfg = dir.join("config.toml");
+        write_daemon_permission_status(&cfg);
+        let live = read_live_daemon_permission_status(&cfg).expect("current pid should be alive");
+        assert_eq!(live.pid, std::process::id());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
