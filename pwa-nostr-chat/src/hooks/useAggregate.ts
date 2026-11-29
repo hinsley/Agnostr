@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Event as NostrEvent } from 'nostr-tools'
+import { generateSecretKey, getPublicKey, type Event as NostrEvent } from 'nostr-tools'
 import type {
   AggregateActiveSession,
   AggregateAndroidHostState,
@@ -82,7 +82,12 @@ import {
   isAndroidAggregateHostSupported,
 } from '../lib/androidAggregateHost.ts'
 import { normalizeRelayUrl } from '../lib/geoRelays.ts'
-import { decodePubkeyInput, encodeNpubSafe, type IdentityManager } from '../lib/identity.ts'
+import {
+  decodePubkeyInput,
+  encodeNpubSafe,
+  type IdentityManager,
+  type SigningKeyMaterial,
+} from '../lib/identity.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
 import { buildIceServers } from '../lib/webrtcMesh.ts'
 
@@ -111,6 +116,11 @@ interface LivePresenceEntry {
 interface ActiveRtcRuntime {
   sessionId: string
   hostPubkey: string
+  sessionMaterial: SigningKeyMaterial
+  isEphemeralSessionKey: boolean
+  guestSigUnsub: (() => void) | null
+  guestEoseTimer: number | null
+  guestEoseResolve: (() => void) | null
   relaysOverride?: string[]
   clientNonce: string
   conversationKey: Uint8Array
@@ -146,6 +156,7 @@ const MAX_SEEN_SIGNAL_IDS = 500
 const MAX_PENDING_REMOTE_ICE = 96
 const ICE_BATCH_FLUSH_MS = 80
 const CONNECT_HANDSHAKE_TIMEOUT_MS = 22_000
+const GUEST_RELAY_EOSE_TIMEOUT_MS = 3_500
 const RECONNECT_GRACE_TIMEOUT_MS = 12_000
 const STATS_POLL_INTERVAL_MS = 2_000
 const PING_INTERVAL_MS = 6_000
@@ -228,6 +239,15 @@ function makeInitialAndroidHostState(): AggregateAndroidHostState {
     activeClientCount: 0,
     error: null,
   }
+}
+
+function compareAggregateHosts(a: AggregateHostDevice, b: AggregateHostDevice): number {
+  if (a.online !== b.online) return a.online ? -1 : 1
+  const nameA = (a.customLabel || a.name).trim()
+  const nameB = (b.customLabel || b.name).trim()
+  const byName = nameA.localeCompare(nameB, undefined, { sensitivity: 'base', numeric: true })
+  if (byName !== 0) return byName
+  return a.hostPubkey.localeCompare(b.hostPubkey)
 }
 
 function makeDefaultHostDevice(
@@ -390,6 +410,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const androidHostRuntimeRef = useRef<AndroidAggregateHostRuntime | null>(null)
 
   const rtcRef = useRef<ActiveRtcRuntime | null>(null)
+  const handleParsedSignalRef = useRef<
+    ((senderPubkey: string, payload: AggregateSignalPayload) => Promise<void>) | null
+  >(null)
   const seenSignalIdsRef = useRef<Set<string>>(new Set())
   const seenSyncEventIdsRef = useRef<Set<string>>(new Set())
   const lastSyncCreatedAtSecRef = useRef<number>(0)
@@ -407,10 +430,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       targetPubkey: string,
       payload: AggregateSignalPayload,
       deviceId?: string,
-      relaysOverride?: readonly string[]
+      relaysOverride?: readonly string[],
+      materialOverride?: SigningKeyMaterial
     ): Promise<boolean> => {
       try {
-        const material = identityManager.getMasterKeyMaterial()
+        const material = materialOverride ?? identityManager.getMasterKeyMaterial()
         const template = await buildAggregateSignalTemplate({
           targetPubkey,
           payload,
@@ -490,6 +514,26 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (rt.pingIntervalTimer !== null) window.clearInterval(rt.pingIntervalTimer)
       if (rt.keyframeFollowUpTimer !== null) window.clearTimeout(rt.keyframeFollowUpTimer)
       if (rt.pointerThrottleTimer !== null) window.clearTimeout(rt.pointerThrottleTimer)
+      if (rt.guestEoseTimer !== null) {
+        window.clearTimeout(rt.guestEoseTimer)
+        rt.guestEoseTimer = null
+      }
+      if (rt.guestEoseResolve) {
+        const resolveEose = rt.guestEoseResolve
+        rt.guestEoseResolve = null
+        resolveEose()
+      }
+      if (rt.guestSigUnsub) {
+        const unsubGuest = rt.guestSigUnsub
+        rt.guestSigUnsub = null
+        try {
+          unsubGuest()
+        } catch {
+          // Ignore unsubscribe error
+        }
+      }
+
+      const ephemeralSk = rt.isEphemeralSessionKey ? rt.sessionMaterial.secretKey : null
 
       if (notifyPeer) {
         void signAndPublishSignal(
@@ -502,8 +546,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             ts: Date.now(),
           },
           undefined,
-          rt.relaysOverride
-        )
+          rt.relaysOverride,
+          rt.sessionMaterial
+        ).finally(() => {
+          ephemeralSk?.fill(0)
+        })
+      } else {
+        ephemeralSk?.fill(0)
       }
 
       try {
@@ -1341,6 +1390,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       inviteId?: string
       inviteSecret?: string
       relaysOverride?: string[]
+      sourceInvite?: AggregateIncomingGuestInvite
     }): Promise<void> => {
       const pk = params.hostPubkey.trim().toLowerCase()
       if (!isHex64(pk)) return
@@ -1358,10 +1408,22 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         inviteId,
         inviteSecret,
         relaysOverride,
+        sourceInvite,
       } = params
 
-      const material = identityManager.getMasterKeyMaterial()
-      if (!material.secretKey) {
+      let sessionMaterial: SigningKeyMaterial
+      let isEphemeralSessionKey = false
+      if (isGuestSession) {
+        // Fresh in-memory per-session secp256k1 guest keypair — works with zero account, storage, or NIP-07
+        const sk = generateSecretKey()
+        const guestPubkey = getPublicKey(sk).toLowerCase()
+        sessionMaterial = { mode: 'local', pubkey: guestPubkey, secretKey: sk }
+        isEphemeralSessionKey = true
+      } else {
+        sessionMaterial = identityManager.getMasterKeyMaterial()
+      }
+
+      if (!sessionMaterial.secretKey) {
         const msg =
           'NIP-07 browser extensions cannot export the NIP-44 conversation key required for double-layer AES-256-GCM remote control encryption. Switch to a local Agnostr key in Settings -> Identity to connect.'
         setActiveSession({
@@ -1389,6 +1451,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       }
 
       if (typeof RTCPeerConnection === 'undefined') {
+        if (isEphemeralSessionKey) sessionMaterial.secretKey.fill(0)
+        if (sourceInvite) {
+          incomingGuestInviteRef.current = sourceInvite
+          setIncomingGuestInvite(sourceInvite)
+        }
         const msg = 'WebRTC is not available in this browser context.'
         pushToastRef.current?.('error', 'WebRTC unavailable', msg)
         return
@@ -1398,7 +1465,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
       const sessionId = generateSessionId()
       const clientNonce = generateSessionNonce()
-      const conversationKey = computeNip44ConversationKey(material.secretKey, pk)
+      const conversationKey = computeNip44ConversationKey(sessionMaterial.secretKey, pk)
       const { maxFps, maxBitrateKbps } = getQualityParams(qualityPreset)
 
       setActiveSession({
@@ -1428,6 +1495,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       const rt: ActiveRtcRuntime = {
         sessionId,
         hostPubkey: pk,
+        sessionMaterial,
+        isEphemeralSessionKey,
+        guestSigUnsub: null,
+        guestEoseTimer: null,
+        guestEoseResolve: null,
         ...(relaysOverride && relaysOverride.length > 0 ? { relaysOverride } : {}),
         clientNonce,
         conversationKey,
@@ -1489,7 +1561,8 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
               ts: Date.now(),
             },
             undefined,
-            relaysOverride
+            relaysOverride,
+            sessionMaterial
           )
           if (rt.outboundIceBuffer.length > 0) {
             rt.outboundIceTimer = window.setTimeout(flushOutboundIce, ICE_BATCH_FLUSH_MS)
@@ -1746,8 +1819,67 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           }
         }, CONNECT_HANDSHAKE_TIMEOUT_MS)
 
+        // For guest sessions, open dedicated ephemeral-pubkey REQ and wait for >=1 EOSE BEFORE sending connect-offer
+        let guestRelayReadyPromise: Promise<void> | null = null
+        if (isGuestSession) {
+          const guestTargetRelays =
+            relaysOverride && relaysOverride.length > 0
+              ? Array.from(new Set([...relaysOverride, ...relaysRef.current])).slice(0, 14)
+              : signalRelaysRef.current
+          guestRelayReadyPromise = new Promise<void>((resolve) => {
+            let settled = false
+            const finishReady = () => {
+              if (settled) return
+              settled = true
+              if (rt.guestEoseTimer !== null) {
+                window.clearTimeout(rt.guestEoseTimer)
+                rt.guestEoseTimer = null
+              }
+              rt.guestEoseResolve = null
+              resolve()
+            }
+            rt.guestEoseResolve = finishReady
+            rt.guestEoseTimer = window.setTimeout(finishReady, GUEST_RELAY_EOSE_TIMEOUT_MS)
+            rt.guestSigUnsub = relayPool.subscribe(
+              `agg-guest-sig-${sessionId.slice(0, 12)}`,
+              guestTargetRelays,
+              [
+                {
+                  kinds: [KIND_AGGREGATE_SIGNAL],
+                  '#p': [sessionMaterial.pubkey],
+                  '#t': [AGGREGATE_SIGNAL_TAG],
+                },
+              ],
+              {
+                onEvent: (ev: NostrEvent) => {
+                  if (rt.closed || rtcRef.current !== rt) return
+                  if (seenSignalIdsRef.current.has(ev.id)) return
+                  seenSignalIdsRef.current.add(ev.id)
+                  if (seenSignalIdsRef.current.size > MAX_SEEN_SIGNAL_IDS) {
+                    const first = seenSignalIdsRef.current.values().next().value
+                    if (typeof first === 'string') seenSignalIdsRef.current.delete(first)
+                  }
+                  void parseAggregateSignalEvent(ev, sessionMaterial).then((parsed) => {
+                    if (!parsed || rt.closed || rtcRef.current !== rt) return
+                    void handleParsedSignalRef.current?.(parsed.senderPubkey, parsed.payload)
+                  })
+                },
+                onEose: () => {
+                  finishReady()
+                },
+              }
+            )
+          })
+        }
+
         const offer = await pc.createOffer()
         if (rt.closed || rtcRef.current !== rt) return
+
+        if (guestRelayReadyPromise) {
+          await guestRelayReadyPromise
+          if (rt.closed || rtcRef.current !== rt) return
+        }
+
         await pc.setLocalDescription(offer)
         if (rt.closed || rtcRef.current !== rt) return
 
@@ -1767,34 +1899,54 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
             ts: Date.now(),
           },
           undefined,
-          relaysOverride
+          relaysOverride,
+          sessionMaterial
         )
         if (!sent && !rt.closed && rtcRef.current === rt) {
           teardownRtc(false)
-          setActiveSession((prev) =>
-            prev && prev.sessionId === sessionId
-              ? {
-                  ...prev,
-                  phase: 'error',
-                  error: 'Failed to send NIP-44 encrypted handshake to Nostr relays.',
-                }
-              : prev
-          )
+          if (sourceInvite) {
+            incomingGuestInviteRef.current = sourceInvite
+            setIncomingGuestInvite(sourceInvite)
+            setActiveSession(null)
+            pushToastRef.current?.(
+              'error',
+              'Could not reach Nostr relays',
+              'Your one-time link was not used. Click Connect Now to retry.'
+            )
+          } else {
+            setActiveSession((prev) =>
+              prev && prev.sessionId === sessionId
+                ? {
+                    ...prev,
+                    phase: 'error',
+                    error: 'Failed to send NIP-44 encrypted handshake to Nostr relays.',
+                  }
+                : prev
+            )
+          }
         }
       } catch (err) {
         teardownRtc(false)
         const msg = err instanceof Error ? err.message : 'Unable to start remote desktop session.'
-        setActiveSession((prev) =>
-          prev && prev.sessionId === sessionId
-            ? { ...prev, phase: 'error', error: msg }
-            : prev
-        )
+        if (sourceInvite) {
+          incomingGuestInviteRef.current = sourceInvite
+          setIncomingGuestInvite(sourceInvite)
+          setActiveSession(null)
+          pushToastRef.current?.('error', 'Connection could not start', msg)
+        } else {
+          setActiveSession((prev) =>
+            prev && prev.sessionId === sessionId
+              ? { ...prev, phase: 'error', error: msg }
+              : prev
+          )
+        }
       }
     },
     [
       attachDataChannelHandlers,
       identityManager,
       nudgeHostKeyframe,
+      relayPool,
       sendEncryptedMessage,
       signAndPublishSignal,
       teardownRtc,
@@ -2095,6 +2247,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         inviteId: invite.inviteId,
         inviteSecret: invite.inviteSecret,
         relaysOverride: mergedRelays,
+        sourceInvite: invite,
       })
     },
     [startRemoteSession]
@@ -2708,6 +2861,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       teardownRtc,
     ]
   )
+  handleParsedSignalRef.current = handleParsedSignal
 
   // Input & session controls
   const selectDisplay = useCallback(
@@ -3408,10 +3562,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         hostUpdateStates[rec.hostPubkey] ?? null
       )
     )
-    return list.sort((a, b) => {
-      if (a.online !== b.online) return a.online ? -1 : 1
-      return a.addedAt - b.addedAt
-    })
+    return list.sort(compareAggregateHosts)
   }, [
     authorizedRecords,
     livePresenceByPk,
@@ -3457,7 +3608,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         addedAt: live.lastSeenAt,
       })
     }
-    return out.sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+    return out.sort(compareAggregateHosts)
   }, [
     authorizedRecords,
     livePresenceByPk,

@@ -72,6 +72,56 @@ interface ModifierLatchState {
   shift: boolean
 }
 
+type ModifierKeyId = keyof ModifierLatchState
+
+const MOD_ORDER: ReadonlyArray<ModifierKeyId> = ['ctrl', 'alt', 'meta', 'shift']
+
+const MOD_CODE: Record<ModifierKeyId, string> = {
+  ctrl: 'ControlLeft',
+  alt: 'AltLeft',
+  meta: 'MetaLeft',
+  shift: 'ShiftLeft',
+}
+
+const MOD_KEY: Record<ModifierKeyId, string> = {
+  ctrl: 'Control',
+  alt: 'Alt',
+  meta: 'Meta',
+  shift: 'Shift',
+}
+
+const PURE_MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'CapsLock', 'AltGraph'])
+
+interface NavigatorWithKeyboardLock extends Navigator {
+  keyboard?: {
+    lock?: (keyCodes?: string[]) => Promise<void>
+    unlock?: () => void
+  }
+}
+
+interface HeldHardwareKey {
+  code: string
+  key: string
+}
+
+function normalizeDomKey(rawKey: string, rawCode: string): { key: string; code: string } {
+  const key = rawKey === 'OS' ? 'Meta' : rawKey
+  const code =
+    rawCode === 'OSLeft'
+      ? 'MetaLeft'
+      : rawCode === 'OSRight'
+        ? 'MetaRight'
+        : rawCode || key
+  return { key, code }
+}
+
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return (el as HTMLElement).isContentEditable === true
+}
+
 const QUALITY_OPTIONS: ReadonlyArray<{ id: AggregateQualityPreset; label: string }> = [
   { id: 'auto', label: 'Auto' },
   { id: 'crisp', label: 'Crisp' },
@@ -857,6 +907,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const dragLockRef = useRef(dragLock)
   const touchModeRef = useRef(touchMode)
   const modifiersRef = useRef(modifiers)
+  const heldHardwareKeysRef = useRef<Map<string, HeldHardwareKey>>(new Map())
   const lastMoveSentAtRef = useRef(0)
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
   const moveRafRef = useRef<number | null>(null)
@@ -1006,13 +1057,30 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     }
   }, [session.remoteStream, syncVideoDimsFromElement])
 
-  // Track Fullscreen API state cleanly
+  // Track Fullscreen API state cleanly & unlock Keyboard Lock API when exiting fullscreen
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement))
+      const fs = Boolean(document.fullscreenElement)
+      setIsFullscreen(fs)
+      if (!fs && typeof navigator !== 'undefined') {
+        try {
+          ;(navigator as NavigatorWithKeyboardLock).keyboard?.unlock?.()
+        } catch {
+          // Ignore unlock error
+        }
+      }
     }
     document.addEventListener('fullscreenchange', onFsChange)
-    return () => document.removeEventListener('fullscreenchange', onFsChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange)
+      if (typeof navigator !== 'undefined') {
+        try {
+          ;(navigator as NavigatorWithKeyboardLock).keyboard?.unlock?.()
+        } catch {
+          // Ignore unlock error
+        }
+      }
+    }
   }, [])
 
   // Cleanup timers on unmount
@@ -1084,12 +1152,134 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const clearLatchedModifiers = useCallback(() => {
     const cur = modifiersRef.current
-    if (cur.ctrl || cur.alt || cur.meta || cur.shift) {
-      const cleared: ModifierLatchState = { ctrl: false, alt: false, meta: false, shift: false }
-      modifiersRef.current = cleared
-      setModifiers(cleared)
+    const activeMods = MOD_ORDER.filter((mod) => cur[mod])
+    if (activeMods.length === 0) return
+    const cleared: ModifierLatchState = { ctrl: false, alt: false, meta: false, shift: false }
+    modifiersRef.current = cleared
+    setModifiers(cleared)
+    const remaining: ModifierLatchState = { ...cur }
+    for (let i = activeMods.length - 1; i >= 0; i--) {
+      const mod = activeMods[i]
+      remaining[mod] = false
+      aggregate.sendKey('up', {
+        code: MOD_CODE[mod],
+        key: MOD_KEY[mod],
+        ctrl: remaining.ctrl,
+        alt: remaining.alt,
+        meta: remaining.meta,
+        shift: remaining.shift,
+      })
     }
-  }, [])
+  }, [aggregate])
+
+  const releaseAllHeldHardwareKeys = useCallback(() => {
+    const held = heldHardwareKeysRef.current
+    if (held.size === 0) return
+    const entries = Array.from(held.values())
+    held.clear()
+    const nonMods: HeldHardwareKey[] = []
+    const mods: HeldHardwareKey[] = []
+    for (const entry of entries) {
+      if (PURE_MODIFIER_KEYS.has(entry.key)) mods.push(entry)
+      else nonMods.push(entry)
+    }
+    for (const entry of [...nonMods, ...mods]) {
+      aggregate.sendKey('up', {
+        code: entry.code,
+        key: entry.key,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        meta: false,
+      })
+    }
+  }, [aggregate])
+
+  // Capture-phase window hardware keyboard forwarding when connected (non-view-only)
+  useEffect(() => {
+    if (session.phase !== 'connected' || isViewOnly) {
+      releaseAllHeldHardwareKeys()
+      clearLatchedModifiers()
+      return
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        isEditableElement(document.activeElement) ||
+        isEditableElement(e.target instanceof Element ? e.target : null)
+      ) {
+        return
+      }
+      const { key, code } = normalizeDomKey(e.key, e.code)
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+
+      // Ignore OS key-repeat on pure modifier keys so holding Ctrl/Shift/Cmd sends one crisp down
+      if (e.repeat && PURE_MODIFIER_KEYS.has(key)) return
+
+      heldHardwareKeysRef.current.set(code, { code, key })
+      const m = modifiersRef.current
+      aggregate.sendKey('down', {
+        code,
+        key,
+        shift: e.shiftKey || m.shift || key === 'Shift',
+        ctrl: e.ctrlKey || m.ctrl || key === 'Control',
+        alt: e.altKey || m.alt || key === 'Alt' || key === 'AltGraph',
+        meta: e.metaKey || m.meta || key === 'Meta',
+      })
+    }
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const { key, code } = normalizeDomKey(e.key, e.code)
+      const wasHeld = heldHardwareKeysRef.current.has(code)
+      if (
+        !wasHeld &&
+        (isEditableElement(document.activeElement) ||
+          isEditableElement(e.target instanceof Element ? e.target : null))
+      ) {
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+
+      heldHardwareKeysRef.current.delete(code)
+      const m = modifiersRef.current
+      aggregate.sendKey('up', {
+        code,
+        key,
+        shift: e.shiftKey || m.shift,
+        ctrl: e.ctrlKey || m.ctrl,
+        alt: e.altKey || m.alt,
+        meta: e.metaKey || m.meta,
+      })
+    }
+
+    const onBlur = () => {
+      releaseAllHeldHardwareKeys()
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        releaseAllHeldHardwareKeys()
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown, { capture: true })
+    window.addEventListener('keyup', onKeyUp, { capture: true })
+    window.addEventListener('blur', onBlur)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, { capture: true })
+      window.removeEventListener('keyup', onKeyUp, { capture: true })
+      window.removeEventListener('blur', onBlur)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      releaseAllHeldHardwareKeys()
+      clearLatchedModifiers()
+    }
+  }, [aggregate, clearLatchedModifiers, isViewOnly, releaseAllHeldHardwareKeys, session.phase])
 
   const toggleDragLock = useCallback(() => {
     onPlaySound?.('click')
@@ -1097,9 +1287,12 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       const next = !prev
       const { x, y } = cursorRef.current
       aggregate.sendPointerButton(next ? 'down' : 'up', 0, x, y)
+      if (!next) {
+        clearLatchedModifiers()
+      }
       return next
     })
-  }, [aggregate, onPlaySound])
+  }, [aggregate, clearLatchedModifiers, onPlaySound])
 
   // Exact rendered remote media rectangle in viewport coordinates (accounts for zoom, pan, and aspect framing)
   const getMediaRect = useCallback((): {
@@ -1470,6 +1663,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       if (!pt) return
       const btn: 0 | 1 | 2 = e.button === 2 ? 2 : e.button === 1 ? 1 : 0
       aggregate.sendPointerButton('up', btn, pt.x, pt.y)
+      clearLatchedModifiers()
       return
     }
 
@@ -1496,6 +1690,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         const { x, y } = cursorRef.current
         aggregate.sendPointerButton('up', 0, x, y)
         g.longPressDragActive = false
+        clearLatchedModifiers()
       } else if (!g.longPressTriggered && g.totalMove < 10 && elapsed < 300) {
         if (touchModeRef.current === 'direct') {
           const pt = clientPointToNormalized(e.clientX, e.clientY)
@@ -1504,12 +1699,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             aggregate.sendPointerButton('down', 0, pt.x, pt.y)
             aggregate.sendPointerButton('up', 0, pt.x, pt.y)
             triggerCursorPulse()
+            clearLatchedModifiers()
           }
         } else if (!dragLockRef.current) {
           const { x, y } = cursorRef.current
           aggregate.sendPointerButton('down', 0, x, y)
           aggregate.sendPointerButton('up', 0, x, y)
           triggerCursorPulse()
+          clearLatchedModifiers()
         }
       }
       g.kind = 'none'
@@ -1521,6 +1718,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         aggregate.sendPointerButton('down', 2, x, y)
         aggregate.sendPointerButton('up', 2, x, y)
         triggerCursorPulse()
+        clearLatchedModifiers()
       }
       g.kind = 'none'
     }
@@ -1532,42 +1730,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     aggregate.sendWheel(e.deltaX, e.deltaY)
   }
 
-  // Desktop hardware keyboard capture when stage is focused
-  const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (session.phase !== 'connected' || isViewOnly) return
-    const activeTag = (document.activeElement as HTMLElement | null)?.tagName
-    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
-    e.preventDefault()
-    e.stopPropagation()
-    const m = modifiersRef.current
-    aggregate.sendKey('down', {
-      code: e.code,
-      key: e.key,
-      shift: e.shiftKey || m.shift,
-      ctrl: e.ctrlKey || m.ctrl,
-      alt: e.altKey || m.alt,
-      meta: e.metaKey || m.meta,
-    })
-  }
-
-  const handleStageKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (session.phase !== 'connected' || isViewOnly) return
-    const activeTag = (document.activeElement as HTMLElement | null)?.tagName
-    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
-    e.preventDefault()
-    e.stopPropagation()
-    const m = modifiersRef.current
-    aggregate.sendKey('up', {
-      code: e.code,
-      key: e.key,
-      shift: e.shiftKey || m.shift,
-      ctrl: e.ctrlKey || m.ctrl,
-      alt: e.altKey || m.alt,
-      meta: e.metaKey || m.meta,
-    })
-  }
-
-  // Buffered Mobile Text-Box Keyboard + Explicit Latched Modifier Chords
+  // Buffered Mobile Text-Box Keyboard + Explicit Live Latched Modifier Chords
   const sendKeyTapWithLatchedMods = useCallback(
     (key: string, code: string, extraMods?: Partial<ModifierLatchState>) => {
       const m = modifiersRef.current
@@ -1576,20 +1739,18 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       const meta = Boolean(m.meta || extraMods?.meta)
       const shift = Boolean(m.shift || extraMods?.shift)
 
-      const activeModKeys: Array<{ key: string; code: string }> = []
-      if (ctrl) activeModKeys.push({ key: 'Control', code: 'ControlLeft' })
-      if (alt) activeModKeys.push({ key: 'Alt', code: 'AltLeft' })
-      if (meta) activeModKeys.push({ key: 'Meta', code: 'MetaLeft' })
-      if (shift) activeModKeys.push({ key: 'Shift', code: 'ShiftLeft' })
-
-      for (const mod of activeModKeys) {
+      // Only press extraMods not already held down by the touch latch
+      const extraModIds = MOD_ORDER.filter((id) => Boolean(extraMods?.[id]) && !m[id])
+      const running: ModifierLatchState = { ...m }
+      for (const id of extraModIds) {
+        running[id] = true
         aggregate.sendKey('down', {
-          code: mod.code,
-          key: mod.key,
-          ctrl,
-          alt,
-          meta,
-          shift,
+          code: MOD_CODE[id],
+          key: MOD_KEY[id],
+          ctrl: running.ctrl,
+          alt: running.alt,
+          meta: running.meta,
+          shift: running.shift,
         })
       }
 
@@ -1611,15 +1772,16 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         shift,
       })
 
-      for (let i = activeModKeys.length - 1; i >= 0; i--) {
-        const mod = activeModKeys[i]
+      for (let i = extraModIds.length - 1; i >= 0; i--) {
+        const id = extraModIds[i]
+        running[id] = false
         aggregate.sendKey('up', {
-          code: mod.code,
-          key: mod.key,
-          ctrl: false,
-          alt: false,
-          meta: false,
-          shift: false,
+          code: MOD_CODE[id],
+          key: MOD_KEY[id],
+          ctrl: running.ctrl,
+          alt: running.alt,
+          meta: running.meta,
+          shift: running.shift,
         })
       }
 
@@ -1631,16 +1793,27 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   )
 
   const toggleModifierLatch = useCallback(
-    (mod: keyof ModifierLatchState) => {
+    (mod: ModifierKeyId) => {
+      if (isViewOnly) return
       onPlaySound?.('click')
+      const prev = modifiersRef.current
+      const willBeDown = !prev[mod]
       const next: ModifierLatchState = {
-        ...modifiersRef.current,
-        [mod]: !modifiersRef.current[mod],
+        ...prev,
+        [mod]: willBeDown,
       }
       modifiersRef.current = next
       setModifiers(next)
+      aggregate.sendKey(willBeDown ? 'down' : 'up', {
+        code: MOD_CODE[mod],
+        key: MOD_KEY[mod],
+        ctrl: next.ctrl,
+        alt: next.alt,
+        meta: next.meta,
+        shift: next.shift,
+      })
     },
-    [onPlaySound]
+    [aggregate, isViewOnly, onPlaySound]
   )
 
   const handleToggleTouchMode = useCallback(() => {
@@ -1689,8 +1862,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       } else {
         const textToSend =
           m.shift && textBoxDraft.length === 1 ? textBoxDraft.toUpperCase() : textBoxDraft
+        if (m.ctrl || m.alt || m.meta || m.shift) clearLatchedModifiers()
         aggregate.sendText(textToSend)
-        if (m.shift) clearLatchedModifiers()
       }
       if (withEnter) {
         sendKeyTapWithLatchedMods('Enter', 'Enter')
@@ -1705,11 +1878,25 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     onPlaySound?.('click')
     const el = viewerRootRef.current
     if (!el) return
+    const kb =
+      typeof navigator !== 'undefined'
+        ? (navigator as NavigatorWithKeyboardLock).keyboard
+        : undefined
     try {
       if (document.fullscreenElement) {
+        try {
+          kb?.unlock?.()
+        } catch {
+          // Ignore unlock error
+        }
         await document.exitFullscreen()
       } else if (el.requestFullscreen) {
         await el.requestFullscreen()
+        try {
+          await kb?.lock?.()
+        } catch {
+          // Keyboard Lock API may be unsupported or denied
+        }
       }
     } catch {
       // Ignore fullscreen denial
@@ -2254,8 +2441,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         onPointerCancel={handleStagePointerUp}
         onPointerLeave={stopMouseEdgePan}
         onWheel={handleStageWheel}
-        onKeyDown={handleStageKeyDown}
-        onKeyUp={handleStageKeyUp}
         onContextMenu={(e) => e.preventDefault()}
       >
         <div
@@ -2561,6 +2746,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                     aggregate.sendPointerButton('down', 2, x, y)
                     aggregate.sendPointerButton('up', 2, x, y)
                     triggerCursorPulse()
+                    clearLatchedModifiers()
                   }}
                 >
                   <MousePointerClick size={13} />
@@ -2614,6 +2800,83 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                   onClick={() => handleSendQuickKey('Tab', 'Tab')}
                 >
                   Tab
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('Delete', 'Delete')}
+                  aria-label="Delete"
+                  title="Send Delete"
+                >
+                  Del
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('Home', 'Home')}
+                  aria-label="Home key"
+                  title="Send Home key"
+                >
+                  Home
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('End', 'End')}
+                  aria-label="End key"
+                  title="Send End key"
+                >
+                  End
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('ArrowLeft', 'ArrowLeft')}
+                  aria-label="Arrow Left"
+                  title="Send Left Arrow"
+                >
+                  ←
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('ArrowUp', 'ArrowUp')}
+                  aria-label="Arrow Up"
+                  title="Send Up Arrow"
+                >
+                  ↑
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('ArrowDown', 'ArrowDown')}
+                  aria-label="Arrow Down"
+                  title="Send Down Arrow"
+                >
+                  ↓
+                </button>
+
+                <button
+                  type="button"
+                  className="ag-agg-touch-btn mono"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey('ArrowRight', 'ArrowRight')}
+                  aria-label="Arrow Right"
+                  title="Send Right Arrow"
+                >
+                  →
                 </button>
 
                 <button
@@ -2754,8 +3017,8 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
             <div>
               <h2 className="ag-agg-modal-title">One-Time Guest Link</h2>
               <p className="ag-agg-modal-sub">
-                Grant single-use E2EE remote access to <strong>{displayName}</strong> — works with
-                any Nostr key and burns automatically on first connection.
+                Grant single-use E2EE remote access to <strong>{displayName}</strong> — no account
+                or private key required, burns automatically on first connection.
               </p>
             </div>
           </div>
@@ -3022,7 +3285,11 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   const sortedHosts = useMemo(() => {
     return [...aggregate.hosts].sort((a, b) => {
       if (a.online !== b.online) return a.online ? -1 : 1
-      return (b.lastSeenAt || b.addedAt) - (a.lastSeenAt || a.addedAt)
+      const nameA = (a.customLabel || a.name).trim()
+      const nameB = (b.customLabel || b.name).trim()
+      const byName = nameA.localeCompare(nameB, undefined, { sensitivity: 'base', numeric: true })
+      if (byName !== 0) return byName
+      return a.hostPubkey.localeCompare(b.hostPubkey)
     })
   }, [aggregate.hosts])
 
@@ -3331,7 +3598,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                       Host: <strong>{invite.hostName}</strong>
                     </span>
                     <span className="ag-agg-incoming-invite-sub">
-                      Single-use · Works with any Nostr key · Double E2EE (DTLS-SRTP + AES-256-GCM)
+                      Single-use · No account or private key required · Ephemeral E2EE
                     </span>
                   </div>
                 </div>

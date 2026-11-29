@@ -1056,9 +1056,15 @@ export function App() {
     }
   }, [engine.servers])
 
+  const aggregateRemoteKeyboardActive =
+    workspace === 'aggregate' &&
+    engine.aggregate.activeSession?.phase === 'connected' &&
+    !engine.aggregate.activeSession.viewOnly
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (aggregateRemoteKeyboardActive) return
       const mod = e.metaKey || e.ctrlKey
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault()
@@ -1147,6 +1153,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
+    aggregateRemoteKeyboardActive,
     engine,
     isBitchatWorkspace,
     pendingDeleteDm,
@@ -1904,6 +1911,7 @@ export function App() {
   // Global Agnostr Suite keyboard shortcuts (Alt+1..Alt+7 when not typing in an input)
   useEffect(() => {
     const onSuiteShortcut = (e: KeyboardEvent) => {
+      if (aggregateRemoteKeyboardActive) return
       if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return
       const target = e.target as HTMLElement | null
       if (
@@ -1949,6 +1957,7 @@ export function App() {
     window.addEventListener('keydown', onSuiteShortcut)
     return () => window.removeEventListener('keydown', onSuiteShortcut)
   }, [
+    aggregateRemoteKeyboardActive,
     handleSelectAgora,
     handleSelectBitchat,
     handleSelectPeople,

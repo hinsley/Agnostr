@@ -1,6 +1,6 @@
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -117,13 +117,192 @@ impl InputController {
     }
 }
 
-/// Pure X11/XKB lookup helpers (compiled and unit-tested on all platforms).
+/// Pure X11/XKB lookup & keysym mapping helpers (compiled and unit-tested on all platforms).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod xkb_lookup {
+    // Standard X11 keysym constants matching `xkeysym::key::*`
+    pub const XK_SPACE: u32 = 0x0020;
+    pub const XK_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+    pub const XK_BACKSPACE: u32 = 0xff08;
+    pub const XK_TAB: u32 = 0xff09;
+    pub const XK_RETURN: u32 = 0xff0d;
+    pub const XK_PAUSE: u32 = 0xff13;
+    pub const XK_SCROLL_LOCK: u32 = 0xff14;
+    pub const XK_ESCAPE: u32 = 0xff1b;
+    pub const XK_HOME: u32 = 0xff50;
+    pub const XK_LEFT: u32 = 0xff51;
+    pub const XK_UP: u32 = 0xff52;
+    pub const XK_RIGHT: u32 = 0xff53;
+    pub const XK_DOWN: u32 = 0xff54;
+    pub const XK_PAGE_UP: u32 = 0xff55;
+    pub const XK_PAGE_DOWN: u32 = 0xff56;
+    pub const XK_END: u32 = 0xff57;
+    pub const XK_PRINT: u32 = 0xff61;
+    pub const XK_INSERT: u32 = 0xff63;
+    pub const XK_MENU: u32 = 0xff67;
+    pub const XK_NUM_LOCK: u32 = 0xff7f;
+    pub const XK_KP_ENTER: u32 = 0xff8d;
+    pub const XK_KP_MULTIPLY: u32 = 0xffaa;
+    pub const XK_KP_ADD: u32 = 0xffab;
+    pub const XK_KP_SUBTRACT: u32 = 0xffad;
+    pub const XK_KP_DECIMAL: u32 = 0xffae;
+    pub const XK_KP_DIVIDE: u32 = 0xffaf;
+    pub const XK_KP_0: u32 = 0xffb0;
+    pub const XK_KP_1: u32 = 0xffb1;
+    pub const XK_KP_2: u32 = 0xffb2;
+    pub const XK_KP_3: u32 = 0xffb3;
+    pub const XK_KP_4: u32 = 0xffb4;
+    pub const XK_KP_5: u32 = 0xffb5;
+    pub const XK_KP_6: u32 = 0xffb6;
+    pub const XK_KP_7: u32 = 0xffb7;
+    pub const XK_KP_8: u32 = 0xffb8;
+    pub const XK_KP_9: u32 = 0xffb9;
+    pub const XK_F1: u32 = 0xffbe;
+    pub const XK_SHIFT_L: u32 = 0xffe1;
+    pub const XK_SHIFT_R: u32 = 0xffe2;
+    pub const XK_CONTROL_L: u32 = 0xffe3;
+    pub const XK_CONTROL_R: u32 = 0xffe4;
+    pub const XK_CAPS_LOCK: u32 = 0xffe5;
+    pub const XK_ALT_L: u32 = 0xffe9;
+    pub const XK_ALT_R: u32 = 0xffea;
+    pub const XK_SUPER_L: u32 = 0xffeb;
+    pub const XK_SUPER_R: u32 = 0xffec;
+    pub const XK_DELETE: u32 = 0xffff;
+    pub const XK_XF86_AUDIO_LOWER_VOLUME: u32 = 0x1008_ff11;
+    pub const XK_XF86_AUDIO_MUTE: u32 = 0x1008_ff12;
+    pub const XK_XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_ff13;
+    pub const XK_XF86_AUDIO_PLAY: u32 = 0x1008_ff14;
+    pub const XK_XF86_AUDIO_PREV: u32 = 0x1008_ff16;
+    pub const XK_XF86_AUDIO_NEXT: u32 = 0x1008_ff17;
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct KeycodeMatch {
         pub keycode: u8,
         pub needs_shift: bool,
+    }
+
+    /// Maps DOM `(code, key)` for modifiers, navigation, function, numpad, and media/system
+    /// keys to their primary X11 keysym plus an optional fallback keysym (e.g. `Super_R -> Super_L`,
+    /// `KP_Enter -> Return`) for compact X11 keymaps.
+    pub fn dom_special_to_x11_keysym(code: &str, key: &str) -> Option<(u32, Option<u32>)> {
+        // When NumLock is off on the controller, browsers send Numpad* codes with navigation keys.
+        if code.starts_with("Numpad") {
+            match key {
+                "ArrowUp" => return Some((XK_UP, None)),
+                "ArrowDown" => return Some((XK_DOWN, None)),
+                "ArrowLeft" => return Some((XK_LEFT, None)),
+                "ArrowRight" => return Some((XK_RIGHT, None)),
+                "Home" => return Some((XK_HOME, None)),
+                "End" => return Some((XK_END, None)),
+                "PageUp" => return Some((XK_PAGE_UP, None)),
+                "PageDown" => return Some((XK_PAGE_DOWN, None)),
+                "Insert" => return Some((XK_INSERT, None)),
+                "Delete" => return Some((XK_DELETE, None)),
+                _ => {}
+            }
+        }
+
+        let mapped = match code {
+            "ShiftLeft" => (XK_SHIFT_L, Some(XK_SHIFT_R)),
+            "ShiftRight" => (XK_SHIFT_R, Some(XK_SHIFT_L)),
+            "ControlLeft" => (XK_CONTROL_L, Some(XK_CONTROL_R)),
+            "ControlRight" => (XK_CONTROL_R, Some(XK_CONTROL_L)),
+            "AltLeft" => (XK_ALT_L, Some(XK_ALT_R)),
+            "AltRight" => (XK_ALT_R, Some(XK_ALT_L)),
+            "AltGraph" => (XK_ISO_LEVEL3_SHIFT, Some(XK_ALT_R)),
+            "MetaLeft" | "OSLeft" => (XK_SUPER_L, Some(XK_SUPER_R)),
+            "MetaRight" | "OSRight" => (XK_SUPER_R, Some(XK_SUPER_L)),
+            "Enter" => (XK_RETURN, None),
+            "NumpadEnter" => (XK_KP_ENTER, Some(XK_RETURN)),
+            "Backspace" => (XK_BACKSPACE, None),
+            "Delete" => (XK_DELETE, None),
+            "Insert" => (XK_INSERT, None),
+            "Tab" => (XK_TAB, None),
+            "Escape" => (XK_ESCAPE, None),
+            "Space" => (XK_SPACE, None),
+            "ArrowUp" => (XK_UP, None),
+            "ArrowDown" => (XK_DOWN, None),
+            "ArrowLeft" => (XK_LEFT, None),
+            "ArrowRight" => (XK_RIGHT, None),
+            "Home" => (XK_HOME, None),
+            "End" => (XK_END, None),
+            "PageUp" => (XK_PAGE_UP, None),
+            "PageDown" => (XK_PAGE_DOWN, None),
+            "CapsLock" => (XK_CAPS_LOCK, None),
+            "NumLock" => (XK_NUM_LOCK, None),
+            "ScrollLock" => (XK_SCROLL_LOCK, None),
+            "PrintScreen" => (XK_PRINT, None),
+            "Pause" => (XK_PAUSE, None),
+            "ContextMenu" => (XK_MENU, None),
+            "Numpad0" => (XK_KP_0, Some('0' as u32)),
+            "Numpad1" => (XK_KP_1, Some('1' as u32)),
+            "Numpad2" => (XK_KP_2, Some('2' as u32)),
+            "Numpad3" => (XK_KP_3, Some('3' as u32)),
+            "Numpad4" => (XK_KP_4, Some('4' as u32)),
+            "Numpad5" => (XK_KP_5, Some('5' as u32)),
+            "Numpad6" => (XK_KP_6, Some('6' as u32)),
+            "Numpad7" => (XK_KP_7, Some('7' as u32)),
+            "Numpad8" => (XK_KP_8, Some('8' as u32)),
+            "Numpad9" => (XK_KP_9, Some('9' as u32)),
+            "NumpadAdd" => (XK_KP_ADD, Some('+' as u32)),
+            "NumpadSubtract" => (XK_KP_SUBTRACT, Some('-' as u32)),
+            "NumpadMultiply" => (XK_KP_MULTIPLY, Some('*' as u32)),
+            "NumpadDivide" => (XK_KP_DIVIDE, Some('/' as u32)),
+            "NumpadDecimal" => (XK_KP_DECIMAL, Some('.' as u32)),
+            "AudioVolumeUp" => (XK_XF86_AUDIO_RAISE_VOLUME, None),
+            "AudioVolumeDown" => (XK_XF86_AUDIO_LOWER_VOLUME, None),
+            "AudioVolumeMute" => (XK_XF86_AUDIO_MUTE, None),
+            "MediaPlayPause" => (XK_XF86_AUDIO_PLAY, None),
+            "MediaTrackNext" => (XK_XF86_AUDIO_NEXT, None),
+            "MediaTrackPrevious" => (XK_XF86_AUDIO_PREV, None),
+            _ => {
+                if let Some(f_num) = parse_function_key_number(code) {
+                    return Some((XK_F1 + (f_num - 1), None));
+                }
+                return match key {
+                    "Shift" => Some((XK_SHIFT_L, Some(XK_SHIFT_R))),
+                    "Control" => Some((XK_CONTROL_L, Some(XK_CONTROL_R))),
+                    "Alt" => Some((XK_ALT_L, Some(XK_ALT_R))),
+                    "AltGraph" => Some((XK_ISO_LEVEL3_SHIFT, Some(XK_ALT_R))),
+                    "Meta" | "OS" | "Super" => Some((XK_SUPER_L, Some(XK_SUPER_R))),
+                    "Enter" => Some((XK_RETURN, None)),
+                    "Backspace" => Some((XK_BACKSPACE, None)),
+                    "Delete" => Some((XK_DELETE, None)),
+                    "Insert" => Some((XK_INSERT, None)),
+                    "Tab" => Some((XK_TAB, None)),
+                    "Escape" => Some((XK_ESCAPE, None)),
+                    " " => Some((XK_SPACE, None)),
+                    "ArrowUp" => Some((XK_UP, None)),
+                    "ArrowDown" => Some((XK_DOWN, None)),
+                    "ArrowLeft" => Some((XK_LEFT, None)),
+                    "ArrowRight" => Some((XK_RIGHT, None)),
+                    "Home" => Some((XK_HOME, None)),
+                    "End" => Some((XK_END, None)),
+                    "PageUp" => Some((XK_PAGE_UP, None)),
+                    "PageDown" => Some((XK_PAGE_DOWN, None)),
+                    "CapsLock" => Some((XK_CAPS_LOCK, None)),
+                    "NumLock" => Some((XK_NUM_LOCK, None)),
+                    "ScrollLock" => Some((XK_SCROLL_LOCK, None)),
+                    "PrintScreen" => Some((XK_PRINT, None)),
+                    "Pause" => Some((XK_PAUSE, None)),
+                    "ContextMenu" => Some((XK_MENU, None)),
+                    "AudioVolumeUp" => Some((XK_XF86_AUDIO_RAISE_VOLUME, None)),
+                    "AudioVolumeDown" => Some((XK_XF86_AUDIO_LOWER_VOLUME, None)),
+                    "AudioVolumeMute" => Some((XK_XF86_AUDIO_MUTE, None)),
+                    "MediaPlayPause" => Some((XK_XF86_AUDIO_PLAY, None)),
+                    "MediaTrackNext" => Some((XK_XF86_AUDIO_NEXT, None)),
+                    "MediaTrackPrevious" => Some((XK_XF86_AUDIO_PREV, None)),
+                    other => parse_function_key_number(other).map(|n| (XK_F1 + (n - 1), None)),
+                };
+            }
+        };
+        Some(mapped)
+    }
+
+    fn parse_function_key_number(s: &str) -> Option<u32> {
+        let rest = s.strip_prefix('F')?;
+        let n: u32 = rest.parse().ok()?;
+        (1..=20).contains(&n).then_some(n)
     }
 
     /// Returns `(level0_unshifted, level1_shifted)` for `active_group` on a single keycode row.
@@ -223,12 +402,17 @@ mod linux_xkb {
     use x11rb::rust_connection::RustConnection;
     use xkeysym::Keysym;
 
-    use super::xkb_lookup::{find_keycode_in_group, find_unused_keycode};
+    use super::xkb_lookup::{
+        dom_special_to_x11_keysym, find_keycode_in_group, find_unused_keycode, XK_ALT_L,
+        XK_CONTROL_L, XK_DELETE, XK_ESCAPE, XK_SPACE, XK_SUPER_L, XK_TAB,
+    };
 
     pub struct LinuxXkbInjector {
         conn: RustConnection,
         scratch_keycode: Option<u8>,
-        held_chord_keys: HashMap<String, u8>,
+        /// Tracks all currently pressed keycodes (modifiers, special keys, and chorded chars)
+        /// on this single X11 connection so releases match exact keycodes and Drop cleans up.
+        held_keys: HashMap<String, u8>,
     }
 
     impl LinuxXkbInjector {
@@ -239,16 +423,17 @@ mod linux_xkb {
                 debug!("X11 server does not support XKB extension; falling back to enigo");
                 return None;
             }
-            // Verify XTest is reachable by checking setup bounds
             let _ = conn.setup();
             Some(Self {
                 conn,
                 scratch_keycode: None,
-                held_chord_keys: HashMap::new(),
+                held_keys: HashMap::new(),
             })
         }
 
-        fn query_state_and_map(&self) -> Option<(usize, bool, u8, u8, Vec<u32>, Option<u8>, Option<u8>)> {
+        fn query_state_and_map(
+            &self,
+        ) -> Option<(usize, bool, u8, u8, Vec<u32>, Option<u8>, Option<u8>)> {
             let state = xkb::get_state(&self.conn, u16::from(xkb::ID::USE_CORE_KBD))
                 .ok()?
                 .reply()
@@ -353,7 +538,6 @@ mod linux_xkb {
             }
             self.sync_server();
 
-            // Temporarily release Shift if held so apps don't misinterpret shifted scratch symbols
             if shift_held {
                 if let Some(skc) = shift_kc {
                     let _ = self.fake_key(false, skc);
@@ -367,6 +551,59 @@ mod linux_xkb {
             }
             let _ = self.conn.flush();
             ok
+        }
+
+        fn lookup_keysym_with_fallback(
+            min_kc: u8,
+            cols: u8,
+            keysyms: &[u32],
+            active_group: usize,
+            primary_ks: u32,
+            fallback_ks: Option<u32>,
+        ) -> Option<u8> {
+            find_keycode_in_group(min_kc, cols, keysyms, active_group, primary_ks)
+                .or_else(|| {
+                    fallback_ks
+                        .and_then(|fb| find_keycode_in_group(min_kc, cols, keysyms, active_group, fb))
+                })
+                .map(|m| m.keycode)
+        }
+
+        /// Presses a modifier or special DOM key (`Ctrl`, `Shift`, `Alt`, `Meta`/`Super`,
+        /// `Tab`, `Esc`, `Enter`, `Backspace`, `Arrows`, `Home`/`End`/`PgUp`/`PgDn`,
+        /// `Insert`/`Delete`, `F1`-`F20`, `Numpad*`, media/system keys) on the same X11
+        /// connection as `press_chord_char` / `type_char`, preserving exact FIFO ordering.
+        pub fn press_special_or_modifier(
+            &mut self,
+            key_id: String,
+            code: &str,
+            key: &str,
+        ) -> bool {
+            let Some((primary_ks, fallback_ks)) = dom_special_to_x11_keysym(code, key) else {
+                return false;
+            };
+            let Some((active_group, _shift_held, min_kc, cols, keysyms, _, _)) =
+                self.query_state_and_map()
+            else {
+                return false;
+            };
+            let Some(kc) = Self::lookup_keysym_with_fallback(
+                min_kc,
+                cols,
+                &keysyms,
+                active_group,
+                primary_ks,
+                fallback_ks,
+            ) else {
+                return false;
+            };
+            if self.fake_key(true, kc) {
+                let _ = self.conn.flush();
+                self.held_keys.insert(key_id, kc);
+                true
+            } else {
+                false
+            }
         }
 
         /// Injects a single character respecting the active XKB group and Shift state.
@@ -385,7 +622,9 @@ mod linux_xkb {
                 return false;
             };
 
-            if let Some(hit) = find_keycode_in_group(min_kc, cols, &keysyms, active_group, target_ks) {
+            if let Some(hit) =
+                find_keycode_in_group(min_kc, cols, &keysyms, active_group, target_ks)
+            {
                 let toggle_shift = shift_held != hit.needs_shift;
                 if toggle_shift {
                     if let Some(skc) = shift_kc {
@@ -434,15 +673,15 @@ mod linux_xkb {
             };
             if self.fake_key(true, hit.keycode) {
                 let _ = self.conn.flush();
-                self.held_chord_keys.insert(key_id, hit.keycode);
+                self.held_keys.insert(key_id, hit.keycode);
                 true
             } else {
                 false
             }
         }
 
-        pub fn release_chord_key(&mut self, key_id: &str) -> bool {
-            let Some(kc) = self.held_chord_keys.remove(key_id) else {
+        pub fn release_tracked_key(&mut self, key_id: &str) -> bool {
+            let Some(kc) = self.held_keys.remove(key_id) else {
                 return false;
             };
             let ok = self.fake_key(false, kc);
@@ -450,23 +689,70 @@ mod linux_xkb {
             ok
         }
 
-        /// Executes `Ctrl+<ch>` (e.g. `ctrl-c`, `ctrl-v`) using the active XKB group's keycode.
-        pub fn tap_ctrl_char(&mut self, ch: char) -> bool {
-            let lower = ch.to_lowercase().next().unwrap_or(ch);
-            let target_ks = Keysym::from_char(lower).raw();
-            let Some((active_group, _shift_held, min_kc, cols, keysyms, _, Some(ctrl_kc))) =
+        /// Executes named combos on the same single X11 connection with active XKB group lookup.
+        pub fn apply_combo(&mut self, name: &str) -> bool {
+            let Some((active_group, _shift_held, min_kc, cols, keysyms, _, ctrl_mod_kc)) =
                 self.query_state_and_map()
             else {
                 return false;
             };
-            let Some(hit) = find_keycode_in_group(min_kc, cols, &keysyms, active_group, target_ks)
-            else {
-                return false;
+            let lookup = |ks: u32| -> Option<u8> {
+                find_keycode_in_group(min_kc, cols, &keysyms, active_group, ks).map(|m| m.keycode)
             };
-            let ok = self.fake_key(true, ctrl_kc)
-                && self.fake_key(true, hit.keycode)
-                && self.fake_key(false, hit.keycode)
-                && self.fake_key(false, ctrl_kc);
+            let ok = match name {
+                "esc" => {
+                    let Some(kc) = lookup(XK_ESCAPE) else {
+                        return false;
+                    };
+                    self.fake_key(true, kc) && self.fake_key(false, kc)
+                }
+                "cmd-space" => {
+                    let (Some(super_kc), Some(space_kc)) = (lookup(XK_SUPER_L), lookup(XK_SPACE))
+                    else {
+                        return false;
+                    };
+                    self.fake_key(true, super_kc)
+                        && self.fake_key(true, space_kc)
+                        && self.fake_key(false, space_kc)
+                        && self.fake_key(false, super_kc)
+                }
+                "alt-tab" => {
+                    let (Some(alt_kc), Some(tab_kc)) = (lookup(XK_ALT_L), lookup(XK_TAB)) else {
+                        return false;
+                    };
+                    self.fake_key(true, alt_kc)
+                        && self.fake_key(true, tab_kc)
+                        && self.fake_key(false, tab_kc)
+                        && self.fake_key(false, alt_kc)
+                }
+                "ctrl-c" | "ctrl-v" => {
+                    let ch = if name == "ctrl-c" { 'c' } else { 'v' };
+                    let ctrl_kc = ctrl_mod_kc.or_else(|| lookup(XK_CONTROL_L));
+                    let char_kc = lookup(Keysym::from_char(ch).raw());
+                    let (Some(c_kc), Some(k_kc)) = (ctrl_kc, char_kc) else {
+                        return false;
+                    };
+                    self.fake_key(true, c_kc)
+                        && self.fake_key(true, k_kc)
+                        && self.fake_key(false, k_kc)
+                        && self.fake_key(false, c_kc)
+                }
+                "ctrl-alt-del" => {
+                    let ctrl_kc = ctrl_mod_kc.or_else(|| lookup(XK_CONTROL_L));
+                    let (Some(c_kc), Some(a_kc), Some(d_kc)) =
+                        (ctrl_kc, lookup(XK_ALT_L), lookup(XK_DELETE))
+                    else {
+                        return false;
+                    };
+                    self.fake_key(true, c_kc)
+                        && self.fake_key(true, a_kc)
+                        && self.fake_key(true, d_kc)
+                        && self.fake_key(false, d_kc)
+                        && self.fake_key(false, a_kc)
+                        && self.fake_key(false, c_kc)
+                }
+                _ => return false,
+            };
             let _ = self.conn.flush();
             ok
         }
@@ -474,7 +760,7 @@ mod linux_xkb {
 
     impl Drop for LinuxXkbInjector {
         fn drop(&mut self) {
-            for (_, kc) in std::mem::take(&mut self.held_chord_keys) {
+            for (_, kc) in std::mem::take(&mut self.held_keys) {
                 let _ = self.fake_key(false, kc);
             }
             if let Some(scratch_kc) = self.scratch_keycode.take() {
@@ -509,15 +795,14 @@ fn key_tracking_id(code: &str, key: &str) -> String {
     }
 }
 
-/// Returns `Some(ch)` when `(code, key)` represents a single printable non-space character
-/// suitable for layout-independent text injection (not a control/navigation/modifier key).
-fn single_printable_non_space_char(code: &str, key: &str) -> Option<char> {
-    if matches!(
+fn is_non_text_dom_code(code: &str) -> bool {
+    matches!(
         code,
         "Enter"
             | "NumpadEnter"
             | "Backspace"
             | "Delete"
+            | "Insert"
             | "Tab"
             | "Escape"
             | "Space"
@@ -535,9 +820,25 @@ fn single_printable_non_space_char(code: &str, key: &str) -> Option<char> {
             | "ControlRight"
             | "AltLeft"
             | "AltRight"
+            | "AltGraph"
             | "MetaLeft"
             | "MetaRight"
+            | "OSLeft"
+            | "OSRight"
             | "CapsLock"
+            | "NumLock"
+            | "ScrollLock"
+            | "PrintScreen"
+            | "Pause"
+            | "ContextMenu"
+            | "Help"
+            | "AudioVolumeUp"
+            | "AudioVolumeDown"
+            | "AudioVolumeMute"
+            | "MediaPlayPause"
+            | "MediaTrackNext"
+            | "MediaTrackPrevious"
+            | "MediaStop"
             | "F1"
             | "F2"
             | "F3"
@@ -550,7 +851,25 @@ fn single_printable_non_space_char(code: &str, key: &str) -> Option<char> {
             | "F10"
             | "F11"
             | "F12"
-    ) {
+            | "F13"
+            | "F14"
+            | "F15"
+            | "F16"
+            | "F17"
+            | "F18"
+            | "F19"
+            | "F20"
+            | "F21"
+            | "F22"
+            | "F23"
+            | "F24"
+    ) || code.starts_with("Numpad")
+}
+
+/// Returns `Some(ch)` when `(code, key)` represents a single printable non-space character
+/// suitable for layout-independent text injection (not a control/navigation/modifier/numpad/F-key).
+fn single_printable_non_space_char(code: &str, key: &str) -> Option<char> {
+    if is_non_text_dom_code(code) {
         return None;
     }
     let mut chars = key.chars();
@@ -562,6 +881,7 @@ fn single_printable_non_space_char(code: &str, key: &str) -> Option<char> {
 
 struct InputWorkerState {
     text_injected_keys: HashSet<String>,
+    held_enigo_keys: HashMap<String, Key>,
     #[cfg(target_os = "linux")]
     xkb: Option<linux_xkb::LinuxXkbInjector>,
 }
@@ -570,8 +890,19 @@ impl InputWorkerState {
     fn new() -> Self {
         Self {
             text_injected_keys: HashSet::new(),
+            held_enigo_keys: HashMap::new(),
             #[cfg(target_os = "linux")]
             xkb: linux_xkb::LinuxXkbInjector::try_connect(),
+        }
+    }
+
+    fn release_all_enigo_keys(&mut self, enigo: &mut Option<Enigo>) {
+        if let Some(ref mut e) = enigo {
+            for (_, k) in self.held_enigo_keys.drain() {
+                let _ = e.key(k, Direction::Release);
+            }
+        } else {
+            self.held_enigo_keys.clear();
         }
     }
 }
@@ -591,7 +922,10 @@ fn input_worker_thread(mut bounds: DisplayBounds, rx: mpsc::Receiver<InputComman
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            InputCommand::Shutdown => break,
+            InputCommand::Shutdown => {
+                state.release_all_enigo_keys(&mut enigo);
+                break;
+            }
             InputCommand::UpdateBounds(next) => {
                 bounds = next;
             }
@@ -613,6 +947,8 @@ fn input_worker_thread(mut bounds: DisplayBounds, rx: mpsc::Receiver<InputComman
             }
         }
     }
+
+    state.release_all_enigo_keys(&mut enigo);
 }
 
 fn map_normalized_coords(bounds: &DisplayBounds, x_norm: f64, y_norm: f64) -> (i32, i32) {
@@ -709,16 +1045,30 @@ fn apply_input_msg(
                     #[cfg(target_os = "linux")]
                     {
                         if let Some(ref mut xkb) = state.xkb {
-                            if xkb.press_chord_char(track_id, ch) {
+                            if xkb.press_chord_char(track_id.clone(), ch) {
                                 return;
                             }
+                        }
+                    }
+                }
+            } else {
+                // Modifiers and special keys on Linux X11: route through the exact same
+                // X11/XTest connection as chorded chars/text so chords like Ctrl+Shift+T,
+                // Super+Return, Alt+Tab, and Shift+ArrowLeft stay strictly FIFO ordered.
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(ref mut xkb) = state.xkb {
+                        if xkb.press_special_or_modifier(track_id.clone(), &code, &key) {
+                            return;
                         }
                     }
                 }
             }
 
             if let Some(k) = map_dom_key(&code, &key) {
-                let _ = enigo.key(k, Direction::Press);
+                if enigo.key(k, Direction::Press).is_ok() {
+                    state.held_enigo_keys.insert(track_id, k);
+                }
             }
         }
         ControlMsg::Ku { code, key, .. } => {
@@ -729,10 +1079,14 @@ fn apply_input_msg(
             #[cfg(target_os = "linux")]
             {
                 if let Some(ref mut xkb) = state.xkb {
-                    if xkb.release_chord_key(&track_id) {
+                    if xkb.release_tracked_key(&track_id) {
                         return;
                     }
                 }
+            }
+            if let Some(held_k) = state.held_enigo_keys.remove(&track_id) {
+                let _ = enigo.key(held_k, Direction::Release);
+                return;
             }
             if let Some(k) = map_dom_key(&code, &key) {
                 let _ = enigo.key(k, Direction::Release);
@@ -761,7 +1115,20 @@ fn apply_input_msg(
     }
 }
 
-fn apply_combo(enigo: &mut Enigo, #[allow(unused_variables)] state: &mut InputWorkerState, name: &str) {
+fn apply_combo(
+    enigo: &mut Enigo,
+    #[allow(unused_variables)] state: &mut InputWorkerState,
+    name: &str,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(ref mut xkb) = state.xkb {
+            if xkb.apply_combo(name) {
+                return;
+            }
+        }
+    }
+
     match name {
         "esc" => {
             let _ = enigo.key(Key::Escape, Direction::Click);
@@ -782,14 +1149,6 @@ fn apply_combo(enigo: &mut Enigo, #[allow(unused_variables)] state: &mut InputWo
             let _ = enigo.key(modifier, Direction::Release);
         }
         "ctrl-c" => {
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(ref mut xkb) = state.xkb {
-                    if xkb.tap_ctrl_char('c') {
-                        return;
-                    }
-                }
-            }
             #[cfg(target_os = "macos")]
             let modifier = Key::Meta;
             #[cfg(not(target_os = "macos"))]
@@ -799,14 +1158,6 @@ fn apply_combo(enigo: &mut Enigo, #[allow(unused_variables)] state: &mut InputWo
             let _ = enigo.key(modifier, Direction::Release);
         }
         "ctrl-v" => {
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(ref mut xkb) = state.xkb {
-                    if xkb.tap_ctrl_char('v') {
-                        return;
-                    }
-                }
-            }
             #[cfg(target_os = "macos")]
             let modifier = Key::Meta;
             #[cfg(not(target_os = "macos"))]
@@ -826,11 +1177,181 @@ fn apply_combo(enigo: &mut Enigo, #[allow(unused_variables)] state: &mut InputWo
     }
 }
 
+fn map_insert_key() -> Key {
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+    {
+        Key::Insert
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Key::Help
+    }
+}
+
+fn map_num_lock_key() -> Option<Key> {
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+    {
+        Some(Key::Numlock)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS ANSI Keypad Clear / NumLock virtual keycode (0x47)
+        Some(Key::Other(0x47))
+    }
+}
+
+fn map_scroll_lock_key() -> Option<Key> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(Key::Scroll)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Some(Key::ScrollLock)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Key::F14)
+    }
+}
+
+fn map_print_screen_key() -> Option<Key> {
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+    {
+        Some(Key::PrintScr)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Key::F13)
+    }
+}
+
+fn map_pause_key() -> Option<Key> {
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+    {
+        Some(Key::Pause)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Key::F15)
+    }
+}
+
+fn map_context_menu_key() -> Option<Key> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(Key::Apps)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // X11 Menu keysym (0xff67)
+        Some(Key::Other(0xff67))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS contextual menu virtual keycode (0x6E)
+        Some(Key::Other(0x6E))
+    }
+}
+
+fn map_right_alt_key() -> Key {
+    #[cfg(target_os = "macos")]
+    {
+        Key::ROption
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Key::RMenu
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Key::Alt
+    }
+}
+
+fn map_right_meta_key() -> Key {
+    #[cfg(target_os = "macos")]
+    {
+        Key::RCommand
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Key::RWin
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Key::Meta
+    }
+}
+
+fn map_numpad_key(code: &str) -> Option<Key> {
+    #[cfg(target_os = "windows")]
+    {
+        match code {
+            "Numpad0" => Some(Key::Numpad0),
+            "Numpad1" => Some(Key::Numpad1),
+            "Numpad2" => Some(Key::Numpad2),
+            "Numpad3" => Some(Key::Numpad3),
+            "Numpad4" => Some(Key::Numpad4),
+            "Numpad5" => Some(Key::Numpad5),
+            "Numpad6" => Some(Key::Numpad6),
+            "Numpad7" => Some(Key::Numpad7),
+            "Numpad8" => Some(Key::Numpad8),
+            "Numpad9" => Some(Key::Numpad9),
+            "NumpadAdd" => Some(Key::Add),
+            "NumpadSubtract" => Some(Key::Subtract),
+            "NumpadMultiply" => Some(Key::Multiply),
+            "NumpadDivide" => Some(Key::Divide),
+            "NumpadDecimal" => Some(Key::Decimal),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match code {
+            "Numpad0" => Some(Key::Unicode('0')),
+            "Numpad1" => Some(Key::Unicode('1')),
+            "Numpad2" => Some(Key::Unicode('2')),
+            "Numpad3" => Some(Key::Unicode('3')),
+            "Numpad4" => Some(Key::Unicode('4')),
+            "Numpad5" => Some(Key::Unicode('5')),
+            "Numpad6" => Some(Key::Unicode('6')),
+            "Numpad7" => Some(Key::Unicode('7')),
+            "Numpad8" => Some(Key::Unicode('8')),
+            "Numpad9" => Some(Key::Unicode('9')),
+            "NumpadAdd" => Some(Key::Unicode('+')),
+            "NumpadSubtract" => Some(Key::Unicode('-')),
+            "NumpadMultiply" => Some(Key::Unicode('*')),
+            "NumpadDivide" => Some(Key::Unicode('/')),
+            "NumpadDecimal" => Some(Key::Unicode('.')),
+            _ => None,
+        }
+    }
+}
+
 fn map_dom_key(code: &str, key: &str) -> Option<Key> {
+    // Respect NumLock-off navigation keys on numpad codes
+    if code.starts_with("Numpad") {
+        match key {
+            "ArrowUp" => return Some(Key::UpArrow),
+            "ArrowDown" => return Some(Key::DownArrow),
+            "ArrowLeft" => return Some(Key::LeftArrow),
+            "ArrowRight" => return Some(Key::RightArrow),
+            "Home" => return Some(Key::Home),
+            "End" => return Some(Key::End),
+            "PageUp" => return Some(Key::PageUp),
+            "PageDown" => return Some(Key::PageDown),
+            "Insert" => return Some(map_insert_key()),
+            "Delete" => return Some(Key::Delete),
+            _ => {}
+        }
+    }
+
     match code {
         "Enter" | "NumpadEnter" => return Some(Key::Return),
         "Backspace" => return Some(Key::Backspace),
         "Delete" => return Some(Key::Delete),
+        "Insert" => return Some(map_insert_key()),
         "Tab" => return Some(Key::Tab),
         "Escape" => return Some(Key::Escape),
         "Space" => return Some(Key::Space),
@@ -842,11 +1363,27 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "End" => return Some(Key::End),
         "PageUp" => return Some(Key::PageUp),
         "PageDown" => return Some(Key::PageDown),
-        "ShiftLeft" | "ShiftRight" => return Some(Key::Shift),
-        "ControlLeft" | "ControlRight" => return Some(Key::Control),
-        "AltLeft" | "AltRight" => return Some(Key::Alt),
-        "MetaLeft" | "MetaRight" => return Some(Key::Meta),
+        "ShiftLeft" => return Some(Key::Shift),
+        "ShiftRight" => return Some(Key::RShift),
+        "ControlLeft" => return Some(Key::Control),
+        "ControlRight" => return Some(Key::RControl),
+        "AltLeft" => return Some(Key::Alt),
+        "AltRight" | "AltGraph" => return Some(map_right_alt_key()),
+        "MetaLeft" | "OSLeft" => return Some(Key::Meta),
+        "MetaRight" | "OSRight" => return Some(map_right_meta_key()),
         "CapsLock" => return Some(Key::CapsLock),
+        "NumLock" => return map_num_lock_key(),
+        "ScrollLock" => return map_scroll_lock_key(),
+        "PrintScreen" => return map_print_screen_key(),
+        "Pause" => return map_pause_key(),
+        "ContextMenu" => return map_context_menu_key(),
+        "Help" => return Some(Key::Help),
+        "AudioVolumeUp" => return Some(Key::VolumeUp),
+        "AudioVolumeDown" => return Some(Key::VolumeDown),
+        "AudioVolumeMute" => return Some(Key::VolumeMute),
+        "MediaPlayPause" => return Some(Key::MediaPlayPause),
+        "MediaTrackNext" => return Some(Key::MediaNextTrack),
+        "MediaTrackPrevious" => return Some(Key::MediaPrevTrack),
         "F1" => return Some(Key::F1),
         "F2" => return Some(Key::F2),
         "F3" => return Some(Key::F3),
@@ -859,23 +1396,73 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "F10" => return Some(Key::F10),
         "F11" => return Some(Key::F11),
         "F12" => return Some(Key::F12),
-        _ => {}
+        "F13" => return Some(Key::F13),
+        "F14" => return Some(Key::F14),
+        "F15" => return Some(Key::F15),
+        "F16" => return Some(Key::F16),
+        "F17" => return Some(Key::F17),
+        "F18" => return Some(Key::F18),
+        "F19" => return Some(Key::F19),
+        "F20" => return Some(Key::F20),
+        _ => {
+            if let Some(np) = map_numpad_key(code) {
+                return Some(np);
+            }
+        }
     }
 
     match key {
         "Enter" => Some(Key::Return),
         "Backspace" => Some(Key::Backspace),
         "Delete" => Some(Key::Delete),
+        "Insert" => Some(map_insert_key()),
         "Tab" => Some(Key::Tab),
         "Escape" => Some(Key::Escape),
         "ArrowUp" => Some(Key::UpArrow),
         "ArrowDown" => Some(Key::DownArrow),
         "ArrowLeft" => Some(Key::LeftArrow),
         "ArrowRight" => Some(Key::RightArrow),
+        "Home" => Some(Key::Home),
+        "End" => Some(Key::End),
+        "PageUp" => Some(Key::PageUp),
+        "PageDown" => Some(Key::PageDown),
         "Shift" => Some(Key::Shift),
         "Control" => Some(Key::Control),
         "Alt" => Some(Key::Alt),
-        "Meta" => Some(Key::Meta),
+        "AltGraph" => Some(map_right_alt_key()),
+        "Meta" | "OS" | "Super" => Some(Key::Meta),
+        "CapsLock" => Some(Key::CapsLock),
+        "NumLock" => map_num_lock_key(),
+        "ScrollLock" => map_scroll_lock_key(),
+        "PrintScreen" => map_print_screen_key(),
+        "Pause" => map_pause_key(),
+        "ContextMenu" => map_context_menu_key(),
+        "AudioVolumeUp" => Some(Key::VolumeUp),
+        "AudioVolumeDown" => Some(Key::VolumeDown),
+        "AudioVolumeMute" => Some(Key::VolumeMute),
+        "MediaPlayPause" => Some(Key::MediaPlayPause),
+        "MediaTrackNext" => Some(Key::MediaNextTrack),
+        "MediaTrackPrevious" => Some(Key::MediaPrevTrack),
+        "F1" => Some(Key::F1),
+        "F2" => Some(Key::F2),
+        "F3" => Some(Key::F3),
+        "F4" => Some(Key::F4),
+        "F5" => Some(Key::F5),
+        "F6" => Some(Key::F6),
+        "F7" => Some(Key::F7),
+        "F8" => Some(Key::F8),
+        "F9" => Some(Key::F9),
+        "F10" => Some(Key::F10),
+        "F11" => Some(Key::F11),
+        "F12" => Some(Key::F12),
+        "F13" => Some(Key::F13),
+        "F14" => Some(Key::F14),
+        "F15" => Some(Key::F15),
+        "F16" => Some(Key::F16),
+        "F17" => Some(Key::F17),
+        "F18" => Some(Key::F18),
+        "F19" => Some(Key::F19),
+        "F20" => Some(Key::F20),
         " " => Some(Key::Space),
         other => {
             let mut chars = other.chars();
@@ -911,8 +1498,12 @@ fn set_clipboard_text(text: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::xkb_lookup::{
+        dom_special_to_x11_keysym, find_keycode_in_group, find_unused_keycode, KeycodeMatch,
+        XK_ALT_L, XK_CONTROL_L, XK_CONTROL_R, XK_F1, XK_INSERT, XK_ISO_LEVEL3_SHIFT, XK_KP_0,
+        XK_KP_ADD, XK_KP_ENTER, XK_RETURN, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
+    };
     use super::*;
-    use super::xkb_lookup::{find_keycode_in_group, find_unused_keycode, KeycodeMatch};
 
     #[test]
     fn sanitize_mobile_text_strips_controls_and_clamps() {
@@ -959,11 +1550,6 @@ mod tests {
 
     #[test]
     fn xkb_group_lookup_picks_active_dvorak_group_over_qwerty_group0() {
-        // 4 keysyms per keycode: [group0_l0, group0_l1, group1_l0, group1_l1]
-        // Keycode 10: QWERTY 'c'/'C', Dvorak 'j'/'J'
-        // Keycode 11: QWERTY 'i'/'I', Dvorak 'c'/'C'
-        // Keycode 12: Space in group 0 only (single-group wrap to group 1)
-        // Keycode 13: Unused scratch slot
         let keysyms: Vec<u32> = vec![
             'c' as u32, 'C' as u32, 'j' as u32, 'J' as u32, // kc 10
             'i' as u32, 'I' as u32, 'c' as u32, 'C' as u32, // kc 11
@@ -971,7 +1557,6 @@ mod tests {
             0,          0,          0,          0,          // kc 13
         ];
 
-        // Group 0 (QWERTY): 'c' -> kc 10 unshifted; 'C' -> kc 10 shifted
         assert_eq!(
             find_keycode_in_group(10, 4, &keysyms, 0, 'c' as u32),
             Some(KeycodeMatch { keycode: 10, needs_shift: false })
@@ -980,8 +1565,6 @@ mod tests {
             find_keycode_in_group(10, 4, &keysyms, 0, 'C' as u32),
             Some(KeycodeMatch { keycode: 10, needs_shift: true })
         );
-
-        // Group 1 (Dvorak): 'c' MUST pick kc 11 (NOT kc 10!), 'j' picks kc 10, Space wraps cleanly
         assert_eq!(
             find_keycode_in_group(10, 4, &keysyms, 1, 'c' as u32),
             Some(KeycodeMatch { keycode: 11, needs_shift: false })
@@ -1010,10 +1593,58 @@ mod tests {
         assert_eq!(single_printable_non_space_char("Enter", "Enter"), None);
         assert_eq!(single_printable_non_space_char("Backspace", "Backspace"), None);
         assert_eq!(single_printable_non_space_char("ShiftLeft", "Shift"), None);
-        // Shift released before letter key still produces the same tracking ID
-        assert_eq!(
-            key_tracking_id("KeyA", "A"),
-            key_tracking_id("KeyA", "a")
-        );
+        assert_eq!(single_printable_non_space_char("Numpad5", "5"), None);
+        assert_eq!(single_printable_non_space_char("NumpadAdd", "+"), None);
+        assert_eq!(single_printable_non_space_char("F12", "F12"), None);
+        assert_eq!(single_printable_non_space_char("Insert", "Insert"), None);
+        assert_eq!(key_tracking_id("KeyA", "A"), key_tracking_id("KeyA", "a"));
+    }
+
+    #[test]
+    fn map_dom_key_covers_modifiers_function_insert_numpad_and_media() {
+        assert_eq!(map_dom_key("ControlLeft", "Control"), Some(Key::Control));
+        assert_eq!(map_dom_key("ControlRight", "Control"), Some(Key::RControl));
+        assert_eq!(map_dom_key("ShiftLeft", "Shift"), Some(Key::Shift));
+        assert_eq!(map_dom_key("ShiftRight", "Shift"), Some(Key::RShift));
+        assert_eq!(map_dom_key("AltLeft", "Alt"), Some(Key::Alt));
+        assert_eq!(map_dom_key("MetaLeft", "Meta"), Some(Key::Meta));
+        assert_eq!(map_dom_key("OSLeft", "OS"), Some(Key::Meta));
+        assert_eq!(map_dom_key("", "Super"), Some(Key::Meta));
+        assert_eq!(map_dom_key("F1", "F1"), Some(Key::F1));
+        assert_eq!(map_dom_key("F12", "F12"), Some(Key::F12));
+        assert_eq!(map_dom_key("F20", "F20"), Some(Key::F20));
+        assert!(map_dom_key("Insert", "Insert").is_some());
+        assert_eq!(map_dom_key("NumpadEnter", "Enter"), Some(Key::Return));
+        assert!(map_dom_key("Numpad0", "0").is_some());
+        assert!(map_dom_key("Numpad9", "9").is_some());
+        assert!(map_dom_key("NumpadAdd", "+").is_some());
+        assert!(map_dom_key("NumpadDecimal", ".").is_some());
+        assert_eq!(map_dom_key("Numpad4", "ArrowLeft"), Some(Key::LeftArrow));
+        assert_eq!(map_dom_key("AudioVolumeUp", "AudioVolumeUp"), Some(Key::VolumeUp));
+        assert_eq!(map_dom_key("MediaPlayPause", "MediaPlayPause"), Some(Key::MediaPlayPause));
+        assert!(map_dom_key("PrintScreen", "PrintScreen").is_some());
+        assert!(map_dom_key("ContextMenu", "ContextMenu").is_some());
+    }
+
+    #[test]
+    fn xkb_special_keysym_mapping_handles_modifiers_fkeys_insert_and_numpad() {
+        assert_eq!(dom_special_to_x11_keysym("ControlLeft", "Control"), Some((XK_CONTROL_L, Some(XK_CONTROL_R))));
+        assert_eq!(dom_special_to_x11_keysym("ControlRight", "Control"), Some((XK_CONTROL_R, Some(XK_CONTROL_L))));
+        assert_eq!(dom_special_to_x11_keysym("ShiftLeft", "Shift"), Some((XK_SHIFT_L, Some(XK_SHIFT_R))));
+        assert_eq!(dom_special_to_x11_keysym("ShiftRight", "Shift"), Some((XK_SHIFT_R, Some(XK_SHIFT_L))));
+        assert_eq!(dom_special_to_x11_keysym("AltLeft", "Alt"), Some((XK_ALT_L, Some(0xffea))));
+        assert_eq!(dom_special_to_x11_keysym("AltGraph", "AltGraph"), Some((XK_ISO_LEVEL3_SHIFT, Some(0xffea))));
+        assert_eq!(dom_special_to_x11_keysym("MetaLeft", "Meta"), Some((XK_SUPER_L, Some(XK_SUPER_R))));
+        assert_eq!(dom_special_to_x11_keysym("OSLeft", "OS"), Some((XK_SUPER_L, Some(XK_SUPER_R))));
+        assert_eq!(dom_special_to_x11_keysym("MetaRight", "Meta"), Some((XK_SUPER_R, Some(XK_SUPER_L))));
+        assert_eq!(dom_special_to_x11_keysym("Insert", "Insert"), Some((XK_INSERT, None)));
+        assert_eq!(dom_special_to_x11_keysym("F1", "F1"), Some((XK_F1, None)));
+        assert_eq!(dom_special_to_x11_keysym("F12", "F12"), Some((XK_F1 + 11, None)));
+        assert_eq!(dom_special_to_x11_keysym("F20", "F20"), Some((XK_F1 + 19, None)));
+        assert_eq!(dom_special_to_x11_keysym("NumpadEnter", "Enter"), Some((XK_KP_ENTER, Some(XK_RETURN))));
+        assert_eq!(dom_special_to_x11_keysym("Numpad0", "0"), Some((XK_KP_0, Some('0' as u32))));
+        assert_eq!(dom_special_to_x11_keysym("NumpadAdd", "+"), Some((XK_KP_ADD, Some('+' as u32))));
+        // Regular printable letter must return None so it routes via type_char / press_chord_char
+        assert_eq!(dom_special_to_x11_keysym("KeyA", "a"), None);
     }
 }

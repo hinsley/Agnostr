@@ -15,7 +15,7 @@ import type {
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
 
 /** Latest aggregate-host daemon version bundled with this client */
-export const LATEST_AGGREGATE_HOST_VERSION = '0.2.1'
+export const LATEST_AGGREGATE_HOST_VERSION = '0.2.3'
 
 /** Capability advertised by aggregate-host v0.2.0+ when encrypted remote self-update is supported */
 export const AGGREGATE_REMOTE_UPDATE_CAPABILITY = 'remote-update'
