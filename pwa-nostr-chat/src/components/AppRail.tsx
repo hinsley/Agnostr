@@ -41,6 +41,7 @@ export interface AppRailProps {
   settingsActive: boolean
   pwa?: PwaState
   agoraUnread?: number
+  aggregateUpdates?: number
   onSelectWorkspace: (workspace: ActiveWorkspace) => void
   onSelectChatTab: (tab: ListTab) => void
   onSelectGroups?: () => void
@@ -85,6 +86,7 @@ export const AppRail: React.FC<AppRailProps> = ({
   settingsActive,
   pwa,
   agoraUnread = 0,
+  aggregateUpdates,
   onSelectWorkspace,
   onSelectChatTab,
   onSelectServer,
@@ -198,6 +200,15 @@ export const AppRail: React.FC<AppRailProps> = ({
   const mailUnread = engine.amail.unreadInboxCount
   const walletSats = engine.wallet.totalBalanceSats
   const aggregateOnline = engine.aggregate.onlineAuthorizedCount
+  const aggregateUpdateCount = aggregateUpdates ?? engine.aggregate.outdatedHostCount
+  const aggregateTooltipSub =
+    aggregateUpdateCount > 0
+      ? aggregateOnline > 0
+        ? `${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready · ${aggregateOnline} online`
+        : `${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready`
+      : aggregateOnline > 0
+        ? `${aggregateOnline} online`
+        : 'Remote desktop'
   const activeCall = engine.calls.activeCall
   const otherProfilesUnread = engine.profiles.otherProfilesUnreadCount
   const profileTooltipLabel = `${engine.identity.nickname} · Profiles & Identity`
@@ -538,7 +549,7 @@ export const AppRail: React.FC<AppRailProps> = ({
               showTooltip(
                 e.currentTarget,
                 'Aggregate',
-                aggregateOnline > 0 ? `${aggregateOnline} online` : 'Remote desktop'
+                aggregateTooltipSub
               )
             }
             onMouseLeave={hideTooltip}
@@ -546,23 +557,34 @@ export const AppRail: React.FC<AppRailProps> = ({
               showTooltip(
                 e.currentTarget,
                 'Aggregate',
-                aggregateOnline > 0 ? `${aggregateOnline} online` : 'Remote desktop'
+                aggregateTooltipSub
               )
             }
             onBlur={hideTooltip}
             aria-label={
-              aggregateOnline > 0 ? `Aggregate (${aggregateOnline} online)` : 'Aggregate'
+              aggregateUpdateCount > 0
+                ? `Aggregate (${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready)`
+                : aggregateOnline > 0
+                  ? `Aggregate (${aggregateOnline} online)`
+                  : 'Aggregate'
             }
             aria-current={isAggregateActive ? 'page' : undefined}
           >
             <span className="ag-rail-indicator" aria-hidden="true" />
             <Monitor size={18} strokeWidth={isAggregateActive ? 2.15 : 1.8} />
             <span className="ag-rail-app-label">Aggregate</span>
-            {aggregateOnline > 0 && (
+            {aggregateUpdateCount > 0 ? (
+              <span
+                className="ag-rail-badge ping tabular"
+                aria-label={`${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready`}
+              >
+                {formatBadgeCount(aggregateUpdateCount)}
+              </span>
+            ) : aggregateOnline > 0 ? (
               <span className="ag-rail-badge online tabular">
                 {formatBadgeCount(aggregateOnline)}
               </span>
-            )}
+            ) : null}
           </button>
         </div>
       </div>

@@ -432,6 +432,67 @@
 }
 
 /* Computers Grid */
+.ag-agg-update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.78rem 0.95rem;
+  border-radius: var(--radius-lg);
+  background-color: color-mix(in srgb, var(--accent) 13%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-subtle));
+  min-width: 0;
+}
+
+.ag-agg-update-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.ag-agg-update-banner-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent);
+  background-color: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.ag-agg-update-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+  min-width: 0;
+}
+
+.ag-agg-update-banner-copy strong {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ag-agg-update-banner-copy span {
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--text-secondary);
+}
+
+.ag-agg-update-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
 .ag-agg-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
@@ -614,6 +675,79 @@
   font-size: 10.5px;
   color: var(--text-muted);
   background-color: var(--bg-elevated);
+}
+
+.ag-agg-version-pill {
+  padding: 0.14rem 0.46rem;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--status-warn);
+  background-color: var(--status-warn-soft);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 34%, transparent);
+  white-space: nowrap;
+}
+
+.ag-agg-update-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  padding: 0.46rem 0.62rem;
+  border-radius: var(--radius-md);
+  background-color: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text-primary);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.ag-agg-update-progress svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ag-agg-update-progress.is-error {
+  background-color: color-mix(in srgb, var(--status-danger) 12%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--status-danger) 32%, transparent);
+  justify-content: space-between;
+}
+
+.ag-agg-update-progress-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  line-height: 1.38;
+  word-break: break-word;
+}
+
+.ag-agg-update-err-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.ag-agg-update-btn {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-default));
+  background-color: var(--accent-soft);
+}
+
+.ag-agg-update-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.ag-agg-upgrade-modal {
+  width: min(560px, 100%);
+}
+
+.ag-agg-upgrade-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
 }
 
 .ag-agg-device-footer {
@@ -1638,6 +1772,11 @@
 [data-theme='daylight'] .ag-agg-install-card,
 [data-theme='daylight'] .ag-agg-pair-status {
   background-color: #f8fafc;
+}
+
+[data-theme='daylight'] .ag-agg-update-banner {
+  background-color: color-mix(in srgb, var(--accent) 10%, #ffffff);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border-default));
 }
 
 /* 6. Mobile Responsive (<= 640px — 390px zero horizontal overflow) */

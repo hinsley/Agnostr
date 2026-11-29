@@ -15,6 +15,25 @@ export type AggregateComboName =
   | 'ctrl-v'
   | 'esc'
 
+export type AggregateHostUpdatePhase =
+  | 'idle'
+  | 'requested'
+  | 'checking'
+  | 'downloading'
+  | 'building'
+  | 'installing'
+  | 'restarting'
+  | 'up-to-date'
+  | 'error'
+
+export interface AggregateHostUpdateState {
+  requestId: string
+  phase: AggregateHostUpdatePhase
+  targetVersion: string
+  message?: string
+  updatedAt: number
+}
+
 export interface AggregateDisplayInfo {
   id: number
   name: string
@@ -38,6 +57,9 @@ export interface AggregateHostDevice {
   busy: boolean
   authorized: boolean
   isLocalMachine: boolean
+  updateAvailable: boolean
+  supportsRemoteUpdate: boolean
+  updateState: AggregateHostUpdateState | null
   lastSeenAt: number
   addedAt: number
 }
@@ -93,6 +115,8 @@ export interface AggregateEngine {
   hosts: AggregateHostDevice[]
   pendingHosts: AggregateHostDevice[]
   onlineAuthorizedCount: number
+  latestHostVersion: string
+  outdatedHostCount: number
   activeSession: AggregateActiveSession | null
   pairingSession: AggregatePairingSession | null
   refreshing: boolean
@@ -104,6 +128,15 @@ export interface AggregateEngine {
   renameHost: (hostPubkey: string, label: string) => Promise<void>
   removeHost: (hostPubkey: string) => Promise<void>
   setHostIsLocalMachine: (hostPubkey: string, isLocal: boolean) => void
+  updateHost: (hostPubkey: string) => Promise<{
+    ok: boolean
+    mode: 'remote' | 'manual'
+    manualCommand?: string
+    error?: string
+  }>
+  updateAllOutdatedHosts: () => Promise<void>
+  clearHostUpdateError: (hostPubkey: string) => void
+  getManualUpdateCommand: (os: AggregateOs) => string
   connectToHost: (hostPubkey: string, displayIndex?: number) => Promise<void>
   disconnectSession: (reason?: string) => void
   selectDisplay: (index: number) => void

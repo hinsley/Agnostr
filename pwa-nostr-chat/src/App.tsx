@@ -2753,6 +2753,7 @@ export function App() {
             }
             pwa={pwa}
             agoraUnread={engine.agora.unreadNotificationCount}
+            aggregateUpdates={engine.aggregate.outdatedHostCount}
             onSelectWorkspace={handleSelectWorkspace}
             onSelectChatTab={handleSelectChatTab}
             onSelectGroups={handleSelectGroups}
@@ -3315,6 +3316,7 @@ export function App() {
         serverMentions={engine.servers.totalServerMentions}
         mailUnread={engine.amail.unreadInboxCount}
         aggregateOnline={engine.aggregate.onlineAuthorizedCount}
+        aggregateUpdates={engine.aggregate.outdatedHostCount}
         settingsActive={settingsState.open && !settingsState.notificationsOnly}
         onOpenNotificationOptions={offerNotificationOptions ? handleOpenNotificationOptions : undefined}
         onSelectAgora={() => {

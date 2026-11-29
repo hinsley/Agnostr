@@ -106,6 +106,25 @@ pub enum SignalPayload {
         reason: Option<String>,
         ts: u64,
     },
+    #[serde(rename = "update-host", rename_all = "camelCase")]
+    UpdateHost {
+        v: u8,
+        request_id: String,
+        target_version: String,
+        ts: u64,
+    },
+    #[serde(rename = "update-status", rename_all = "camelCase")]
+    UpdateStatus {
+        v: u8,
+        request_id: String,
+        phase: String,
+        current_version: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_version: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        ts: u64,
+    },
 }
 
 fn default_fps() -> u32 {
@@ -388,5 +407,63 @@ async fn handle_relay_text(
         Err(err) => {
             debug!(relay = %relay_url, error = %err, "Ignoring unrecognized signaling payload");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_host_and_update_status_wire_json_round_trip() {
+        let inbound_json = r#"{"v":1,"type":"update-host","requestId":"req-abc123","targetVersion":"0.3.0","ts":1732840000000}"#;
+        let parsed: SignalPayload =
+            serde_json::from_str(inbound_json).expect("update-host JSON must deserialize");
+        match parsed {
+            SignalPayload::UpdateHost {
+                v,
+                request_id,
+                target_version,
+                ts,
+            } => {
+                assert_eq!(v, 1);
+                assert_eq!(request_id, "req-abc123");
+                assert_eq!(target_version, "0.3.0");
+                assert_eq!(ts, 1732840000000);
+            }
+            other => panic!("Unexpected payload variant: {other:?}"),
+        }
+
+        let outbound = SignalPayload::UpdateStatus {
+            v: 1,
+            request_id: "req-abc123".to_string(),
+            phase: "downloading".to_string(),
+            current_version: "0.2.0".to_string(),
+            target_version: Some("0.3.0".to_string()),
+            message: Some("Downloading release archive…".to_string()),
+            ts: 1732840000123,
+        };
+        let encoded = serde_json::to_value(&outbound).expect("update-status must serialize");
+        assert_eq!(encoded["type"], "update-status");
+        assert_eq!(encoded["v"], 1);
+        assert_eq!(encoded["requestId"], "req-abc123");
+        assert_eq!(encoded["phase"], "downloading");
+        assert_eq!(encoded["currentVersion"], "0.2.0");
+        assert_eq!(encoded["targetVersion"], "0.3.0");
+        assert_eq!(encoded["message"], "Downloading release archive…");
+        assert_eq!(encoded["ts"], 1732840000123u64);
+
+        let minimal = SignalPayload::UpdateStatus {
+            v: 1,
+            request_id: "req-min".to_string(),
+            phase: "checking".to_string(),
+            current_version: "0.2.0".to_string(),
+            target_version: None,
+            message: None,
+            ts: 1732840000456,
+        };
+        let min_val = serde_json::to_value(&minimal).unwrap();
+        assert!(min_val.get("targetVersion").is_none());
+        assert!(min_val.get("message").is_none());
     }
 }

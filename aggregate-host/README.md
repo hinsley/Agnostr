@@ -51,9 +51,16 @@ aggregate-host restart-service
 # Check status, host npub, displays, permissions, and service state
 aggregate-host status
 
+# Update to the latest verified release (downloads SHA-256 verified binary or builds via Cargo) and restart service
+aggregate-host update
+
 # Remove background service (and ~/Applications/Aggregate Host.app on macOS)
 aggregate-host uninstall-service
 ```
+
+## Automatic Remote Updates
+
+Starting in `v0.2.0`, `aggregate-host` advertises the `remote-update` capability in encrypted presence payloads. When the Agnostr web client detects a newer host version, it surfaces a notification banner and **Update** button in the **Aggregate** tab. Triggering a remote update sends a signed, NIP-44 encrypted `update-host` command exclusively from your configured `owner_pubkey`. The host never executes URLs from signaling messages—it only downloads SHA-256 verified release archives (or builds via `cargo install --locked`) from the hardcoded `hinsley/Agnostr` repository, refreshes the OS login service, and restarts automatically while streaming live encrypted `update-status` progress back to your client.
 
 ## OS Permissions
 

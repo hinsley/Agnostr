@@ -6,6 +6,7 @@ import type {
   AggregateDisplayInfo,
   AggregateEngine,
   AggregateHostDevice,
+  AggregateHostUpdateState,
   AggregateInstallCommands,
   AggregateOs,
   AggregatePairingSession,
@@ -25,10 +26,12 @@ import {
   AGGREGATE_MAX_TEXT_INPUT_LEN,
   AGGREGATE_PAIRING_TTL_MS,
   AGGREGATE_PRESENCE_TTL_MS,
+  AGGREGATE_REMOTE_UPDATE_CAPABILITY,
   AGGREGATE_SIGNAL_TAG,
   buildAggregateSignalTemplate,
   buildAuthorizedHostsSyncTemplate,
   buildInstallCommands,
+  buildManualUpdateCommand,
   clamp01,
   clearCachedAuthorizedHosts,
   computeNip44ConversationKey,
@@ -41,8 +44,10 @@ import {
   generateSessionNonce,
   getQualityParams,
   isHex64,
+  isNewerHostVersion,
   KIND_AGGREGATE_HOST_LIST,
   KIND_AGGREGATE_SIGNAL,
+  LATEST_AGGREGATE_HOST_VERSION,
   loadCachedAuthorizedHosts,
   PacketReplayGuard,
   parseAggregateSignalEvent,
@@ -174,6 +179,8 @@ function isDesktopBrowserDefault(): boolean {
   return !isTouchPhoneOrTablet
 }
 
+const HOST_UPDATE_TIMEOUT_MS = 5 * 60 * 1000
+
 const INITIAL_SESSION_STATS: AggregateSessionStats = {
   rttMs: null,
   fps: null,
@@ -188,10 +195,15 @@ function makeDefaultHostDevice(
   record: StoredAggregateHostRecord,
   live: LivePresenceEntry | undefined,
   nowMs: number,
-  isLocalMachine: boolean
+  isLocalMachine: boolean,
+  latestHostVersion: string,
+  updateState: AggregateHostUpdateState | null
 ): AggregateHostDevice {
   const lastSeenAt = Math.max(record.lastSeenAt, live?.lastSeenAt ?? 0)
   const online = Boolean(live && nowMs - live.lastSeenAt <= AGGREGATE_PRESENCE_TTL_MS)
+  const version = live?.version || record.version
+  const capabilities =
+    live && live.capabilities.length > 0 ? live.capabilities : record.capabilities
   return {
     hostPubkey: record.hostPubkey,
     hostNpub: encodeNpubSafe(record.hostPubkey),
@@ -200,14 +212,16 @@ function makeDefaultHostDevice(
     ...(record.customLabel ? { customLabel: record.customLabel } : {}),
     os: live?.os && live.os !== 'unknown' ? live.os : record.os,
     arch: live?.arch || record.arch,
-    version: live?.version || record.version,
+    version,
     displays: live && live.displays.length > 0 ? live.displays : record.displays,
-    capabilities:
-      live && live.capabilities.length > 0 ? live.capabilities : record.capabilities,
+    capabilities,
     online,
     busy: online ? Boolean(live?.busy) : false,
     authorized: true,
     isLocalMachine,
+    updateAvailable: Boolean(version && isNewerHostVersion(version, latestHostVersion)),
+    supportsRemoteUpdate: capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
+    updateState,
     lastSeenAt,
     addedAt: record.addedAt,
   }
@@ -263,6 +277,18 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const [livePresenceByPk, setLivePresenceByPk] = useState<Record<string, LivePresenceEntry>>({})
   const livePresenceRef = useRef<Record<string, LivePresenceEntry>>(livePresenceByPk)
   livePresenceRef.current = livePresenceByPk
+
+  const [latestHostVersion, setLatestHostVersion] = useState<string>(LATEST_AGGREGATE_HOST_VERSION)
+  const latestHostVersionRef = useRef<string>(latestHostVersion)
+  latestHostVersionRef.current = latestHostVersion
+
+  const [hostUpdateStates, setHostUpdateStates] = useState<
+    Record<string, AggregateHostUpdateState>
+  >({})
+  const hostUpdateStatesRef = useRef<Record<string, AggregateHostUpdateState>>(hostUpdateStates)
+  hostUpdateStatesRef.current = hostUpdateStates
+  const updateTimersRef = useRef<Map<string, number>>(new Map())
+  const versionManifestCheckedRef = useRef(false)
 
   const [nowTick, setNowTick] = useState<number>(() => Date.now())
   const [refreshing, setRefreshing] = useState(false)
@@ -724,6 +750,186 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setLocalHostPubkeys(Array.from(next))
   }, [])
 
+  const clearHostUpdateTimer = useCallback((hostPk: string) => {
+    const existing = updateTimersRef.current.get(hostPk)
+    if (existing !== undefined) {
+      window.clearTimeout(existing)
+      updateTimersRef.current.delete(hostPk)
+    }
+  }, [])
+
+  const clearHostUpdateState = useCallback(
+    (hostPk: string) => {
+      const pk = hostPk.trim().toLowerCase()
+      clearHostUpdateTimer(pk)
+      if (!hostUpdateStatesRef.current[pk]) return
+      setHostUpdateStates((prev) => {
+        if (!prev[pk]) return prev
+        const next = { ...prev }
+        delete next[pk]
+        hostUpdateStatesRef.current = next
+        return next
+      })
+    },
+    [clearHostUpdateTimer]
+  )
+
+  const clearHostUpdateError = useCallback(
+    (hostPubkey: string) => {
+      if (!isHex64(hostPubkey)) return
+      clearHostUpdateState(hostPubkey)
+    },
+    [clearHostUpdateState]
+  )
+
+  const armHostUpdateTimeout = useCallback(
+    (hostPk: string, requestId: string, targetVersion: string) => {
+      clearHostUpdateTimer(hostPk)
+      const timerId = window.setTimeout(() => {
+        updateTimersRef.current.delete(hostPk)
+        const cur = hostUpdateStatesRef.current[hostPk]
+        if (!cur || cur.requestId !== requestId) return
+        if (cur.phase === 'error' || cur.phase === 'up-to-date' || cur.phase === 'idle') return
+        const timedOut: AggregateHostUpdateState = {
+          requestId,
+          phase: 'error',
+          targetVersion,
+          message: 'Timed out waiting for host update to finish. Retry or run manually.',
+          updatedAt: Date.now(),
+        }
+        setHostUpdateStates((prev) => {
+          const next = { ...prev, [hostPk]: timedOut }
+          hostUpdateStatesRef.current = next
+          return next
+        })
+      }, HOST_UPDATE_TIMEOUT_MS)
+      updateTimersRef.current.set(hostPk, timerId)
+    },
+    [clearHostUpdateTimer]
+  )
+
+  const getManualUpdateCommand = useCallback(
+    (os: AggregateOs): string => buildManualUpdateCommand(os),
+    []
+  )
+
+  const updateHost = useCallback(
+    async (
+      hostPubkey: string
+    ): Promise<{
+      ok: boolean
+      mode: 'remote' | 'manual'
+      manualCommand?: string
+      error?: string
+    }> => {
+      if (!isHex64(hostPubkey)) {
+        return { ok: false, mode: 'remote', error: 'Invalid host public key.' }
+      }
+      const pk = hostPubkey.trim().toLowerCase()
+      const record = authorizedRecordsRef.current.find((r) => r.hostPubkey === pk)
+      const live = livePresenceRef.current[pk]
+      const os: AggregateOs = live?.os && live.os !== 'unknown' ? live.os : (record?.os ?? 'unknown')
+      const capabilities =
+        live && live.capabilities.length > 0 ? live.capabilities : (record?.capabilities ?? [])
+      const supportsRemote = capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY)
+      if (!supportsRemote) {
+        return {
+          ok: false,
+          mode: 'manual',
+          manualCommand: buildManualUpdateCommand(os),
+        }
+      }
+
+      const online = Boolean(live && Date.now() - live.lastSeenAt <= AGGREGATE_PRESENCE_TTL_MS)
+      if (!online) {
+        const msg = 'Computer is offline. Wake it up before sending a remote update.'
+        pushToastRef.current?.('warning', 'Computer offline', msg)
+        return { ok: false, mode: 'remote', error: msg }
+      }
+
+      const existing = hostUpdateStatesRef.current[pk]
+      if (
+        existing &&
+        (existing.phase === 'requested' ||
+          existing.phase === 'checking' ||
+          existing.phase === 'downloading' ||
+          existing.phase === 'building' ||
+          existing.phase === 'installing' ||
+          existing.phase === 'restarting')
+      ) {
+        return { ok: true, mode: 'remote' }
+      }
+
+      const requestId = generateSessionId()
+      const targetVersion = latestHostVersionRef.current
+      const initialState: AggregateHostUpdateState = {
+        requestId,
+        phase: 'requested',
+        targetVersion,
+        message: 'Sending encrypted update command…',
+        updatedAt: Date.now(),
+      }
+      setHostUpdateStates((prev) => {
+        const next = { ...prev, [pk]: initialState }
+        hostUpdateStatesRef.current = next
+        return next
+      })
+      armHostUpdateTimeout(pk, requestId, targetVersion)
+
+      const sent = await signAndPublishSignal(pk, {
+        v: 1,
+        type: 'update-host',
+        requestId,
+        targetVersion,
+        ts: Date.now(),
+      })
+      if (!sent) {
+        clearHostUpdateTimer(pk)
+        const errMsg = 'Failed to send encrypted update command to Nostr relays.'
+        const failedState: AggregateHostUpdateState = {
+          requestId,
+          phase: 'error',
+          targetVersion,
+          message: errMsg,
+          updatedAt: Date.now(),
+        }
+        setHostUpdateStates((prev) => {
+          const next = { ...prev, [pk]: failedState }
+          hostUpdateStatesRef.current = next
+          return next
+        })
+        pushToastRef.current?.('error', 'Update command failed', errMsg)
+        return { ok: false, mode: 'remote', error: errMsg }
+      }
+
+      return { ok: true, mode: 'remote' }
+    },
+    [armHostUpdateTimeout, clearHostUpdateTimer, signAndPublishSignal]
+  )
+
+  const updateAllOutdatedHosts = useCallback(async (): Promise<void> => {
+    const nowMs = Date.now()
+    const targetVersion = latestHostVersionRef.current
+    const eligible: string[] = []
+    for (const rec of authorizedRecordsRef.current) {
+      const live = livePresenceRef.current[rec.hostPubkey]
+      const online = Boolean(live && nowMs - live.lastSeenAt <= AGGREGATE_PRESENCE_TTL_MS)
+      if (!online) continue
+      const version = live?.version || rec.version
+      const capabilities =
+        live && live.capabilities.length > 0 ? live.capabilities : rec.capabilities
+      if (
+        version &&
+        isNewerHostVersion(version, targetVersion) &&
+        capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY)
+      ) {
+        eligible.push(rec.hostPubkey)
+      }
+    }
+    if (eligible.length === 0) return
+    await Promise.all(eligible.map((pk) => updateHost(pk)))
+  }, [updateHost])
+
   const removeHost = useCallback(
     async (hostPubkey: string): Promise<void> => {
       const pk = hostPubkey.trim().toLowerCase()
@@ -739,6 +945,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       if (localHostPubkeysRef.current.has(pk)) {
         setHostIsLocalMachine(pk, false)
       }
+      clearHostUpdateState(pk)
       setLivePresenceByPk((prev) => {
         if (!prev[pk]) return prev
         const copy = { ...prev }
@@ -754,7 +961,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           : 'Dismissed pending host announcement.'
       )
     },
-    [persistAndSyncAuthorizedHosts, setHostIsLocalMachine, teardownRtc]
+    [clearHostUpdateState, persistAndSyncAuthorizedHosts, setHostIsLocalMachine, teardownRtc]
   )
 
   const refreshHosts = useCallback(() => {
@@ -1347,6 +1554,83 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           setAuthorizedRecords(updated)
           saveCachedAuthorizedHosts(myPubkeyRef.current, updated)
         }
+
+        // Detect completed remote self-update once the host reconnects with the new version
+        const pendingUpdate = hostUpdateStatesRef.current[senderPubkey]
+        if (
+          pendingUpdate &&
+          payload.version &&
+          !isNewerHostVersion(payload.version, latestHostVersionRef.current)
+        ) {
+          clearHostUpdateState(senderPubkey)
+          const hostName =
+            existingAuth?.customLabel || payload.name || existingAuth?.name || 'Computer'
+          pushToastRef.current?.(
+            'success',
+            `${hostName} updated to v${payload.version}`,
+            'Aggregate Host restarted and is ready.'
+          )
+        }
+        return
+      }
+
+      if (payload.type === 'update-status') {
+        const existingAuth = authorizedRecordsRef.current.find(
+          (r) => r.hostPubkey === senderPubkey
+        )
+        if (!existingAuth) return
+        const hostName =
+          existingAuth.customLabel ||
+          livePresenceRef.current[senderPubkey]?.name ||
+          existingAuth.name ||
+          'Computer'
+        const targetVer = payload.targetVersion || latestHostVersionRef.current
+
+        if (payload.phase === 'up-to-date') {
+          clearHostUpdateState(senderPubkey)
+          pushToastRef.current?.(
+            'success',
+            `${hostName} is up to date`,
+            `Running Aggregate Host v${payload.currentVersion}.`
+          )
+          return
+        }
+
+        if (payload.phase === 'error') {
+          clearHostUpdateTimer(senderPubkey)
+          const errState: AggregateHostUpdateState = {
+            requestId: payload.requestId,
+            phase: 'error',
+            targetVersion: targetVer,
+            message: payload.message || 'Remote update failed.',
+            updatedAt: nowMs,
+          }
+          setHostUpdateStates((prev) => {
+            const next = { ...prev, [senderPubkey]: errState }
+            hostUpdateStatesRef.current = next
+            return next
+          })
+          pushToastRef.current?.(
+            'error',
+            `${hostName} update failed`,
+            payload.message || 'Check host logs or run the update command manually.'
+          )
+          return
+        }
+
+        const nextState: AggregateHostUpdateState = {
+          requestId: payload.requestId,
+          phase: payload.phase,
+          targetVersion: targetVer,
+          ...(payload.message ? { message: payload.message } : {}),
+          updatedAt: nowMs,
+        }
+        setHostUpdateStates((prev) => {
+          const next = { ...prev, [senderPubkey]: nextState }
+          hostUpdateStatesRef.current = next
+          return next
+        })
+        armHostUpdateTimeout(senderPubkey, payload.requestId, targetVer)
         return
       }
 
@@ -1484,7 +1768,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       }
     },
     [
+      armHostUpdateTimeout,
       authorizeHostInternal,
+      clearHostUpdateState,
+      clearHostUpdateTimer,
       scheduleInitialKeyframeNudges,
       sendEncryptedMessage,
       setHostIsLocalMachine,
@@ -1646,6 +1933,12 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setActiveSession(null)
     pairingSessionRef.current = null
     setPairingSession(null)
+    for (const timerId of updateTimersRef.current.values()) {
+      window.clearTimeout(timerId)
+    }
+    updateTimersRef.current.clear()
+    hostUpdateStatesRef.current = {}
+    setHostUpdateStates({})
     seenSignalIdsRef.current.clear()
     remoteSyncUpdatedAtRef.current = 0
     const loaded = loadCachedAuthorizedHosts(myPubkey)
@@ -1795,6 +2088,44 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     }
   }, [active, myPubkey, relays, relayPool, identityManager, refreshHosts, signAndPublishSignal])
 
+  // Gentle once-per-session fetch of aggregate/version.json to detect newly deployed host versions
+  useEffect(() => {
+    if (versionManifestCheckedRef.current || !shouldListenPresence) return
+    let cancelled = false
+    let settled = false
+    versionManifestCheckedRef.current = true
+    const baseUrl =
+      typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
+        ? import.meta.env.BASE_URL
+        : '/'
+    const manifestUrl = `${baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`}aggregate/version.json`
+    void fetch(manifestUrl, { cache: 'no-cache' })
+      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
+      .then((data) => {
+        settled = true
+        if (cancelled || !data || typeof data !== 'object') return
+        const rec = data as Record<string, unknown>
+        if (
+          typeof rec.version === 'string' &&
+          isNewerHostVersion(latestHostVersionRef.current, rec.version)
+        ) {
+          const nextVer = rec.version.trim()
+          latestHostVersionRef.current = nextVer
+          setLatestHostVersion(nextVer)
+        }
+      })
+      .catch(() => {
+        settled = true
+        // Offline or manifest unavailable — built-in LATEST_AGGREGATE_HOST_VERSION remains active
+      })
+    return () => {
+      cancelled = true
+      if (!settled) {
+        versionManifestCheckedRef.current = false
+      }
+    }
+  }, [shouldListenPresence])
+
   // Panic wipe / full reset
   const resetAll = useCallback(() => {
     teardownRtc(true, 'Panic wipe')
@@ -1802,6 +2133,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       window.clearTimeout(refreshTimerRef.current)
       refreshTimerRef.current = null
     }
+    for (const timerId of updateTimersRef.current.values()) {
+      window.clearTimeout(timerId)
+    }
+    updateTimersRef.current.clear()
     syncSubCancelRef.current?.()
     syncSubCancelRef.current = null
     seenSignalIdsRef.current.clear()
@@ -1811,6 +2146,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     authorizedRecordsRef.current = []
     localHostPubkeysRef.current = new Set()
     livePresenceRef.current = {}
+    hostUpdateStatesRef.current = {}
     pairingSessionRef.current = null
     activeSessionRef.current = null
     setActive(false)
@@ -1818,17 +2154,23 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setAuthorizedRecords([])
     setLocalHostPubkeys([])
     setLivePresenceByPk({})
+    setHostUpdateStates({})
     setPairingSession(null)
     setActiveSession(null)
   }, [teardownRtc])
 
   // Unmount cleanup
   useEffect(() => {
+    const timers = updateTimersRef.current
     return () => {
       teardownRtc(false)
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current)
       }
+      for (const timerId of timers.values()) {
+        window.clearTimeout(timerId)
+      }
+      timers.clear()
       syncSubCancelRef.current?.()
     }
   }, [teardownRtc])
@@ -1839,14 +2181,23 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         rec,
         livePresenceByPk[rec.hostPubkey],
         nowTick,
-        localHostPubkeysSet.has(rec.hostPubkey)
+        localHostPubkeysSet.has(rec.hostPubkey),
+        latestHostVersion,
+        hostUpdateStates[rec.hostPubkey] ?? null
       )
     )
     return list.sort((a, b) => {
       if (a.online !== b.online) return a.online ? -1 : 1
       return a.addedAt - b.addedAt
     })
-  }, [authorizedRecords, livePresenceByPk, nowTick, localHostPubkeysSet])
+  }, [
+    authorizedRecords,
+    livePresenceByPk,
+    nowTick,
+    localHostPubkeysSet,
+    latestHostVersion,
+    hostUpdateStates,
+  ])
 
   const pendingHosts = useMemo<AggregateHostDevice[]>(() => {
     const authSet = new Set(authorizedRecords.map((r) => r.hostPubkey))
@@ -1868,15 +2219,32 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         busy: live.busy,
         authorized: false,
         isLocalMachine: localHostPubkeysSet.has(live.hostPubkey),
+        updateAvailable: Boolean(
+          live.version && isNewerHostVersion(live.version, latestHostVersion)
+        ),
+        supportsRemoteUpdate: live.capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
+        updateState: hostUpdateStates[live.hostPubkey] ?? null,
         lastSeenAt: live.lastSeenAt,
         addedAt: live.lastSeenAt,
       })
     }
     return out.sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-  }, [authorizedRecords, livePresenceByPk, nowTick, localHostPubkeysSet])
+  }, [
+    authorizedRecords,
+    livePresenceByPk,
+    nowTick,
+    localHostPubkeysSet,
+    latestHostVersion,
+    hostUpdateStates,
+  ])
 
   const onlineAuthorizedCount = useMemo(
     () => hosts.reduce((acc, h) => acc + (h.online ? 1 : 0), 0),
+    [hosts]
+  )
+
+  const outdatedHostCount = useMemo(
+    () => hosts.reduce((acc, h) => acc + (h.updateAvailable ? 1 : 0), 0),
     [hosts]
   )
 
@@ -1890,6 +2258,8 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       hosts,
       pendingHosts,
       onlineAuthorizedCount,
+      latestHostVersion,
+      outdatedHostCount,
       activeSession,
       pairingSession,
       refreshing,
@@ -1901,6 +2271,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       renameHost,
       removeHost,
       setHostIsLocalMachine,
+      updateHost,
+      updateAllOutdatedHosts,
+      clearHostUpdateError,
+      getManualUpdateCommand,
       connectToHost,
       disconnectSession,
       selectDisplay,
@@ -1924,6 +2298,8 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       hosts,
       pendingHosts,
       onlineAuthorizedCount,
+      latestHostVersion,
+      outdatedHostCount,
       activeSession,
       pairingSession,
       refreshing,
@@ -1935,6 +2311,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       renameHost,
       removeHost,
       setHostIsLocalMachine,
+      updateHost,
+      updateAllOutdatedHosts,
+      clearHostUpdateError,
+      getManualUpdateCommand,
       connectToHost,
       disconnectSession,
       selectDisplay,

@@ -3,11 +3,18 @@ import { nip44, verifyEvent, type Event as NostrEvent, type EventTemplate } from
 import type {
   AggregateComboName,
   AggregateDisplayInfo,
+  AggregateHostUpdatePhase,
   AggregateInstallCommands,
   AggregateOs,
   AggregateQualityPreset,
 } from '../types/aggregate.ts'
 import { bytesToHex, encodeNpubSafe, type SigningKeyMaterial } from './identity.ts'
+
+/** Latest aggregate-host daemon version bundled with this client */
+export const LATEST_AGGREGATE_HOST_VERSION = '0.2.0'
+
+/** Capability advertised by aggregate-host v0.2.0+ when encrypted remote self-update is supported */
+export const AGGREGATE_REMOTE_UPDATE_CAPABILITY = 'remote-update'
 
 /** Ephemeral Nostr event kind for Aggregate remote-desktop signaling */
 export const KIND_AGGREGATE_SIGNAL = 25058
@@ -132,6 +139,27 @@ export interface AggregateDisconnectPayload {
   ts: number
 }
 
+export interface AggregateUpdateHostSignal {
+  v: 1
+  type: 'update-host'
+  requestId: string
+  targetVersion: string
+  ts: number
+}
+
+export type AggregateWireUpdatePhase = Exclude<AggregateHostUpdatePhase, 'idle' | 'requested'>
+
+export interface AggregateUpdateStatusSignal {
+  v: 1
+  type: 'update-status'
+  requestId: string
+  phase: AggregateWireUpdatePhase
+  currentVersion: string
+  targetVersion?: string
+  message?: string
+  ts: number
+}
+
 export type AggregateSignalPayload =
   | AggregatePresencePayload
   | AggregatePingHostsPayload
@@ -139,6 +167,8 @@ export type AggregateSignalPayload =
   | AggregateConnectAnswerPayload
   | AggregateIcePayload
   | AggregateDisconnectPayload
+  | AggregateUpdateHostSignal
+  | AggregateUpdateStatusSignal
 
 export type AggregateControlMessage =
   | { t: 'mm'; x: number; y: number }
@@ -772,9 +802,127 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
         ts,
       }
     }
+    case 'update-host': {
+      if (typeof r.requestId !== 'string' || typeof r.targetVersion !== 'string') return null
+      const requestId = r.requestId.trim().slice(0, 96)
+      const targetVersion = r.targetVersion.trim().slice(0, 32)
+      if (!requestId || !targetVersion) return null
+      return {
+        v: 1,
+        type: 'update-host',
+        requestId,
+        targetVersion,
+        ts,
+      }
+    }
+    case 'update-status': {
+      if (
+        typeof r.requestId !== 'string' ||
+        typeof r.phase !== 'string' ||
+        typeof r.currentVersion !== 'string'
+      ) {
+        return null
+      }
+      const requestId = r.requestId.trim().slice(0, 96)
+      const currentVersion = r.currentVersion.trim().slice(0, 32)
+      if (!requestId || !currentVersion) return null
+      const phase = parseWireUpdatePhase(r.phase)
+      if (!phase) return null
+      const targetVersion =
+        typeof r.targetVersion === 'string' && r.targetVersion.trim()
+          ? r.targetVersion.trim().slice(0, 32)
+          : undefined
+      const message =
+        typeof r.message === 'string' && r.message.trim()
+          ? r.message.trim().slice(0, 240)
+          : undefined
+      return {
+        v: 1,
+        type: 'update-status',
+        requestId,
+        phase,
+        currentVersion,
+        ...(targetVersion ? { targetVersion } : {}),
+        ...(message ? { message } : {}),
+        ts,
+      }
+    }
     default:
       return null
   }
+}
+
+function parseWireUpdatePhase(raw: string): AggregateWireUpdatePhase | null {
+  switch (raw) {
+    case 'checking':
+    case 'downloading':
+    case 'building':
+    case 'installing':
+    case 'restarting':
+    case 'up-to-date':
+    case 'error':
+      return raw
+    default:
+      return null
+  }
+}
+
+interface ParsedSemver {
+  major: number
+  minor: number
+  patch: number
+  prerelease: string
+}
+
+function parseSemver(raw: string | undefined | null): ParsedSemver | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().replace(/^v/i, '').split('+')[0] ?? ''
+  if (!clean) return null
+  const dashIdx = clean.indexOf('-')
+  const core = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean
+  const prerelease = dashIdx >= 0 ? clean.slice(dashIdx + 1) : ''
+  const parts = core.split('.')
+  if (parts.length < 2 || parts.length > 3) return null
+  const major = Number.parseInt(parts[0] ?? '', 10)
+  const minor = Number.parseInt(parts[1] ?? '', 10)
+  const patch = parts.length === 3 ? Number.parseInt(parts[2] ?? '', 10) : 0
+  if (
+    !/^\d+$/.test(parts[0] ?? '') ||
+    !/^\d+$/.test(parts[1] ?? '') ||
+    (parts.length === 3 && !/^\d+$/.test(parts[2] ?? '')) ||
+    !Number.isFinite(major) ||
+    !Number.isFinite(minor) ||
+    !Number.isFinite(patch)
+  ) {
+    return null
+  }
+  return { major, minor, patch, prerelease }
+}
+
+/**
+ * Compares two semver strings (`a` vs `b`). Returns `< 0` if `a < b`, `0` if equal, `> 0` if `a > b`.
+ */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (!pa && !pb) return 0
+  if (!pa) return -1
+  if (!pb) return 1
+  if (pa.major !== pb.major) return pa.major - pb.major
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch
+  if (pa.prerelease === pb.prerelease) return 0
+  if (!pa.prerelease) return 1
+  if (!pb.prerelease) return -1
+  return pa.prerelease.localeCompare(pb.prerelease)
+}
+
+/**
+ * Returns `true` when `latest` is a strictly newer valid semver than `current`.
+ */
+export function isNewerHostVersion(current: string | undefined, latest: string): boolean {
+  if (!parseSemver(current) || !parseSemver(latest)) return false
+  return compareSemver(current as string, latest) < 0
 }
 
 export async function buildAggregateSignalTemplate(params: {
@@ -1151,4 +1299,15 @@ export function buildInstallCommands(params: {
     scriptContent,
     sourceBuildCmd,
   }
+}
+
+/**
+ * Generates a safe one-line upgrade command for legacy v0.1.0 hosts (or manual recovery)
+ * that preserves existing config.toml and host keys while upgrading and restarting the service.
+ */
+export function buildManualUpdateCommand(os: AggregateOs): string {
+  if (os === 'windows') {
+    return 'cargo install --git https://github.com/hinsley/Agnostr --locked --force aggregate-host; aggregate-host install-service; aggregate-host restart-service'
+  }
+  return 'cargo install --git https://github.com/hinsley/Agnostr --locked --force aggregate-host && aggregate-host install-service && aggregate-host restart-service'
 }

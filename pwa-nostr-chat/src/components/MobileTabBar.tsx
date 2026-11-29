@@ -24,6 +24,7 @@ export interface MobileTabBarProps {
   serverMentions?: number
   mailUnread?: number
   aggregateOnline?: number
+  aggregateUpdates?: number
   settingsActive?: boolean
   onSelectAgora: () => void
   onSelectTab: (tab: ListTab) => void
@@ -49,6 +50,7 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   serverMentions = 0,
   mailUnread = 0,
   aggregateOnline = 0,
+  aggregateUpdates = 0,
   settingsActive = false,
   onSelectAgora,
   onSelectTab,
@@ -273,19 +275,30 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
           onClick={onSelectAggregate}
           aria-current={isAggregateActive ? 'page' : undefined}
           aria-label={
-            aggregateOnline > 0 ? `Aggregate (${aggregateOnline} online)` : 'Aggregate'
+            aggregateUpdates > 0
+              ? `Aggregate (${aggregateUpdates} host update${aggregateUpdates === 1 ? '' : 's'} ready)`
+              : aggregateOnline > 0
+                ? `Aggregate (${aggregateOnline} online)`
+                : 'Aggregate'
           }
         >
           <span className="ag-mtab-icon-wrap">
             <Monitor size={19} strokeWidth={isAggregateActive ? 2.15 : 1.75} />
-            {aggregateOnline > 0 && (
+            {aggregateUpdates > 0 ? (
+              <span
+                className="ag-mtab-badge ping tabular"
+                aria-label={`${aggregateUpdates} host update${aggregateUpdates === 1 ? '' : 's'} ready`}
+              >
+                {formatBadgeCount(aggregateUpdates)}
+              </span>
+            ) : aggregateOnline > 0 ? (
               <span
                 className="ag-mtab-badge unread tabular"
                 aria-label={`${aggregateOnline} computers online`}
               >
                 {formatBadgeCount(aggregateOnline)}
               </span>
-            )}
+            ) : null}
           </span>
           <span className="ag-mtab-label">Aggregate</span>
         </button>

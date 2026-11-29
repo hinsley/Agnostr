@@ -37,6 +37,8 @@ import type { AgnostrEngine } from '../types/protocol.ts'
 import type {
   AggregateComboName,
   AggregateHostDevice,
+  AggregateHostUpdatePhase,
+  AggregateHostUpdateState,
   AggregateOs,
   AggregateQualityPreset,
 } from '../types/aggregate.ts'
@@ -192,6 +194,41 @@ function keyCodeForSingleChar(ch: string): string {
   if (ch >= '0' && ch <= '9') return `Digit${ch}`
   if (ch === ' ') return 'Space'
   return ''
+}
+
+function isActiveUpdatePhase(phase: AggregateHostUpdatePhase | undefined): boolean {
+  return (
+    phase === 'requested' ||
+    phase === 'checking' ||
+    phase === 'downloading' ||
+    phase === 'building' ||
+    phase === 'installing' ||
+    phase === 'restarting'
+  )
+}
+
+function formatUpdatePhaseLabel(state: AggregateHostUpdateState): string {
+  if (state.message && state.message.trim()) return state.message.trim()
+  switch (state.phase) {
+    case 'requested':
+      return 'Sending update command…'
+    case 'checking':
+      return 'Checking for update…'
+    case 'downloading':
+      return 'Downloading release…'
+    case 'building':
+      return 'Building update…'
+    case 'installing':
+      return 'Installing service…'
+    case 'restarting':
+      return 'Restarting daemon…'
+    case 'up-to-date':
+      return 'Already up to date'
+    case 'error':
+      return 'Update failed'
+    default:
+      return 'Updating…'
+  }
 }
 
 /* ==========================================================================
@@ -2401,11 +2438,27 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   const [renameDraft, setRenameDraft] = useState('')
   const [confirmRemovePk, setConfirmRemovePk] = useState<string | null>(null)
   const [copiedNpubPk, setCopiedNpubPk] = useState<string | null>(null)
+  const [manualUpgradeHost, setManualUpgradeHost] = useState<AggregateHostDevice | null>(null)
+  const [copiedManualUpgrade, setCopiedManualUpgrade] = useState(false)
 
   const isTouchClient = useMemo(
     () => isMobileViewport || detectCoarsePointer(),
     [isMobileViewport]
   )
+
+  useBackHandler(Boolean(manualUpgradeHost), () => setManualUpgradeHost(null))
+
+  useEffect(() => {
+    if (!manualUpgradeHost) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setManualUpgradeHost(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [manualUpgradeHost])
 
   // Activate Aggregate signaling & presence discovery on workspace mount
   useEffect(() => {
@@ -2418,6 +2471,65 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
       return (b.lastSeenAt || b.addedAt) - (a.lastSeenAt || a.addedAt)
     })
   }, [aggregate.hosts])
+
+  const outdatedHosts = useMemo(
+    () => sortedHosts.filter((h) => h.updateAvailable),
+    [sortedHosts]
+  )
+  const remoteUpdatableOnlineHosts = useMemo(
+    () => outdatedHosts.filter((h) => h.online && h.supportsRemoteUpdate),
+    [outdatedHosts]
+  )
+  const legacyOutdatedHosts = useMemo(
+    () => outdatedHosts.filter((h) => !h.supportsRemoteUpdate),
+    [outdatedHosts]
+  )
+  const activeUpdatingHosts = useMemo(
+    () => sortedHosts.filter((h) => isActiveUpdatePhase(h.updateState?.phase)),
+    [sortedHosts]
+  )
+  const anyHostUpdating = activeUpdatingHosts.length > 0
+
+  const handleUpdateHost = async (host: AggregateHostDevice) => {
+    onPlaySound?.('click')
+    if (!host.supportsRemoteUpdate) {
+      setManualUpgradeHost(host)
+      return
+    }
+    const res = await aggregate.updateHost(host.hostPubkey)
+    if (!res.ok && res.mode === 'manual') {
+      setManualUpgradeHost(host)
+    } else if (!res.ok && res.error) {
+      engine.pushToast('error', 'Update failed', res.error)
+    }
+  }
+
+  const handleBannerPrimaryUpdate = async () => {
+    onPlaySound?.('click')
+    if (remoteUpdatableOnlineHosts.length > 0) {
+      await aggregate.updateAllOutdatedHosts()
+      return
+    }
+    if (legacyOutdatedHosts.length > 0) {
+      setManualUpgradeHost(legacyOutdatedHosts[0])
+      return
+    }
+    if (outdatedHosts.length > 0) {
+      setManualUpgradeHost(outdatedHosts[0])
+    }
+  }
+
+  const handleCopyManualUpgrade = async (cmd: string) => {
+    const ok = await copyTextSafe(cmd)
+    if (ok) {
+      onPlaySound?.('click')
+      setCopiedManualUpgrade(true)
+      engine.pushToast('success', 'Upgrade command copied')
+      window.setTimeout(() => setCopiedManualUpgrade(false), 2000)
+    } else {
+      engine.pushToast('error', 'Clipboard copy failed')
+    }
+  }
 
   const handleManualPairSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -2539,6 +2651,83 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
       {/* 2. Scrollable Devices Dashboard */}
       <div className="ag-agg-scroll">
         <div className="ag-agg-container">
+          {/* Aggregate Host Update Notification Banner */}
+          {aggregate.outdatedHostCount > 0 && (
+            <section
+              className="ag-agg-update-banner"
+              role="status"
+              aria-live="polite"
+              aria-label="Aggregate Host update available"
+            >
+              <div className="ag-agg-update-banner-left">
+                <span className="ag-agg-update-banner-icon" aria-hidden="true">
+                  {anyHostUpdating ? (
+                    <RefreshCw size={16} className="ag-spin" />
+                  ) : (
+                    <Download size={16} />
+                  )}
+                </span>
+                <div className="ag-agg-update-banner-copy">
+                  <strong>Aggregate Host v{aggregate.latestHostVersion} available</strong>
+                  <span>
+                    {anyHostUpdating
+                      ? activeUpdatingHosts.length === 1 && activeUpdatingHosts[0].updateState
+                        ? `${activeUpdatingHosts[0].customLabel || activeUpdatingHosts[0].name}: ${formatUpdatePhaseLabel(activeUpdatingHosts[0].updateState)}`
+                        : `Updating ${activeUpdatingHosts.length} computers in the background…`
+                      : remoteUpdatableOnlineHosts.length > 0
+                        ? `${aggregate.outdatedHostCount} ${
+                            aggregate.outdatedHostCount === 1 ? 'computer' : 'computers'
+                          } running an older version — update for faster video startup & automatic remote updates.`
+                        : legacyOutdatedHosts.length > 0
+                          ? `${aggregate.outdatedHostCount} ${
+                              aggregate.outdatedHostCount === 1 ? 'computer' : 'computers'
+                            } running an older version — run a quick 1-time upgrade to enable automatic 1-click remote updates.`
+                          : `${aggregate.outdatedHostCount} offline ${
+                              aggregate.outdatedHostCount === 1 ? 'computer' : 'computers'
+                            } will update automatically once back online.`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="ag-agg-update-banner-actions">
+                <button
+                  type="button"
+                  className="ag-agg-btn primary sm"
+                  disabled={anyHostUpdating && remoteUpdatableOnlineHosts.length > 0}
+                  onClick={() => void handleBannerPrimaryUpdate()}
+                >
+                  {anyHostUpdating && remoteUpdatableOnlineHosts.length > 0 ? (
+                    <RefreshCw size={13} className="ag-spin" aria-hidden="true" />
+                  ) : (
+                    <Download size={13} aria-hidden="true" />
+                  )}
+                  <span>
+                    {anyHostUpdating && remoteUpdatableOnlineHosts.length > 0
+                      ? 'Updating…'
+                      : remoteUpdatableOnlineHosts.length > 1
+                        ? 'Update All'
+                        : remoteUpdatableOnlineHosts.length === 1
+                          ? 'Update'
+                          : `Update to v${aggregate.latestHostVersion}`}
+                  </span>
+                </button>
+                {remoteUpdatableOnlineHosts.length > 0 && legacyOutdatedHosts.length > 0 && (
+                  <button
+                    type="button"
+                    className="ag-agg-btn sm"
+                    onClick={() => {
+                      onPlaySound?.('click')
+                      setManualUpgradeHost(legacyOutdatedHosts[0])
+                    }}
+                  >
+                    <Terminal size={13} aria-hidden="true" />
+                    <span>Upgrade Legacy</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
           {/* Pending Authorization Requests */}
           {aggregate.pendingHosts.length > 0 && (
             <section className="ag-agg-section" aria-label="Pending computer authorization requests">
@@ -2793,7 +2982,61 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                           )}
                         </button>
                         {host.arch && <span className="ag-agg-meta-chip mono">{host.arch}</span>}
+                        {host.updateAvailable ? (
+                          <span className="ag-agg-version-pill mono">
+                            v{host.version || '0.1.0'} → v{aggregate.latestHostVersion}
+                          </span>
+                        ) : host.version ? (
+                          <span className="ag-agg-meta-chip mono">v{host.version}</span>
+                        ) : null}
                       </div>
+
+                      {host.updateState && isActiveUpdatePhase(host.updateState.phase) && (
+                        <div className="ag-agg-update-progress" role="status" aria-live="polite">
+                          <RefreshCw size={13} className="ag-spin" aria-hidden="true" />
+                          <span className="ag-agg-update-progress-text">
+                            {formatUpdatePhaseLabel(host.updateState)}
+                          </span>
+                        </div>
+                      )}
+
+                      {host.updateState?.phase === 'error' && (
+                        <div className="ag-agg-update-progress is-error" role="alert">
+                          <span className="ag-agg-update-progress-text">
+                            {host.updateState.message || 'Remote update failed.'}
+                          </span>
+                          <div className="ag-agg-update-err-actions">
+                            {host.supportsRemoteUpdate && host.online && (
+                              <button
+                                type="button"
+                                className="ag-agg-btn sm"
+                                onClick={() => void handleUpdateHost(host)}
+                              >
+                                Retry
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="ag-agg-btn sm"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                setManualUpgradeHost(host)
+                              }}
+                            >
+                              Manual Command
+                            </button>
+                            <button
+                              type="button"
+                              className="ag-agg-icon-btn"
+                              onClick={() => aggregate.clearHostUpdateError(host.hostPubkey)}
+                              aria-label="Dismiss update error"
+                              title="Dismiss"
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {isConfirmingRemove ? (
                         <div className="ag-agg-remove-confirm">
@@ -2867,6 +3110,36 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                   : 'Offline'}
                             </span>
                           </button>
+                          {host.updateAvailable && (
+                            <button
+                              type="button"
+                              className="ag-agg-btn sm ag-agg-update-btn"
+                              disabled={
+                                isActiveUpdatePhase(host.updateState?.phase) ||
+                                (host.supportsRemoteUpdate && !host.online)
+                              }
+                              title={
+                                host.supportsRemoteUpdate && !host.online
+                                  ? 'Computer must be online to install remotely'
+                                  : host.supportsRemoteUpdate
+                                    ? `Auto-update ${displayName} to v${aggregate.latestHostVersion}`
+                                    : `Show 1-time upgrade command for v${aggregate.latestHostVersion}`
+                              }
+                              onClick={() => void handleUpdateHost(host)}
+                            >
+                              {isActiveUpdatePhase(host.updateState?.phase) ? (
+                                <RefreshCw size={12} className="ag-spin" aria-hidden="true" />
+                              ) : (
+                                <Download size={12} aria-hidden="true" />
+                              )}
+                              <span>
+                                {isActiveUpdatePhase(host.updateState?.phase)
+                                  ? 'Updating…'
+                                  : 'Update'}
+                              </span>
+                            </button>
+                          )}
+
                           {host.isLocalMachine && (
                             <button
                               type="button"
@@ -2952,6 +3225,85 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
         onConnectHost={handleConnect}
         onPlaySound={onPlaySound}
       />
+
+      {/* 1-Time Legacy Upgrade Command Modal (for hosts pre-v0.2.0 or error fallback) */}
+      {manualUpgradeHost &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="ag-agg-modal-backdrop"
+            role="presentation"
+            data-no-swipe="true"
+            onClick={() => setManualUpgradeHost(null)}
+          >
+            <div
+              className="ag-agg-modal ag-agg-upgrade-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Update ${manualUpgradeHost.customLabel || manualUpgradeHost.name} to v${aggregate.latestHostVersion}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <header className="ag-agg-modal-head">
+                <div className="ag-agg-modal-title-wrap">
+                  <span className="ag-agg-modal-icon" aria-hidden="true">
+                    <Download size={17} />
+                  </span>
+                  <div>
+                    <h2 className="ag-agg-modal-title">
+                      Update {manualUpgradeHost.customLabel || manualUpgradeHost.name} to v
+                      {aggregate.latestHostVersion}
+                    </h2>
+                    <p className="ag-agg-modal-sub">
+                      Run this 1-time upgrade command on{' '}
+                      {manualUpgradeHost.customLabel || manualUpgradeHost.name} (
+                      {formatOsLabel(manualUpgradeHost.os)}).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="ag-agg-icon-btn"
+                  onClick={() => setManualUpgradeHost(null)}
+                  aria-label="Close upgrade helper"
+                >
+                  <X size={16} />
+                </button>
+              </header>
+
+              <div className="ag-agg-modal-body">
+                <section className="ag-agg-install-card">
+                  <div className="ag-agg-install-head">
+                    <div className="ag-agg-install-title-row">
+                      <Terminal size={14} aria-hidden="true" />
+                      <h3>1-Command Upgrade ({formatOsLabel(manualUpgradeHost.os)})</h3>
+                    </div>
+                    <button
+                      type="button"
+                      className="ag-agg-btn primary sm"
+                      onClick={() =>
+                        void handleCopyManualUpgrade(
+                          aggregate.getManualUpdateCommand(manualUpgradeHost.os)
+                        )
+                      }
+                    >
+                      {copiedManualUpgrade ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedManualUpgrade ? 'Copied' : 'Copy Command'}</span>
+                    </button>
+                  </div>
+                  <pre className="ag-agg-code mono">
+                    <code>{aggregate.getManualUpdateCommand(manualUpgradeHost.os)}</code>
+                  </pre>
+                </section>
+
+                <p className="ag-agg-upgrade-note">
+                  Once upgraded to <strong>v{aggregate.latestHostVersion}</strong>, all future
+                  Aggregate Host updates auto-install remotely with 1 click right from this tab.
+                </p>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

@@ -5,6 +5,7 @@ mod input;
 mod nostr_signal;
 mod rtc;
 mod service;
+mod updater;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -86,6 +87,13 @@ enum Commands {
 
     /// Print configured host identity, owner pubkey, displays, and service status
     Status,
+
+    /// Download or build the latest verified Aggregate Host release, update the service, and restart
+    Update {
+        /// Optional target version to compare against before updating
+        #[arg(long)]
+        target_version: Option<String>,
+    },
 }
 
 fn current_os_name() -> &'static str {
@@ -114,6 +122,7 @@ fn build_presence_payload(cfg: &HostConfig, busy: bool) -> SignalPayload {
             "input".to_string(),
             "clipboard".to_string(),
             "multi-display".to_string(),
+            "remote-update".to_string(),
         ],
         busy,
         pair_proof,
@@ -243,7 +252,74 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
                             }
                         }
                     }
-                    SignalPayload::Presence { .. } | SignalPayload::ConnectAnswer { .. } => {}
+                    SignalPayload::UpdateHost {
+                        request_id,
+                        target_version,
+                        ..
+                    } => {
+                        info!(
+                            request_id = %request_id,
+                            target_version = %target_version,
+                            "Accepted verified owner remote update-host request"
+                        );
+                        let update_pool = pool.clone();
+                        let update_cfg_path = cfg_path.to_path_buf();
+                        let req_id = request_id.clone();
+                        let tgt_ver = target_version.clone();
+                        tokio::spawn(async move {
+                            let emit_status = |phase: &str, message: Option<String>| {
+                                let status_payload = SignalPayload::UpdateStatus {
+                                    v: 1,
+                                    request_id: req_id.clone(),
+                                    phase: phase.to_string(),
+                                    current_version: VERSION.to_string(),
+                                    target_version: Some(tgt_ver.clone())
+                                        .filter(|s| !s.trim().is_empty()),
+                                    message,
+                                    ts: now_unix_ms(),
+                                };
+                                if let Err(err) = update_pool.publish_payload(&status_payload, vec![]) {
+                                    warn!(error = %err, phase, "Failed to publish update-status event");
+                                }
+                            };
+
+                            let res = updater::perform_self_update(
+                                &update_cfg_path,
+                                Some(&tgt_ver),
+                                true,
+                                |phase, msg| {
+                                    emit_status(phase, Some(msg));
+                                },
+                            )
+                            .await;
+
+                            match res {
+                                Ok(updater::UpdateOutcome::UpToDate { current_version }) => {
+                                    info!(version = %current_version, "Remote update check complete: already up to date");
+                                }
+                                Ok(updater::UpdateOutcome::Updated {
+                                    previous_version,
+                                    installed_version,
+                                    method,
+                                    ..
+                                }) => {
+                                    info!(
+                                        previous = %previous_version,
+                                        installed = ?installed_version,
+                                        method,
+                                        "Remote self-update staged; service restart initiated"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(request_id = %req_id, error = %err, "Remote self-update failed");
+                                    emit_status("error", Some(err.to_string()));
+                                }
+                            }
+                        });
+                    }
+                    SignalPayload::Presence { .. }
+                    | SignalPayload::ConnectAnswer { .. }
+                    | SignalPayload::UpdateStatus { .. } => {}
                 }
             }
         }
@@ -404,6 +480,35 @@ async fn main() -> Result<()> {
                 }
                 Err(_) => {
                     println!("  Status:      Not configured yet (run `aggregate-host setup --owner <npub>`)");
+                }
+            }
+            Ok(())
+        }
+        Commands::Update { target_version } => {
+            let outcome = updater::perform_self_update(
+                &cfg_path,
+                target_version.as_deref(),
+                false,
+                |phase, msg| {
+                    println!("[{phase}] {msg}");
+                },
+            )
+            .await?;
+            match outcome {
+                updater::UpdateOutcome::UpToDate { current_version } => {
+                    println!("Aggregate Host v{current_version} is already up to date.");
+                }
+                updater::UpdateOutcome::Updated {
+                    previous_version,
+                    installed_version,
+                    binary_path,
+                    method,
+                } => {
+                    let next = installed_version.as_deref().unwrap_or("latest");
+                    println!(
+                        "Updated Aggregate Host from v{previous_version} to v{next} via {method} ({}) and restarted the background service.",
+                        binary_path.display()
+                    );
                 }
             }
             Ok(())
