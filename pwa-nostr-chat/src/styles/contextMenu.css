@@ -152,6 +152,24 @@
   color: var(--status-danger);
 }
 
+.ag-ctx-item.is-confirming,
+.ag-ctx-item.danger.is-confirming,
+.ag-ctx-item.is-confirming:hover:not(:disabled),
+.ag-ctx-item.is-confirming:focus-visible:not(:disabled),
+.ag-ctx-item.is-confirming.is-focused:not(:disabled),
+.ag-ctx-item.danger.is-confirming:hover:not(:disabled),
+.ag-ctx-item.danger.is-confirming:focus-visible:not(:disabled),
+.ag-ctx-item.danger.is-confirming.is-focused:not(:disabled) {
+  background: var(--status-danger);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.ag-ctx-item.is-confirming .ag-ctx-item-icon,
+.ag-ctx-item.danger.is-confirming .ag-ctx-item-icon {
+  color: #ffffff;
+}
+
 .ag-ctx-item-icon {
   flex: 0 0 auto;
   width: 15px;
@@ -182,11 +200,72 @@
   margin-left: 8px;
 }
 
+.ag-ctx-item-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+[data-theme='daylight'] .ag-ctx-item-dot {
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.18);
+}
+
+.ag-ctx-item-check {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  margin-left: 6px;
+}
+
+.ag-ctx-item.is-checked {
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  font-weight: 600;
+}
+
+.ag-ctx-item.is-expanded {
+  background: var(--bg-hover);
+}
+
+.ag-ctx-item-chevron {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  margin-left: 6px;
+}
+
+.ag-ctx-submenu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 12px;
+  padding: 3px 0 3px 6px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.ag-ctx-subitem {
+  min-height: 30px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  gap: 8px;
+}
+
 @media (max-width: 867px) {
   .ag-ctx-item {
     min-height: 40px;
     padding: 8px 10px;
     font-size: 14px;
+  }
+
+  .ag-ctx-subitem {
+    min-height: 36px;
+    padding: 7px 9px;
+    font-size: 13.5px;
   }
 
   .ag-ctx-react-btn {

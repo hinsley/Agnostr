@@ -16,12 +16,14 @@ import {
   Pin,
   Search,
   ShieldCheck,
+  Sparkles,
   Users,
   Zap,
 } from 'lucide-react'
 import type { AgnostrEngine, PulseRoom } from '../types/protocol'
 import { makeGameScopeKey } from '../types/games'
 import type { ZapTarget } from '../types/wallet'
+import type { ServerSettingsTab } from './ServerSettingsModal'
 import {
   formatBitchatChannelLabel,
   getChannelBodyName,
@@ -85,6 +87,7 @@ export interface ChannelHeaderProps {
   onToggleSidebar: () => void
   onToggleUserList?: () => void
   onOpenRoomInfo: () => void
+  onOpenServerSettings?: (serverId: string, initialTab?: ServerSettingsTab) => void
   onOpenTrustedSettings: () => void
   onToggleSearch: () => void
   onExpandRadar: () => void
@@ -109,6 +112,7 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
   onToggleSidebar,
   onToggleUserList,
   onOpenRoomInfo,
+  onOpenServerSettings,
   onOpenTrustedSettings,
   onToggleSearch,
   onExpandRadar,
@@ -194,6 +198,28 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
     !isDm && !isServer && !inThisGeoCall && geoCallCount >= engine.calls.maxParticipants
   const isDisconnected = engine.connectedRelayCount === 0
   const isBitchatChannel = !isDm && !isServer
+  const isActiveServerFounder = Boolean(
+    activeServer &&
+      (!activeServer.founderPubkey ||
+        activeServer.founderPubkey.toLowerCase() === engine.identity.masterPubkey.toLowerCase() ||
+        activeServer.founderPubkey.toLowerCase() === engine.identity.activePubkey.toLowerCase() ||
+        engine.servers.myRole === 'founder')
+  )
+  const showLegacyV1UpgradePill = Boolean(
+    isServer &&
+      activeServer &&
+      onOpenServerSettings &&
+      activeServer.kind === 'virtual' &&
+      activeServer.encrypted &&
+      activeServer.protocolVersion !== 2 &&
+      isActiveServerFounder
+  )
+  const showV2E2eePill = Boolean(
+    isServer &&
+      activeServer &&
+      onOpenServerSettings &&
+      activeServer.protocolVersion === 2
+  )
 
   const gameScopeKey =
     isDm && dmThread
@@ -767,6 +793,34 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {/* Legacy v1 -> v2 Upgrade Pill (Founders) & v2 E2EE Settings Pill */}
+          {showLegacyV1UpgradePill && activeServer && onOpenServerSettings && (
+            <button
+              type="button"
+              className="ag-header-upgrade-v2-btn"
+              onClick={() => onOpenServerSettings(activeServer.id, 'overview')}
+              title="Upgrade this legacy encrypted group to Agnostr v2 E2EE (epoch autorotation, custom roles & revocable invites)"
+              aria-label="Upgrade to v2"
+            >
+              <Sparkles size={12} aria-hidden="true" />
+              <span className="ag-hide-xs">Upgrade to </span>
+              <span>v2</span>
+            </button>
+          )}
+
+          {showV2E2eePill && activeServer && onOpenServerSettings && (
+            <button
+              type="button"
+              className="ag-header-v2-pill ag-hide-xs"
+              onClick={() => onOpenServerSettings(activeServer.id, 'overview')}
+              title="Open Group Settings & Roles"
+              aria-label="Open Group Settings & Roles"
+            >
+              <Lock size={11} aria-hidden="true" />
+              <span>v2 E2EE</span>
+            </button>
           )}
 
           {/* Subtle Trusted Only Pill — shown ONLY when strict mode is enabled */}

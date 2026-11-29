@@ -2988,6 +2988,7 @@ export function App() {
                     onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
                     onToggleUserList={handleToggleUserList}
                     onOpenRoomInfo={handleOpenRoomInfo}
+                    onOpenServerSettings={handleOpenServerSettings}
                     onOpenTrustedSettings={() => handleOpenSettings('privacy')}
                     onToggleSearch={() => {
                       setSearchOpen((v) => {

@@ -5,10 +5,12 @@ import {
   Mail,
   MessageCircle,
   Search,
+  Shield,
   ShieldCheck,
   ShieldOff,
   StickyNote,
   User,
+  UserMinus,
   Users,
   VolumeX,
   X,
@@ -54,6 +56,7 @@ interface NormalizedUserItem {
   isBlocked: boolean
   isTrusted: boolean
   isFounder?: boolean
+  roleId?: string
   roleBadge?: string
   roleColor?: string
   roleRank?: number
@@ -225,6 +228,7 @@ export function UserListPane({
           isBlocked,
           isTrusted,
           isFounder: m.isFounder,
+          roleId: m.roleId,
           roleBadge,
           roleColor: m.roleColor,
           roleRank: m.roleRank,
@@ -574,16 +578,51 @@ export function UserListPane({
       if (
         activeView.type === 'server' &&
         activeServer &&
+        !item.isFounder &&
         !servers.members.some((member) => member.pubkey.toLowerCase() === item.pubkey && member.isFounder)
       ) {
         const isV2 = activeServer.protocolVersion === 2
         const targetRank = item.roleRank ?? 100
         const outranks = !isV2 || servers.myRoleRank > targetRank
+        let addedModDivider = false
+        const markModDivider = () => {
+          if (addedModDivider) return false
+          addedModDivider = true
+          return items.length > 0
+        }
+
+        if (isV2 && activeServer.v2State && outranks && servers.myPermissions.manageRoles) {
+          const assignableRoles = activeServer.v2State.roles
+            .filter((role) => role.rank < servers.myRoleRank && role.id !== 'founder')
+            .slice()
+            .sort((a, b) => b.rank - a.rank)
+          if (assignableRoles.length > 0) {
+            const currentRoleId = item.roleId ?? 'member'
+            items.push({
+              id: 'set-role',
+              label: 'Set Role',
+              icon: <Shield size={14} />,
+              dividerBefore: markModDivider(),
+              children: assignableRoles.map((role) => ({
+                id: `set-role-${role.id}`,
+                label: role.name,
+                colorDot: role.color,
+                checked: currentRoleId === role.id,
+                onSelect: () => {
+                  onPlaySound?.('click')
+                  void servers.assignMemberRole(activeServer.id, item.pubkey, role.id)
+                },
+              })),
+            })
+          }
+        }
+
         if (isV2 && outranks && servers.myPermissions.muteMembers) {
           items.push({
             id: item.isMuted ? 'unmute-member' : 'mute-member',
             label: item.isMuted ? 'Unmute in Group' : 'Mute in Group (24h)',
             icon: <VolumeX size={14} />,
+            dividerBefore: markModDivider(),
             onSelect: () => {
               onPlaySound?.('click')
               if (item.isMuted) {
@@ -594,12 +633,28 @@ export function UserListPane({
             },
           })
         }
+
+        if (isV2 && outranks && servers.myPermissions.kickBan) {
+          items.push({
+            id: 'kick',
+            label: 'Kick from Group',
+            icon: <UserMinus size={14} />,
+            danger: true,
+            dividerBefore: markModDivider(),
+            onSelect: () => {
+              onPlaySound?.('click')
+              void servers.kickMember(activeServer.id, item.pubkey)
+            },
+          })
+        }
+
         if ((isV2 ? servers.myPermissions.kickBan && outranks : servers.canModerate)) {
           items.push({
             id: 'ban',
             label: 'Ban from Group',
             icon: <Ban size={14} />,
             danger: true,
+            dividerBefore: markModDivider(),
             onSelect: () => {
               onPlaySound?.('click')
               void servers.banMember(activeServer.id, item.pubkey)

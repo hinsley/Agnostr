@@ -21,12 +21,15 @@ import {
   Phone,
   Plus,
   RefreshCw,
+  Shield,
   ShieldCheck,
   ShieldOff,
   Smile,
   Trash2,
   User,
+  UserMinus,
   Video,
+  VolumeX,
   Waves,
   Zap,
 } from 'lucide-react'
@@ -119,6 +122,19 @@ function formatReplyAuthorLabel(nickname?: string, pubkey?: string): string {
   return 'Reply'
 }
 
+export interface MessageV2MemberModeration {
+  roles: Array<{ id: string; name: string; color: string; rank: number }>
+  currentRoleId?: string
+  isMuted?: boolean
+  canManageRoles: boolean
+  canMute: boolean
+  canKickBan: boolean
+  onAssignRole: (roleId: string) => void
+  onToggleMute: () => void
+  onKick: () => void
+  onBan: () => void
+}
+
 export interface MessageItemProps {
   message: GeoMessage
   grouped: boolean
@@ -163,6 +179,7 @@ export interface MessageItemProps {
   canEdit?: boolean
   onEditMessage?: (message: GeoMessage, nextContent: string) => Promise<boolean> | boolean | void
   roleBadge?: { id: string; name: string; color: string }
+  v2MemberModeration?: MessageV2MemberModeration
   editedAt?: number
   editedByModerator?: boolean
   onRetrySend?: () => void
@@ -240,6 +257,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     canEdit = false,
     onEditMessage,
     roleBadge,
+    v2MemberModeration,
     editedAt,
     editedByModerator = false,
     onRetrySend,
@@ -287,6 +305,9 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     })
     const [expandedPickerAnchor, setExpandedPickerAnchor] = useState<DOMRect | null>(null)
     const [copied, setCopied] = useState(false)
+    const [confirmDeleteMsgId, setConfirmDeleteMsgId] = useState<string | null>(null)
+    const confirmDeleteTimerRef = useRef<number | null>(null)
+    const confirmDelete = confirmDeleteMsgId === message.id
     const [editing, setEditing] = useState(false)
     const [editDraft, setEditDraft] = useState('')
     const [savingEdit, setSavingEdit] = useState(false)
@@ -316,6 +337,15 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       () => message.reactions.filter((r) => r.reactedByMe).map((r) => r.emoji),
       [message.reactions]
     )
+
+    useEffect(() => {
+      return () => {
+        if (confirmDeleteTimerRef.current !== null) {
+          window.clearTimeout(confirmDeleteTimerRef.current)
+          confirmDeleteTimerRef.current = null
+        }
+      }
+    }, [])
 
     useEffect(() => {
       if (!pickerOpen) return
@@ -863,10 +893,167 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       message.isEmote ? 'is-emote' : '',
       isMentioned ? 'is-mentioned' : '',
       isSearchActive ? 'is-search-active' : '',
-      actionsRevealed || pickerOpen || Boolean(expandedPickerAnchor) ? 'actions-open' : '',
+      actionsRevealed || pickerOpen || Boolean(expandedPickerAnchor) || confirmDelete
+        ? 'actions-open'
+        : '',
     ]
       .filter(Boolean)
       .join(' ')
+
+    const appendV2ModerationItems = (targetItems: ContextMenuItem[]) => {
+      if (!v2MemberModeration || message.isOwn || localRadio) return
+      const {
+        roles,
+        currentRoleId,
+        isMuted,
+        canManageRoles,
+        canMute,
+        canKickBan,
+        onAssignRole,
+        onToggleMute,
+        onKick,
+        onBan,
+      } = v2MemberModeration
+      let addedModDivider = false
+      const markModDivider = () => {
+        if (addedModDivider) return false
+        addedModDivider = true
+        return targetItems.length > 0
+      }
+
+      if (canManageRoles && roles.length > 0) {
+        const activeRoleId = currentRoleId ?? 'member'
+        targetItems.push({
+          id: 'v2-set-role',
+          label: 'Set Role',
+          icon: <Shield size={15} />,
+          dividerBefore: markModDivider(),
+          children: roles.map((role) => ({
+            id: `v2-set-role-${role.id}`,
+            label: role.name,
+            colorDot: role.color,
+            checked: activeRoleId === role.id,
+            onSelect: () => onAssignRole(role.id),
+          })),
+        })
+      }
+
+      if (canMute) {
+        targetItems.push({
+          id: isMuted ? 'v2-unmute-member' : 'v2-mute-member',
+          label: isMuted ? 'Unmute in Group' : 'Mute in Group (24h)',
+          icon: <VolumeX size={15} />,
+          dividerBefore: markModDivider(),
+          onSelect: onToggleMute,
+        })
+      }
+
+      if (canKickBan) {
+        targetItems.push(
+          {
+            id: 'v2-kick-member',
+            label: 'Kick from Group',
+            icon: <UserMinus size={15} />,
+            danger: true,
+            dividerBefore: markModDivider(),
+            onSelect: onKick,
+          },
+          {
+            id: 'v2-ban-member',
+            label: 'Ban from Group',
+            icon: <Ban size={15} />,
+            danger: true,
+            onSelect: onBan,
+          }
+        )
+      }
+    }
+
+    const handleAuthorContextMenu = (e: React.MouseEvent<HTMLElement>) => {
+      e.preventDefault()
+      e.stopPropagation()
+
+      const items: ContextMenuItem[] = []
+
+      if (onInspectAuthor) {
+        items.push({
+          id: 'author-profile',
+          label: 'View Profile',
+          icon: <User size={15} />,
+          onSelect: () => onInspectAuthor(message.pubkey, handle.base),
+        })
+      }
+
+      if (!isDmMode && onMentionAuthor) {
+        items.push({
+          id: 'author-mention',
+          label: `Mention @${handle.base}`,
+          icon: <AtSign size={15} />,
+          onSelect: () => onMentionAuthor(handle.full),
+        })
+      }
+
+      if (!message.isOwn && !localRadio) {
+        if (!isDmMode && onStartDm) {
+          items.push({
+            id: 'author-dm',
+            label: 'Direct Message',
+            icon: <MessageCircle size={15} />,
+            onSelect: () => onStartDm(message.pubkey, handle.base),
+          })
+        }
+
+        if (isSenderExplicitlyTrusted && onStartCall) {
+          items.push(
+            {
+              id: 'author-voice-call',
+              label: 'Voice Call',
+              icon: <Phone size={15} />,
+              onSelect: () => onStartCall(message.pubkey, 'audio', handle.base),
+            },
+            {
+              id: 'author-video-call',
+              label: 'Video Call',
+              icon: <Video size={15} />,
+              onSelect: () => onStartCall(message.pubkey, 'video', handle.base),
+            }
+          )
+        }
+
+        if (isSenderExplicitlyTrusted && onUntrustSender) {
+          items.push({
+            id: 'author-untrust',
+            label: 'Remove Trust',
+            icon: <ShieldOff size={15} />,
+            dividerBefore: items.length > 0,
+            onSelect: () => onUntrustSender(message.pubkey),
+          })
+        } else {
+          items.push({
+            id: 'author-trust',
+            label: 'Trust Peer',
+            icon: <ShieldCheck size={15} />,
+            dividerBefore: items.length > 0,
+            onSelect: () => onTrustSender(message.pubkey, handle.base),
+          })
+        }
+
+        items.push({
+          id: 'author-block',
+          label: 'Block Peer',
+          icon: <Ban size={15} />,
+          danger: true,
+          onSelect: () => onBlockSender(message.pubkey, handle.full),
+        })
+
+        appendV2ModerationItems(items)
+      }
+
+      openContextMenu(e, {
+        header: handle.full,
+        items,
+      })
+    }
 
     const handleContextMenu = (e: React.MouseEvent<HTMLElement>) => {
       const items: ContextMenuItem[] = []
@@ -923,15 +1110,52 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       }
 
       const hasLinkSection = items.length > 0
+      let addedCoreDivider = false
+      const markCoreDivider = () => {
+        if (!hasLinkSection || addedCoreDivider) return false
+        addedCoreDivider = true
+        return true
+      }
 
-      // 2. Core message actions
+      // 2. Core message actions (Reply, Edit, Delete & Copy right at top)
       if (onReply) {
         items.push({
           id: 'msg-reply',
           label: 'Reply',
           icon: <CornerUpLeft size={15} />,
-          dividerBefore: hasLinkSection,
+          dividerBefore: markCoreDivider(),
           onSelect: () => onReply(message),
+        })
+      }
+
+      if (canEdit && onEditMessage) {
+        items.push({
+          id: 'msg-edit',
+          label: 'Edit Message',
+          icon: <Pencil size={15} />,
+          dividerBefore: markCoreDivider(),
+          onSelect: handleStartEdit,
+        })
+      }
+
+      if (onDelete) {
+        items.push({
+          id: 'msg-delete',
+          label: 'Delete Message',
+          confirmLabel: 'Confirm Delete',
+          icon: <Trash2 size={15} />,
+          danger: true,
+          dividerBefore: markCoreDivider(),
+          onSelect: () => onDelete(message),
+        })
+      } else if (onDiscardFailed && message.isOwn && message.deliveryStatus === 'failed') {
+        items.push({
+          id: 'msg-discard-failed',
+          label: 'Delete Failed Message',
+          icon: <Trash2 size={15} />,
+          danger: true,
+          dividerBefore: markCoreDivider(),
+          onSelect: () => onDiscardFailed(),
         })
       }
 
@@ -941,7 +1165,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           id: 'msg-copy-selected',
           label: 'Copy Selected Text',
           icon: <Copy size={15} />,
-          dividerBefore: hasLinkSection && items.length === 2,
+          dividerBefore: markCoreDivider(),
           onSelect: () => {
             navigator.clipboard?.writeText(selectedText).catch(() => {})
             onNotify?.('Selected text copied')
@@ -955,7 +1179,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           id: 'msg-copy-text',
           label: 'Copy Text',
           icon: <Copy size={15} />,
-          dividerBefore: hasLinkSection && items.length === 2,
+          dividerBefore: markCoreDivider(),
           onSelect: handleCopy,
         })
       }
@@ -1151,44 +1375,16 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           danger: true,
           onSelect: () => onBlockSender(message.pubkey, handle.full),
         })
+
+        appendV2ModerationItems(items)
       }
 
-      // 4. Edit, Delete & Event ID
-      if (canEdit && onEditMessage) {
-        items.push({
-          id: 'msg-edit',
-          label: 'Edit Message',
-          icon: <Pencil size={15} />,
-          dividerBefore: items.length > 0,
-          onSelect: handleStartEdit,
-        })
-      }
-
-      if (onDelete) {
-        items.push({
-          id: 'msg-delete',
-          label: 'Delete Message',
-          icon: <Trash2 size={15} />,
-          danger: true,
-          dividerBefore: !(canEdit && onEditMessage) && items.length > 0,
-          onSelect: () => onDelete(message),
-        })
-      } else if (onDiscardFailed && message.isOwn && message.deliveryStatus === 'failed') {
-        items.push({
-          id: 'msg-discard-failed',
-          label: 'Delete Failed Message',
-          icon: <Trash2 size={15} />,
-          danger: true,
-          dividerBefore: !(canEdit && onEditMessage) && items.length > 0,
-          onSelect: () => onDiscardFailed(),
-        })
-      }
-
+      // 4. Event ID
       items.push({
         id: 'msg-copy-id',
         label: 'Copy Event ID',
         icon: <Hash size={15} />,
-        dividerBefore: !onDelete && items.length > 0,
+        dividerBefore: items.length > 0,
         onSelect: () => {
           navigator.clipboard?.writeText(message.id).catch(() => {})
           onNotify?.('Event ID copied')
@@ -1264,6 +1460,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               type="button"
               className="ag-msg-avatar-btn"
               onClick={() => onInspectAuthor?.(message.pubkey, handle.base)}
+              onContextMenu={handleAuthorContextMenu}
               title={`View ${handle.full}`}
               aria-label={`View ${handle.full}`}
             >
@@ -1301,6 +1498,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 className={`ag-msg-author ${message.isOwn ? 'self' : ''}`}
                 style={authorColor ? { color: authorColor } : undefined}
                 onClick={() => onInspectAuthor?.(message.pubkey, handle.base)}
+                onContextMenu={handleAuthorContextMenu}
                 title={handle.full}
               >
                 {handle.base}
@@ -1938,15 +2136,32 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           {onDelete && (
             <button
               type="button"
-              className="ag-msg-act-btn danger"
+              className={`ag-msg-act-btn danger ${confirmDelete ? 'confirming' : ''}`}
               onClick={() => {
+                if (!confirmDelete) {
+                  if (confirmDeleteTimerRef.current !== null) {
+                    window.clearTimeout(confirmDeleteTimerRef.current)
+                  }
+                  setConfirmDeleteMsgId(message.id)
+                  confirmDeleteTimerRef.current = window.setTimeout(() => {
+                    confirmDeleteTimerRef.current = null
+                    setConfirmDeleteMsgId(null)
+                  }, 4000)
+                  return
+                }
+                if (confirmDeleteTimerRef.current !== null) {
+                  window.clearTimeout(confirmDeleteTimerRef.current)
+                  confirmDeleteTimerRef.current = null
+                }
+                setConfirmDeleteMsgId(null)
                 onDelete(message)
                 onToggleActions(null)
               }}
-              title="Delete"
-              aria-label="Delete message"
+              title={confirmDelete ? 'Click again to delete message' : 'Delete'}
+              aria-label={confirmDelete ? 'Confirm delete message' : 'Delete message'}
             >
-              <Trash2 size={14} />
+              <Trash2 size={13} />
+              {confirmDelete && <span className="ag-msg-act-confirm-label">Confirm</span>}
             </button>
           )}
         </div>

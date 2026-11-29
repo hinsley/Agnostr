@@ -33,7 +33,7 @@ import type { ZapTarget } from '../types/wallet'
 import type { ServerSettingsTab } from './ServerSettingsModal'
 import type { LightboxImagePayload } from './ImageLightboxModal'
 import { AvatarImg } from './AvatarImg'
-import { MessageItem } from './MessageItem'
+import { MessageItem, type MessageV2MemberModeration } from './MessageItem'
 import { doesContentMentionUser, extractNymquoteReply } from '../lib/bitchatProtocol'
 import {
   formatBitchatChannelLabel,
@@ -46,6 +46,7 @@ import { isStuckMediaPlaceholder } from '../lib/storage'
 import { parseInlineChatVoice } from '../lib/inlineChatVoice'
 import { parseInlineChatImage } from '../lib/inlineChatImage'
 import { formatTorrentFallbackText, parseTorrentFromTags } from '../lib/torrentProtocol'
+import { getMemberEffectiveRole } from '../lib/secureGroupV2'
 import { getGroupSpecifier, hasUploadedGroupPicture } from '../utils/groupIcon'
 import { formatHandle } from '../utils/identicon'
 
@@ -600,15 +601,153 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     ids: new Set(),
   })
 
-  // Index server messages by ID for O(1) reply/reaction/delete dispatch
+  // Index server messages by ID for O(1) reply/reaction/delete dispatch (strictly scoped to activeServer)
   const serverMsgById = useMemo(() => {
     const map = new Map<string, ServerMessage>()
-    if (!isServer) return map
+    if (!isServer || !activeServer) return map
     for (const sm of engine.servers.messages) {
-      map.set(sm.id, sm)
+      if (sm.serverId === activeServer.id) {
+        map.set(sm.id, sm)
+      }
     }
     return map
-  }, [isServer, engine.servers.messages])
+  }, [isServer, activeServer, engine.servers.messages])
+
+  // Live v2 role badge map keyed by lowercase pubkey (keeps all chat rows synced immediately on role change)
+  const v2RoleBadgeByPk = useMemo(() => {
+    if (!isServer || !activeServer || activeServer.protocolVersion !== 2 || !activeServer.v2State) {
+      return null
+    }
+    const state = activeServer.v2State
+    const map = new Map<string, { id: string; name: string; color: string } | undefined>()
+    const register = (rawPk: string) => {
+      const pk = rawPk.toLowerCase()
+      if (!pk || map.has(pk)) return
+      const role = getMemberEffectiveRole(state, pk)
+      map.set(
+        pk,
+        role && role.id !== 'member'
+          ? { id: role.id, name: role.name, color: role.color }
+          : undefined
+      )
+    }
+    register(state.founderPubkey)
+    for (const member of state.members) {
+      register(member.pubkey)
+    }
+    return map
+  }, [isServer, activeServer])
+
+  const {
+    assignMemberRole,
+    muteMember,
+    unmuteMember,
+    kickMember,
+    banMember,
+    members: activeServerMembers,
+    myRoleRank: activeMyRoleRank,
+    myPermissions: activeMyPermissions,
+  } = engine.servers
+
+  const v2ModerationLookup = useMemo(() => {
+    const byPubkey = new Map<string, MessageV2MemberModeration>()
+    if (!isServer || !activeServer || activeServer.protocolVersion !== 2 || !activeServer.v2State) {
+      return { byPubkey, fallback: null as null | ((pk: string) => MessageV2MemberModeration | undefined) }
+    }
+    const serverId = activeServer.id
+    const founderPk = activeServer.v2State.founderPubkey.toLowerCase()
+    const assignableRoles = activeServer.v2State.roles
+      .filter((role) => role.rank < activeMyRoleRank && role.id !== 'founder')
+      .slice()
+      .sort((a, b) => b.rank - a.rank)
+      .map((role) => ({
+        id: role.id,
+        name: role.name,
+        color: role.color,
+        rank: role.rank,
+      }))
+    const canManageRoles = activeMyPermissions.manageRoles && assignableRoles.length > 0
+    const canMute = activeMyPermissions.muteMembers
+    const canKickBan = activeMyPermissions.kickBan
+    if (!canManageRoles && !canMute && !canKickBan) {
+      return { byPubkey, fallback: null as null | ((pk: string) => MessageV2MemberModeration | undefined) }
+    }
+
+    const memberPks = new Set<string>()
+    for (const member of activeServerMembers) {
+      const pk = member.pubkey.toLowerCase()
+      memberPks.add(pk)
+      if (member.isSelf || member.isFounder || pk === founderPk) continue
+      const targetRank = member.roleRank ?? 100
+      if (activeMyRoleRank <= targetRank) continue
+      const currentlyMuted = Boolean(member.isMuted)
+      byPubkey.set(pk, {
+        roles: assignableRoles,
+        currentRoleId: member.roleId ?? 'member',
+        isMuted: currentlyMuted,
+        canManageRoles,
+        canMute,
+        canKickBan,
+        onAssignRole: (roleId: string) => {
+          void assignMemberRole(serverId, pk, roleId)
+        },
+        onToggleMute: () => {
+          if (currentlyMuted) {
+            void unmuteMember(serverId, pk)
+          } else {
+            void muteMember(serverId, pk, 86400)
+          }
+        },
+        onKick: () => {
+          void kickMember(serverId, pk)
+        },
+        onBan: () => {
+          void banMember(serverId, pk)
+        },
+      })
+    }
+
+    const fallback =
+      activeMyRoleRank > 100
+        ? (rawPk: string): MessageV2MemberModeration | undefined => {
+            const pk = rawPk.toLowerCase()
+            if (pk === founderPk || memberPks.has(pk)) return undefined
+            return {
+              roles: assignableRoles,
+              currentRoleId: 'member',
+              isMuted: false,
+              canManageRoles,
+              canMute,
+              canKickBan,
+              onAssignRole: (roleId: string) => {
+                void assignMemberRole(serverId, pk, roleId)
+              },
+              onToggleMute: () => {
+                void muteMember(serverId, pk, 86400)
+              },
+              onKick: () => {
+                void kickMember(serverId, pk)
+              },
+              onBan: () => {
+                void banMember(serverId, pk)
+              },
+            }
+          }
+        : null
+
+    return { byPubkey, fallback }
+  }, [
+    isServer,
+    activeServer,
+    activeServerMembers,
+    activeMyRoleRank,
+    activeMyPermissions,
+    assignMemberRole,
+    muteMember,
+    unmuteMember,
+    kickMember,
+    banMember,
+  ])
 
   const dmTargets = useMemo(() => {
     const byWire = new Map<string, NonNullable<typeof dmThread>['messages'][number]>()
@@ -2575,7 +2714,11 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   (!isServer ||
                     (!engine.servers.isMutedInActiveServer && engine.servers.myPermissions.react))
                 const canEditThisRow = Boolean(
-                  serverMsg &&
+                  isServer &&
+                    activeServer?.protocolVersion === 2 &&
+                    activeServer?.v2State &&
+                    serverMsg &&
+                    serverMsg.serverId === activeServer.id &&
                     !msg.isSystem &&
                     !msg.isBlockedPlaceholder &&
                     !isUnconfirmed(msg) &&
@@ -2584,7 +2727,10 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       : engine.servers.canEditMessage(serverMsg))
                 )
                 const canDeleteThisRow = Boolean(
-                  serverMsg &&
+                  isServer &&
+                    activeServer &&
+                    serverMsg &&
+                    serverMsg.serverId === activeServer.id &&
                     !msg.isSystem &&
                     !msg.isBlockedPlaceholder &&
                     !isUnconfirmed(msg) &&
@@ -2592,6 +2738,16 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       ? canDeleteMessage(serverMsg)
                       : engine.servers.canDeleteMessage(serverMsg))
                 )
+                const msgAuthorPk = msg.pubkey.toLowerCase()
+                const liveRoleBadge =
+                  isServer && v2RoleBadgeByPk && v2RoleBadgeByPk.has(msgAuthorPk)
+                    ? v2RoleBadgeByPk.get(msgAuthorPk)
+                    : serverMsg?.roleBadge
+                const v2MemberModeration =
+                  isServer && !msg.isOwn && !msg.isSystem && !msg.isBlockedPlaceholder
+                    ? (v2ModerationLookup.byPubkey.get(msgAuthorPk) ??
+                      v2ModerationLookup.fallback?.(msgAuthorPk))
+                    : undefined
 
                 return (
                   <React.Fragment key={msg.id}>
@@ -2660,7 +2816,8 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                           : undefined
                       }
                       resolveReactorName={resolveReactorName}
-                      roleBadge={serverMsg?.roleBadge}
+                      roleBadge={liveRoleBadge}
+                      v2MemberModeration={v2MemberModeration}
                       editedAt={serverMsg?.editedAt}
                       editedByModerator={serverMsg?.editedByModerator}
                       canEdit={canEditThisRow}

@@ -443,7 +443,11 @@ export function ServerSettingsModal({
   const nowSec = Math.floor(Date.now() / 1000)
   const myMasterPk = engine.identity.masterPubkey.toLowerCase()
   const myKeys = new Set([myMasterPk, engine.identity.activePubkey.toLowerCase()])
-  const isFounder = myKeys.has(liveServer.founderPubkey.toLowerCase())
+  const rawFounderPk = (liveServer.founderPubkey || '').trim().toLowerCase()
+  const isFounder =
+    (!rawFounderPk && liveServer.kind === 'virtual') ||
+    myKeys.has(rawFounderPk) ||
+    (servers.activeServer?.id === liveServer.id && servers.myRole === 'founder')
 
   const myEffectiveRole = v2State ? getMemberEffectiveRole(v2State, myMasterPk) : null
   const myRoleRank = v2State ? (myEffectiveRole?.rank ?? 0) : isFounder ? 1000 : 100

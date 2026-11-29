@@ -10,6 +10,9 @@ import React, {
 } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  Check,
+  ChevronDown,
+  ChevronRight,
   Clipboard,
   Copy,
   ExternalLink,
@@ -26,12 +29,16 @@ import '../styles/contextMenu.css'
 export interface ContextMenuItem {
   id: string
   label: string
+  confirmLabel?: string
   icon?: React.ReactNode
   shortcut?: string
+  colorDot?: string
+  checked?: boolean
   danger?: boolean
   disabled?: boolean
   dividerBefore?: boolean
-  onSelect: () => void
+  children?: ContextMenuItem[]
+  onSelect?: () => void
 }
 
 export interface ContextMenuReaction {
@@ -395,6 +402,8 @@ export function ContextMenuProvider({
   const [menuState, setMenuState] = useState<ActiveContextMenuState | null>(null)
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
   const [focusedIndex, setFocusedIndex] = useState<number>(-1)
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
+  const [confirmingKey, setConfirmingKey] = useState<string | null>(null)
 
   const menuRef = useRef<HTMLDivElement | null>(null)
   const handledEventsRef = useRef<WeakSet<Event>>(new WeakSet())
@@ -404,6 +413,18 @@ export function ContextMenuProvider({
   const closeContextMenu = useCallback(() => {
     setMenuState(null)
     setFocusedIndex(-1)
+    setExpandedIds(new Set())
+    setConfirmingKey(null)
+  }, [])
+
+  const toggleSubmenu = useCallback((id: string) => {
+    setConfirmingKey(null)
+    setExpandedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
   }, [])
 
   const openContextMenu = useCallback(
@@ -419,12 +440,16 @@ export function ContextMenuProvider({
       if (!hasContent) {
         setMenuState(null)
         setFocusedIndex(-1)
+        setExpandedIds(new Set())
+        setConfirmingKey(null)
         return
       }
 
       openedEventsRef.current.add(nativeEvent)
       setCoords({ left: e.clientX, top: e.clientY })
       setFocusedIndex(-1)
+      setExpandedIds(new Set())
+      setConfirmingKey(null)
       setMenuState({
         anchorX: e.clientX,
         anchorY: e.clientY,
@@ -459,6 +484,8 @@ export function ContextMenuProvider({
       openedEventsRef.current.add(e)
       setCoords({ left: e.clientX, top: e.clientY })
       setFocusedIndex(-1)
+      setExpandedIds(new Set())
+      setConfirmingKey(null)
       setMenuState({
         anchorX: e.clientX,
         anchorY: e.clientY,
@@ -629,7 +656,46 @@ export function ContextMenuProvider({
     }
   }, [])
 
-  // Clamp rendered menu strictly inside the visual viewport
+  const visibleEntries = useMemo(() => {
+    if (!menuState) {
+      return [] as Array<{
+        key: string
+        item: ContextMenuItem
+        isChild: boolean
+        parentId?: string
+      }>
+    }
+    const list: Array<{
+      key: string
+      item: ContextMenuItem
+      isChild: boolean
+      parentId?: string
+    }> = []
+    for (const item of menuState.spec.items) {
+      list.push({ key: item.id, item, isChild: false })
+      if (item.children && item.children.length > 0 && expandedIds.has(item.id)) {
+        for (const child of item.children) {
+          list.push({
+            key: `${item.id}::${child.id}`,
+            item: child,
+            isChild: true,
+            parentId: item.id,
+          })
+        }
+      }
+    }
+    return list
+  }, [menuState, expandedIds])
+
+  const flatIndexByKey = useMemo(() => {
+    const map = new Map<string, number>()
+    visibleEntries.forEach((entry, idx) => {
+      map.set(entry.key, idx)
+    })
+    return map
+  }, [visibleEntries])
+
+  // Clamp rendered menu strictly inside the visual viewport (re-clamps on submenu expand/collapse)
   useLayoutEffect(() => {
     if (!menuState || !menuRef.current || typeof window === 'undefined') return
     const rect = menuRef.current.getBoundingClientRect()
@@ -655,7 +721,7 @@ export function ContextMenuProvider({
     top = Math.max(vpTop + VIEWPORT_EDGE_PAD, Math.min(top, maxTop))
 
     setCoords({ left: Math.round(left), top: Math.round(top) })
-  }, [menuState])
+  }, [menuState, expandedIds, confirmingKey])
 
   // Dismiss on outside click, capture-phase scroll, resize, window blur, and keyboard nav
   useEffect(() => {
@@ -679,45 +745,89 @@ export function ContextMenuProvider({
     const onBlur = () => closeContextMenu()
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const items = menuState.spec.items
+      const flatItems = visibleEntries.map((entry) => entry.item)
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
         closeContextMenu()
         return
       }
-      if (items.length === 0) return
+      if (flatItems.length === 0) return
 
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         setFocusedIndex((prev) => {
-          const next = getNextEnabledIndex(items, prev < 0 ? 0 : prev + 1, 1)
+          const next = getNextEnabledIndex(flatItems, prev < 0 ? 0 : prev + 1, 1)
           if (next >= 0) itemRefs.current[next]?.focus()
           return next
         })
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
         setFocusedIndex((prev) => {
-          const next = getNextEnabledIndex(items, prev < 0 ? items.length - 1 : prev - 1, -1)
+          const next = getNextEnabledIndex(
+            flatItems,
+            prev < 0 ? flatItems.length - 1 : prev - 1,
+            -1
+          )
           if (next >= 0) itemRefs.current[next]?.focus()
           return next
         })
+      } else if (e.key === 'ArrowRight') {
+        const current = focusedIndex >= 0 ? visibleEntries[focusedIndex] : null
+        if (
+          current &&
+          !current.isChild &&
+          current.item.children &&
+          current.item.children.length > 0 &&
+          !current.item.disabled &&
+          !expandedIds.has(current.item.id)
+        ) {
+          e.preventDefault()
+          toggleSubmenu(current.item.id)
+        }
+      } else if (e.key === 'ArrowLeft') {
+        const current = focusedIndex >= 0 ? visibleEntries[focusedIndex] : null
+        if (current) {
+          const targetParentId = current.isChild
+            ? current.parentId
+            : current.item.children &&
+                current.item.children.length > 0 &&
+                expandedIds.has(current.item.id)
+              ? current.item.id
+              : undefined
+          if (targetParentId) {
+            e.preventDefault()
+            toggleSubmenu(targetParentId)
+            const parentIdx = flatIndexByKey.get(targetParentId)
+            if (parentIdx !== undefined) {
+              setFocusedIndex(parentIdx)
+              itemRefs.current[parentIdx]?.focus()
+            }
+          }
+        }
       } else if (e.key === 'Home') {
         e.preventDefault()
-        const first = getNextEnabledIndex(items, 0, 1)
+        const first = getNextEnabledIndex(flatItems, 0, 1)
         setFocusedIndex(first)
         if (first >= 0) itemRefs.current[first]?.focus()
       } else if (e.key === 'End') {
         e.preventDefault()
-        const last = getNextEnabledIndex(items, items.length - 1, -1)
+        const last = getNextEnabledIndex(flatItems, flatItems.length - 1, -1)
         setFocusedIndex(last)
         if (last >= 0) itemRefs.current[last]?.focus()
       } else if (e.key === 'Enter' || e.key === ' ') {
-        if (focusedIndex >= 0 && items[focusedIndex] && !items[focusedIndex].disabled) {
+        const current = focusedIndex >= 0 ? visibleEntries[focusedIndex] : null
+        if (current && !current.item.disabled) {
           e.preventDefault()
-          const targetItem = items[focusedIndex]
-          closeContextMenu()
-          targetItem.onSelect()
+          const targetItem = current.item
+          if (targetItem.children && targetItem.children.length > 0) {
+            toggleSubmenu(targetItem.id)
+          } else if (targetItem.confirmLabel && confirmingKey !== current.key) {
+            setConfirmingKey(current.key)
+          } else {
+            closeContextMenu()
+            targetItem.onSelect?.()
+          }
         }
       }
     }
@@ -735,7 +845,7 @@ export function ContextMenuProvider({
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [menuState, focusedIndex, closeContextMenu])
+  }, [menuState, visibleEntries, flatIndexByKey, expandedIds, confirmingKey, focusedIndex, closeContextMenu, toggleSubmenu])
 
   const api = useMemo<ContextMenuApi>(
     () => ({
@@ -802,42 +912,154 @@ export function ContextMenuProvider({
               </div>
             )}
 
-            {menuState.spec.items.map((item, idx) => (
-              <React.Fragment key={item.id}>
-                {item.dividerBefore && idx > 0 && (
-                  <div className="ag-ctx-divider" role="separator" />
-                )}
-                <button
-                  ref={(el) => {
-                    itemRefs.current[idx] = el
-                  }}
-                  type="button"
-                  role="menuitem"
-                  disabled={item.disabled}
-                  className={`ag-ctx-item ${item.danger ? 'danger' : ''} ${
-                    focusedIndex === idx ? 'is-focused' : ''
-                  }`}
-                  onMouseEnter={() => {
-                    if (!item.disabled) setFocusedIndex(idx)
-                  }}
-                  onClick={() => {
-                    if (item.disabled) return
-                    closeContextMenu()
-                    item.onSelect()
-                  }}
-                >
-                  {item.icon && (
-                    <span className="ag-ctx-item-icon" aria-hidden="true">
-                      {item.icon}
+            {menuState.spec.items.map((item, idx) => {
+              const hasChildren = Boolean(item.children && item.children.length > 0)
+              const isExpanded = hasChildren && expandedIds.has(item.id)
+              const itemFlatIdx = flatIndexByKey.get(item.id) ?? idx
+              const isConfirming = Boolean(item.confirmLabel && confirmingKey === item.id)
+
+              return (
+                <React.Fragment key={item.id}>
+                  {item.dividerBefore && idx > 0 && (
+                    <div className="ag-ctx-divider" role="separator" />
+                  )}
+                  <button
+                    ref={(el) => {
+                      itemRefs.current[itemFlatIdx] = el
+                    }}
+                    type="button"
+                    role="menuitem"
+                    disabled={item.disabled}
+                    aria-expanded={hasChildren ? isExpanded : undefined}
+                    aria-haspopup={hasChildren ? 'menu' : undefined}
+                    data-checked={item.checked ? 'true' : undefined}
+                    data-confirming={isConfirming ? 'true' : undefined}
+                    className={`ag-ctx-item ${item.danger ? 'danger' : ''} ${
+                      isConfirming ? 'is-confirming' : ''
+                    } ${item.checked ? 'is-checked' : ''} ${isExpanded ? 'is-expanded' : ''} ${
+                      focusedIndex === itemFlatIdx ? 'is-focused' : ''
+                    }`}
+                    onMouseEnter={() => {
+                      if (!item.disabled) setFocusedIndex(itemFlatIdx)
+                    }}
+                    onClick={() => {
+                      if (item.disabled) return
+                      if (hasChildren) {
+                        toggleSubmenu(item.id)
+                        return
+                      }
+                      if (item.confirmLabel && confirmingKey !== item.id) {
+                        setConfirmingKey(item.id)
+                        return
+                      }
+                      closeContextMenu()
+                      item.onSelect?.()
+                    }}
+                  >
+                    {item.icon && (
+                      <span className="ag-ctx-item-icon" aria-hidden="true">
+                        {item.icon}
+                      </span>
+                    )}
+                    {item.colorDot && (
+                      <span
+                        className="ag-ctx-item-dot"
+                        style={{ backgroundColor: item.colorDot }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="ag-ctx-item-label">
+                      {isConfirming ? item.confirmLabel : item.label}
                     </span>
+                    {item.checked && (
+                      <span className="ag-ctx-item-check" aria-hidden="true">
+                        <Check size={13} strokeWidth={2.5} />
+                      </span>
+                    )}
+                    {item.shortcut && !hasChildren && !isConfirming && (
+                      <span className="ag-ctx-item-shortcut">{item.shortcut}</span>
+                    )}
+                    {hasChildren && (
+                      <span className="ag-ctx-item-chevron" aria-hidden="true">
+                        {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      </span>
+                    )}
+                  </button>
+
+                  {isExpanded && item.children && (
+                    <div className="ag-ctx-submenu" role="group" aria-label={item.label}>
+                      {item.children.map((child, childIdx) => {
+                        const childKey = `${item.id}::${child.id}`
+                        const childFlatIdx = flatIndexByKey.get(childKey) ?? -1
+                        const isChildConfirming = Boolean(
+                          child.confirmLabel && confirmingKey === childKey
+                        )
+                        return (
+                          <React.Fragment key={childKey}>
+                            {child.dividerBefore && childIdx > 0 && (
+                              <div className="ag-ctx-divider" role="separator" />
+                            )}
+                            <button
+                              ref={(el) => {
+                                if (childFlatIdx >= 0) itemRefs.current[childFlatIdx] = el
+                              }}
+                              type="button"
+                              role="menuitem"
+                              disabled={child.disabled}
+                              data-checked={child.checked ? 'true' : undefined}
+                              data-confirming={isChildConfirming ? 'true' : undefined}
+                              className={`ag-ctx-item ag-ctx-subitem ${
+                                child.danger ? 'danger' : ''
+                              } ${isChildConfirming ? 'is-confirming' : ''} ${
+                                child.checked ? 'is-checked' : ''
+                              } ${focusedIndex === childFlatIdx ? 'is-focused' : ''}`}
+                              onMouseEnter={() => {
+                                if (!child.disabled && childFlatIdx >= 0) {
+                                  setFocusedIndex(childFlatIdx)
+                                }
+                              }}
+                              onClick={() => {
+                                if (child.disabled) return
+                                if (child.confirmLabel && confirmingKey !== childKey) {
+                                  setConfirmingKey(childKey)
+                                  return
+                                }
+                                closeContextMenu()
+                                child.onSelect?.()
+                              }}
+                            >
+                              {child.icon && (
+                                <span className="ag-ctx-item-icon" aria-hidden="true">
+                                  {child.icon}
+                                </span>
+                              )}
+                              {child.colorDot && (
+                                <span
+                                  className="ag-ctx-item-dot"
+                                  style={{ backgroundColor: child.colorDot }}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="ag-ctx-item-label">
+                                {isChildConfirming ? child.confirmLabel : child.label}
+                              </span>
+                              {child.checked && (
+                                <span className="ag-ctx-item-check" aria-hidden="true">
+                                  <Check size={13} strokeWidth={2.5} />
+                                </span>
+                              )}
+                              {child.shortcut && !isChildConfirming && (
+                                <span className="ag-ctx-item-shortcut">{child.shortcut}</span>
+                              )}
+                            </button>
+                          </React.Fragment>
+                        )
+                      })}
+                    </div>
                   )}
-                  <span className="ag-ctx-item-label">{item.label}</span>
-                  {item.shortcut && (
-                    <span className="ag-ctx-item-shortcut">{item.shortcut}</span>
-                  )}
-                </button>
-              </React.Fragment>
-            ))}
+                </React.Fragment>
+              )
+            })}
           </div>,
           document.body
         )
