@@ -474,7 +474,7 @@ mod linux_xkb {
 
     impl Drop for LinuxXkbInjector {
         fn drop(&mut self) {
-            for (_, kc) in self.held_chord_keys.drain() {
+            for (_, kc) in std::mem::take(&mut self.held_chord_keys) {
                 let _ = self.fake_key(false, kc);
             }
             if let Some(scratch_kc) = self.scratch_keycode.take() {
