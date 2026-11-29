@@ -30,7 +30,6 @@ import {
   Sliders,
   Terminal,
   Trash2,
-  Type,
   Wifi,
   X,
 } from 'lucide-react'
@@ -80,8 +79,6 @@ const SPECIAL_COMBOS: ReadonlyArray<{ id: AggregateComboName; label: string; hin
 
 const MIN_LOCAL_ZOOM = 1.0
 const MAX_LOCAL_ZOOM = 3.5
-// 16-dot sentinel pad keeps iOS Safari & Android Backspace firing onChange without empty-buffer traps
-const SOFT_KEY_PAD = '................'
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -708,8 +705,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null)
   const mediaSurfaceRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const softKeyInputRef = useRef<HTMLInputElement | null>(null)
-  const quickTextInputRef = useRef<HTMLInputElement | null>(null)
+  const textBoxInputRef = useRef<HTMLInputElement | null>(null)
 
   const [touchMode, setTouchMode] = useState<TouchControlMode>(() =>
     isTouchClient || isMobileViewport ? 'trackpad' : 'direct'
@@ -717,9 +713,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [touchBarCollapsed, setTouchBarCollapsed] = useState(false)
-  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false)
-  const [quickTextOpen, setQuickTextOpen] = useState(false)
-  const [quickTextDraft, setQuickTextDraft] = useState('')
+  const [textBoxOpen, setTextBoxOpen] = useState(false)
+  const [textBoxDraft, setTextBoxDraft] = useState('')
   const [dragLock, setDragLock] = useState(false)
   const [modifiers, setModifiers] = useState<ModifierLatchState>({
     ctrl: false,
@@ -749,12 +744,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
   const moveRafRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
-  const softPrevValueRef = useRef<string>(SOFT_KEY_PAD)
-  const softComposingRef = useRef<boolean>(false)
-  const softLastBackspaceAtRef = useRef<number>(0)
-  const softRepadTimerRef = useRef<number | null>(null)
-  const softKeyboardOpenRef = useRef<boolean>(false)
-  const softKeyboardBlurredAtRef = useRef<number>(0)
 
   // Active touch gesture tracking
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map())
@@ -842,7 +831,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     return () => {
       if (moveRafRef.current !== null) window.cancelAnimationFrame(moveRafRef.current)
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
-      if (softRepadTimerRef.current !== null) window.clearTimeout(softRepadTimerRef.current)
       if (gRef.current.longPressTimer !== null) {
         window.clearTimeout(gRef.current.longPressTimer)
       }
@@ -1200,7 +1188,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   // Desktop hardware keyboard capture when stage is focused
   const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (session.phase !== 'connected') return
-    if (document.activeElement === softKeyInputRef.current) return
+    const activeTag = (document.activeElement as HTMLElement | null)?.tagName
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
     e.preventDefault()
     e.stopPropagation()
     const m = modifiersRef.current
@@ -1216,7 +1205,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const handleStageKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (session.phase !== 'connected') return
-    if (document.activeElement === softKeyInputRef.current) return
+    const activeTag = (document.activeElement as HTMLElement | null)?.tagName
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
     e.preventDefault()
     e.stopPropagation()
     const m = modifiersRef.current
@@ -1230,7 +1220,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     })
   }
 
-  // Native Mobile Soft Keyboard Bridge (IME-safe LCP diff buffer + explicit modifier chords)
+  // Buffered Mobile Text-Box Keyboard + Explicit Latched Modifier Chords
   const sendKeyTapWithLatchedMods = useCallback(
     (key: string, code: string, extraMods?: Partial<ModifierLatchState>) => {
       const m = modifiersRef.current
@@ -1293,105 +1283,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     [aggregate, clearLatchedModifiers]
   )
 
-  const sendDedupedSoftBackspace = useCallback(
-    (extraMods?: Partial<ModifierLatchState>) => {
-      const now = performance.now()
-      if (now - softLastBackspaceAtRef.current < 40) return
-      softLastBackspaceAtRef.current = now
-      sendKeyTapWithLatchedMods('Backspace', 'Backspace', extraMods)
-    },
-    [sendKeyTapWithLatchedMods]
-  )
-
-  const cancelSoftRepadTimer = useCallback(() => {
-    if (softRepadTimerRef.current !== null) {
-      window.clearTimeout(softRepadTimerRef.current)
-      softRepadTimerRef.current = null
-    }
-  }, [])
-
-  const resetSoftInputToPad = useCallback(
-    (inputEl: HTMLInputElement) => {
-      cancelSoftRepadTimer()
-      inputEl.value = SOFT_KEY_PAD
-      softPrevValueRef.current = SOFT_KEY_PAD
-      softComposingRef.current = false
-      try {
-        inputEl.setSelectionRange(SOFT_KEY_PAD.length, SOFT_KEY_PAD.length)
-      } catch {
-        // ignore
-      }
-    },
-    [cancelSoftRepadTimer]
-  )
-
-  const syncSoftInputValue = useCallback(
-    (nextRaw: string, inputEl: HTMLInputElement) => {
-      cancelSoftRepadTimer()
-      const prevRaw = softPrevValueRef.current
-      if (nextRaw !== prevRaw) {
-        const prevChars = Array.from(prevRaw)
-        const nextChars = Array.from(nextRaw)
-        const minLen = Math.min(prevChars.length, nextChars.length)
-        let lcp = 0
-        while (lcp < minLen && prevChars[lcp] === nextChars[lcp]) {
-          lcp++
-        }
-
-        const deletes = prevChars.length - lcp
-        for (let i = 0; i < deletes; i++) {
-          aggregate.sendKey('down', { code: 'Backspace', key: 'Backspace' })
-          aggregate.sendKey('up', { code: 'Backspace', key: 'Backspace' })
-        }
-
-        const inserted = nextChars.slice(lcp).join('')
-        if (inserted.length > 0) {
-          const m = modifiersRef.current
-          const hasChordMod = m.ctrl || m.alt || m.meta
-          if (hasChordMod && inserted.length === 1) {
-            sendKeyTapWithLatchedMods(inserted, keyCodeForSingleChar(inserted))
-          } else {
-            const textToSend =
-              m.shift && inserted.length === 1 ? inserted.toUpperCase() : inserted
-            aggregate.sendText(textToSend)
-            if (m.shift) clearLatchedModifiers()
-          }
-        }
-
-        softPrevValueRef.current = nextRaw
-      }
-
-      // Never mutate inputEl.value synchronously during onChange (desyncs Android InputConnection).
-      // Asynchronously re-pad only when approaching empty (<= 4) or overly long (>= 96) so Backspace
-      // always has characters to delete on iOS Safari & Android without hitting an empty buffer.
-      if (!softComposingRef.current && (nextRaw.length <= 4 || nextRaw.length >= 96)) {
-        softRepadTimerRef.current = window.setTimeout(() => {
-          softRepadTimerRef.current = null
-          if (!softComposingRef.current && inputEl.value === softPrevValueRef.current) {
-            inputEl.value = SOFT_KEY_PAD
-            softPrevValueRef.current = SOFT_KEY_PAD
-            try {
-              inputEl.setSelectionRange(SOFT_KEY_PAD.length, SOFT_KEY_PAD.length)
-            } catch {
-              // ignore
-            }
-          }
-        }, 0)
-      }
-    },
-    [aggregate, cancelSoftRepadTimer, clearLatchedModifiers, sendKeyTapWithLatchedMods]
-  )
-
-  const preserveSoftKeyboardFocus = useCallback(() => {
-    const input = softKeyInputRef.current
-    if (!input) return
-    const wasOpen =
-      softKeyboardOpenRef.current || performance.now() - softKeyboardBlurredAtRef.current < 350
-    if (wasOpen && document.activeElement !== input) {
-      input.focus({ preventScroll: true })
-    }
-  }, [])
-
   const toggleModifierLatch = useCallback(
     (mod: keyof ModifierLatchState) => {
       onPlaySound?.('click')
@@ -1401,139 +1292,48 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       }
       modifiersRef.current = next
       setModifiers(next)
-      preserveSoftKeyboardFocus()
     },
-    [onPlaySound, preserveSoftKeyboardFocus]
+    [onPlaySound]
   )
 
-  const handleToggleSoftKeyboard = useCallback(() => {
+  const handleToggleKeyboard = useCallback(() => {
     onPlaySound?.('click')
-    const input = softKeyInputRef.current
-    if (!input) return
-    if (softKeyboardOpen && document.activeElement === input) {
-      cancelSoftRepadTimer()
-      softKeyboardOpenRef.current = false
-      input.blur()
-      setSoftKeyboardOpen(false)
-    } else {
-      setQuickTextOpen(false)
-      resetSoftInputToPad(input)
-      softKeyboardOpenRef.current = true
-      input.focus({ preventScroll: true })
-      try {
-        input.setSelectionRange(SOFT_KEY_PAD.length, SOFT_KEY_PAD.length)
-      } catch {
-        // ignore
-      }
-      setSoftKeyboardOpen(true)
-    }
-  }, [cancelSoftRepadTimer, onPlaySound, resetSoftInputToPad, softKeyboardOpen])
-
-  const handleToggleQuickText = useCallback(() => {
-    onPlaySound?.('click')
-    setQuickTextOpen((prev) => {
+    setTextBoxOpen((prev) => {
       const next = !prev
       if (next) {
-        const softInput = softKeyInputRef.current
-        if (softInput && document.activeElement === softInput) {
-          cancelSoftRepadTimer()
-          softKeyboardOpenRef.current = false
-          softInput.blur()
-          setSoftKeyboardOpen(false)
-        }
+        setTouchBarCollapsed(false)
         window.requestAnimationFrame(() => {
-          quickTextInputRef.current?.focus({ preventScroll: true })
+          textBoxInputRef.current?.focus({ preventScroll: true })
         })
+      } else {
+        textBoxInputRef.current?.blur()
       }
       return next
     })
-  }, [cancelSoftRepadTimer, onPlaySound])
+  }, [onPlaySound])
 
-  const handleSendQuickText = useCallback(
+  const handleSubmitBufferedText = useCallback(
     (withEnter: boolean) => {
-      if (!quickTextDraft) return
+      if (!textBoxDraft) return
       onPlaySound?.('click')
-      aggregate.sendText(quickTextDraft)
+      const m = modifiersRef.current
+      const hasChordMod = m.ctrl || m.alt || m.meta
+      if (hasChordMod && textBoxDraft.length === 1) {
+        sendKeyTapWithLatchedMods(textBoxDraft, keyCodeForSingleChar(textBoxDraft))
+      } else {
+        const textToSend =
+          m.shift && textBoxDraft.length === 1 ? textBoxDraft.toUpperCase() : textBoxDraft
+        aggregate.sendText(textToSend)
+        if (m.shift) clearLatchedModifiers()
+      }
       if (withEnter) {
         sendKeyTapWithLatchedMods('Enter', 'Enter')
       }
-      setQuickTextDraft('')
-      quickTextInputRef.current?.focus({ preventScroll: true })
+      setTextBoxDraft('')
+      textBoxInputRef.current?.focus({ preventScroll: true })
     },
-    [aggregate, onPlaySound, quickTextDraft, sendKeyTapWithLatchedMods]
+    [aggregate, clearLatchedModifiers, onPlaySound, sendKeyTapWithLatchedMods, textBoxDraft]
   )
-
-  // Attach native `beforeinput` listener (React's synthetic `onBeforeInput` only maps
-  // keypress/textInput/compositionend/paste and never receives `deleteContentBackward`).
-  useEffect(() => {
-    const inputEl = softKeyInputRef.current
-    if (!inputEl) return
-    const onNativeBeforeInput = (ev: InputEvent) => {
-      if (
-        (ev.inputType === 'deleteContentBackward' ||
-          ev.inputType === 'deleteWordBackward' ||
-          ev.inputType === 'deleteSoftLineBackward') &&
-        inputEl.value.length === 0
-      ) {
-        ev.preventDefault()
-        sendDedupedSoftBackspace()
-        return
-      }
-      if (ev.inputType === 'insertLineBreak' || ev.inputType === 'insertParagraph') {
-        ev.preventDefault()
-        if (inputEl.value !== softPrevValueRef.current) {
-          syncSoftInputValue(inputEl.value, inputEl)
-        }
-        resetSoftInputToPad(inputEl)
-        sendKeyTapWithLatchedMods('Enter', 'Enter')
-      }
-    }
-    inputEl.addEventListener('beforeinput', onNativeBeforeInput)
-    return () => {
-      inputEl.removeEventListener('beforeinput', onNativeBeforeInput)
-    }
-  }, [resetSoftInputToPad, sendDedupedSoftBackspace, sendKeyTapWithLatchedMods, syncSoftInputValue])
-
-  const handleSoftInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace' || e.code === 'Backspace') {
-      if (e.currentTarget.value.length === 0) {
-        e.preventDefault()
-        sendDedupedSoftBackspace({
-          ctrl: e.ctrlKey,
-          alt: e.altKey,
-          meta: e.metaKey,
-          shift: e.shiftKey,
-        })
-      }
-      return
-    }
-
-    const specialKeys = new Set([
-      'Backspace',
-      'Enter',
-      'Tab',
-      'Escape',
-      'Delete',
-      'ArrowUp',
-      'ArrowDown',
-      'ArrowLeft',
-      'ArrowRight',
-    ])
-    if (!specialKeys.has(e.key)) return
-    e.preventDefault()
-    if (e.key === 'Enter') {
-      if (e.currentTarget.value !== softPrevValueRef.current) {
-        syncSoftInputValue(e.currentTarget.value, e.currentTarget)
-      }
-      resetSoftInputToPad(e.currentTarget)
-    }
-    sendKeyTapWithLatchedMods(e.key, e.code || e.key, {
-      ctrl: e.ctrlKey,
-      alt: e.altKey,
-      meta: e.metaKey,
-      shift: e.shiftKey,
-    })
-  }
 
   const handleToggleFullscreen = async () => {
     onPlaySound?.('click')
@@ -1563,7 +1363,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const handleSendQuickKey = (key: string, code: string) => {
     onPlaySound?.('click')
     sendKeyTapWithLatchedMods(key, code)
-    preserveSoftKeyboardFocus()
   }
 
   const phaseHeadline =
@@ -1587,44 +1386,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       className={`ag-agg-viewer${isFullscreen ? ' is-fullscreen' : ''}`}
       data-no-swipe="true"
     >
-      {/* Hidden Soft-Keyboard Bridge Input (non-IME raw keystroke mode on iOS Safari & Android) */}
-      <input
-        ref={softKeyInputRef}
-        type="password"
-        inputMode="text"
-        className="ag-agg-softkey-input"
-        defaultValue={SOFT_KEY_PAD}
-        autoComplete="new-password"
-        autoCorrect="off"
-        autoCapitalize="none"
-        spellCheck={false}
-        enterKeyHint="enter"
-        aria-label="Remote desktop keyboard input"
-        onCompositionStart={() => {
-          softComposingRef.current = true
-        }}
-        onCompositionEnd={(e) => {
-          softComposingRef.current = false
-          syncSoftInputValue(e.currentTarget.value, e.currentTarget)
-        }}
-        onChange={(e) => syncSoftInputValue(e.target.value, e.target)}
-        onKeyDown={handleSoftInputKeyDown}
-        onFocus={(e) => {
-          cancelSoftRepadTimer()
-          softPrevValueRef.current = e.currentTarget.value
-          softComposingRef.current = false
-          softKeyboardOpenRef.current = true
-          setSoftKeyboardOpen(true)
-        }}
-        onBlur={() => {
-          cancelSoftRepadTimer()
-          softComposingRef.current = false
-          softKeyboardOpenRef.current = false
-          softKeyboardBlurredAtRef.current = performance.now()
-          setSoftKeyboardOpen(false)
-        }}
-      />
-
       {/* Top Viewer Control Bar */}
       <header className="ag-agg-viewer-bar">
         <div className="ag-agg-viewer-left">
@@ -1716,14 +1477,14 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             </span>
           </button>
 
-          {/* Soft Keyboard Toggle (Always reachable on mobile & touch) */}
+          {/* Buffered Keyboard Text-Box Toggle (Always reachable on mobile & touch) */}
           <button
             type="button"
-            className={`ag-agg-ctrl-btn${softKeyboardOpen ? ' active' : ''}`}
+            className={`ag-agg-ctrl-btn${textBoxOpen ? ' active' : ''}`}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={handleToggleSoftKeyboard}
-            aria-pressed={softKeyboardOpen}
-            title="Toggle on-screen keyboard"
+            onClick={handleToggleKeyboard}
+            aria-pressed={textBoxOpen}
+            title="Toggle buffered text keyboard"
             aria-label="Toggle keyboard"
           >
             <Keyboard size={14} />
@@ -2027,6 +1788,10 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                 if (v.videoWidth > 0 && v.videoHeight > 0) {
                   setVideoDims({ width: v.videoWidth, height: v.videoHeight })
                 }
+                v.play().catch(() => {})
+              }}
+              onCanPlay={(e) => {
+                e.currentTarget.play().catch(() => {})
               }}
             />
           ) : session.fallbackFrameDataUrl ? (
@@ -2126,8 +1891,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         )}
       </div>
 
-      {/* Floating Quick-Type "Send Text" Bar (Native Mobile Compose / Dictation / Swipe) */}
-      {showTouchBar && quickTextOpen && (
+      {/* Visible Buffered Text-Box Keyboard Bar (Phone types into box, submits cleanly to remote host) */}
+      {textBoxOpen && (
         <div
           className="ag-agg-quicktext-bar"
           role="region"
@@ -2138,37 +1903,39 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             className="ag-agg-quicktext-form"
             onSubmit={(e) => {
               e.preventDefault()
-              handleSendQuickText(false)
+              handleSubmitBufferedText(false)
             }}
           >
             <input
-              ref={quickTextInputRef}
+              ref={textBoxInputRef}
               type="text"
               className="ag-agg-quicktext-input"
-              value={quickTextDraft}
-              onChange={(e) => setQuickTextDraft(e.target.value)}
-              placeholder="Type or dictate text to send…"
-              aria-label="Text to send to remote computer"
+              value={textBoxDraft}
+              onChange={(e) => setTextBoxDraft(e.target.value)}
+              placeholder="Type text to send…"
+              aria-label="Buffered text to send to remote computer"
               enterKeyHint="send"
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault()
-                  setQuickTextOpen(false)
+                  setTextBoxOpen(false)
                 }
               }}
             />
             <button
               type="submit"
               className="ag-agg-quicktext-btn primary"
-              disabled={!quickTextDraft}
+              onMouseDown={(e) => e.preventDefault()}
+              disabled={!textBoxDraft}
             >
               Send
             </button>
             <button
               type="button"
               className="ag-agg-quicktext-btn"
-              disabled={!quickTextDraft}
-              onClick={() => handleSendQuickText(true)}
+              onMouseDown={(e) => e.preventDefault()}
+              disabled={!textBoxDraft}
+              onClick={() => handleSubmitBufferedText(true)}
               title="Send text followed by Enter"
               aria-label="Send text with Enter"
             >
@@ -2178,8 +1945,8 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
             <button
               type="button"
               className="ag-agg-quicktext-close"
-              onClick={() => setQuickTextOpen(false)}
-              aria-label="Close Send Text"
+              onClick={() => setTextBoxOpen(false)}
+              aria-label="Close keyboard text box"
               title="Close"
             >
               <X size={14} />
@@ -2210,13 +1977,13 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
           {!touchBarCollapsed && (
             <div className="ag-agg-touch-strip">
-              {/* Quick Primary Touch Actions */}
+              {/* Quick Primary Touch Actions: Buffered Keyboard + Prominent Backspace & Enter */}
               <button
                 type="button"
-                className={`ag-agg-touch-btn${softKeyboardOpen ? ' active' : ''}`}
-                aria-pressed={softKeyboardOpen}
+                className={`ag-agg-touch-btn${textBoxOpen ? ' active' : ''}`}
+                aria-pressed={textBoxOpen}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={handleToggleSoftKeyboard}
+                onClick={handleToggleKeyboard}
               >
                 <Keyboard size={13} />
                 <span>Keyboard</span>
@@ -2224,13 +1991,25 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
               <button
                 type="button"
-                className={`ag-agg-touch-btn${quickTextOpen ? ' active' : ''}`}
-                aria-pressed={quickTextOpen}
-                onClick={handleToggleQuickText}
-                title="Compose or dictate text cleanly before sending"
+                className="ag-agg-touch-btn mono"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleSendQuickKey('Backspace', 'Backspace')}
+                aria-label="Backspace"
+                title="Send Backspace"
               >
-                <Type size={13} />
-                <span>Send Text</span>
+                ⌫
+              </button>
+
+              <button
+                type="button"
+                className="ag-agg-touch-btn mono"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleSendQuickKey('Enter', 'Enter')}
+                aria-label="Enter"
+                title="Send Enter"
+              >
+                <CornerDownLeft size={12} aria-hidden="true" />
+                <span>Enter</span>
               </button>
 
               <button
@@ -2278,17 +2057,6 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
                   {mod.label}
                 </button>
               ))}
-
-              <button
-                type="button"
-                className="ag-agg-touch-btn mono"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleSendQuickKey('Backspace', 'Backspace')}
-                aria-label="Backspace"
-                title="Backspace"
-              >
-                ⌫
-              </button>
 
               <button
                 type="button"

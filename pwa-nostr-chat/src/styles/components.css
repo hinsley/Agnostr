@@ -5896,6 +5896,53 @@ img.ag-avatar-other-client,
   color: var(--text-primary);
 }
 
+.ag-pwa-banner-global {
+  width: 100%;
+  flex: 0 0 auto;
+  z-index: 40;
+  box-sizing: border-box;
+  min-width: 0;
+  background-color: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-subtle));
+  color: var(--text-primary);
+  padding: 6px 16px;
+}
+
+.ag-pwa-banner-global .ag-pwa-banner-left {
+  min-width: 0;
+}
+
+.ag-pwa-banner-global .ag-pwa-banner-left svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ag-pwa-banner-global .ag-pwa-banner-actions {
+  flex-shrink: 0;
+}
+
+.ag-pwa-banner-global .ag-pwa-reload-btn:hover {
+  filter: brightness(1.08);
+}
+
+.ag-pwa-banner-global .ag-pwa-dismiss-btn:hover {
+  color: var(--text-primary);
+  background-color: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+[data-theme='daylight'] .ag-pwa-banner-global {
+  background-color: color-mix(in srgb, var(--accent) 11%, #ffffff);
+  border-bottom-color: color-mix(in srgb, var(--accent) 28%, var(--border-default));
+  color: var(--text-primary);
+}
+
+@media (max-width: 867px) {
+  .ag-pwa-banner-global {
+    padding: calc(6px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px))
+      6px max(12px, env(safe-area-inset-left, 0px));
+  }
+}
+
 .ag-pwa-banner-left {
   display: flex;
   align-items: center;

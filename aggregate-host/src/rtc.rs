@@ -23,7 +23,12 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtcp::packet::Packet as RtcpPacket;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtcp::payload_feedbacks::slice_loss_indication::SliceLossIndication;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::stats::{ICECandidatePairStats, ICECandidateStats, StatsReportType};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
@@ -107,7 +112,10 @@ impl ActiveRtcSession {
         let offer_supports_h264 = cfg!(feature = "h264")
             && params.offer_sdp.to_ascii_lowercase().contains("h264");
 
-        let video_track: Option<Arc<TrackLocalStaticSample>> = if offer_supports_h264 {
+        let (video_track, video_sender): (
+            Option<Arc<TrackLocalStaticSample>>,
+            Option<Arc<RTCRtpSender>>,
+        ) = if offer_supports_h264 {
             let track = Arc::new(TrackLocalStaticSample::new(
                 RTCRtpCodecCapability {
                     mime_type: MIME_TYPE_H264.to_owned(),
@@ -120,15 +128,17 @@ impl ActiveRtcSession {
                 "aggregate-video".to_owned(),
                 "aggregate-stream".to_owned(),
             ));
-            pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+            let rtp_sender = pc
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
                 .await?;
-            Some(track)
+            (Some(track), Some(rtp_sender))
         } else {
-            None
+            (None, None)
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let alive = Arc::new(AtomicBool::new(true));
+        let peer_connected = Arc::new(AtomicBool::new(false));
         let active_display = Arc::new(AtomicUsize::new(initial_idx));
         let max_fps = Arc::new(AtomicU32::new(params.max_fps.clamp(5, 60)));
         let max_bitrate_kbps = Arc::new(AtomicU32::new(params.max_bitrate_kbps.clamp(300, 12_000)));
@@ -137,6 +147,39 @@ impl ActiveRtcSession {
         let tx_seq = Arc::new(AtomicU64::new(1));
         let input = InputController::spawn(initial_bounds.clone());
         let local_host_ips: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        // Drain incoming RTCP packets on the video RTPSender and trigger an instant
+        // IDR keyframe whenever the viewer sends a PLI / FIR / SLI feedback request.
+        if let Some(rtp_sender) = video_sender {
+            let kf_rtcp = Arc::clone(&force_keyframe);
+            let mut rtcp_shutdown = shutdown_tx.subscribe();
+            let sid = params.session_id.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rtcp_shutdown.changed() => {
+                            if *rtcp_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        res = rtp_sender.read_rtcp() => {
+                            match res {
+                                Ok((pkts, _)) => {
+                                    if rtcp_requests_keyframe(&pkts) {
+                                        debug!(session_id = %sid, packets = pkts.len(), "RTCP keyframe request (PLI/FIR) received");
+                                        kf_rtcp.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                Err(err) => {
+                                    debug!(session_id = %sid, error = %err, "Video RTCP reader loop exited");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         // Forward locally gathered ICE candidates over NIP-44 Nostr signaling
         {
@@ -181,9 +224,12 @@ impl ActiveRtcSession {
             }));
         }
 
-        // Monitor peer connection lifecycle & reject same-machine self-connections
+        // Monitor peer connection lifecycle, trigger fresh keyframes on Connected,
+        // and reject same-machine self-connections.
         {
             let alive_ref = Arc::clone(&alive);
+            let peer_connected_ref = Arc::clone(&peer_connected);
+            let kf_on_connect = Arc::clone(&force_keyframe);
             let shutdown = shutdown_tx.clone();
             let sid = params.session_id.clone();
             let sig_pool = params.signal_pool.clone();
@@ -192,6 +238,8 @@ impl ActiveRtcSession {
             let pc_weak = Arc::downgrade(&pc);
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let alive_ref = Arc::clone(&alive_ref);
+                let peer_connected_ref = Arc::clone(&peer_connected_ref);
+                let kf_on_connect = Arc::clone(&kf_on_connect);
                 let shutdown = shutdown.clone();
                 let sid = sid.clone();
                 let sig_pool = sig_pool.clone();
@@ -201,6 +249,25 @@ impl ActiveRtcSession {
                 Box::pin(async move {
                     info!(session_id = %sid, state = ?state, "WebRTC peer connection state changed");
                     if state == RTCPeerConnectionState::Connected {
+                        peer_connected_ref.store(true, Ordering::SeqCst);
+                        kf_on_connect.store(true, Ordering::SeqCst);
+
+                        // Trigger a second IDR keyframe 450ms later in case a mobile browser
+                        // attaches its <video> element slightly after ICE+DTLS completes.
+                        let kf_delayed = Arc::clone(&kf_on_connect);
+                        let alive_delayed = Arc::clone(&alive_ref);
+                        let mut delayed_shutdown = shutdown.subscribe();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(450)) => {
+                                    if alive_delayed.load(Ordering::Relaxed) {
+                                        kf_delayed.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                _ = delayed_shutdown.changed() => {}
+                            }
+                        });
+
                         let allow_self = std::env::var("AGGREGATE_ALLOW_SELF_CONNECT")
                             .ok()
                             .as_deref()
@@ -230,6 +297,7 @@ impl ActiveRtcSession {
                                     if let Err(err) = sig_pool.publish_payload(&disconnect, vec![]) {
                                         debug!(error = %err, "Failed to publish self-connect disconnect signal");
                                     }
+                                    peer_connected_ref.store(false, Ordering::SeqCst);
                                     alive_ref.store(false, Ordering::SeqCst);
                                     let _ = shutdown.send(true);
                                     input_ref.shutdown();
@@ -243,6 +311,7 @@ impl ActiveRtcSession {
                             | RTCPeerConnectionState::Disconnected
                             | RTCPeerConnectionState::Closed
                     ) {
+                        peer_connected_ref.store(false, Ordering::SeqCst);
                         alive_ref.store(false, Ordering::SeqCst);
                         let _ = shutdown.send(true);
                     }
@@ -397,6 +466,7 @@ impl ActiveRtcSession {
             max_fps,
             max_bitrate_kbps,
             force_keyframe,
+            peer_connected,
             shutdown_rx,
         }));
 
@@ -448,18 +518,29 @@ struct CaptureLoopArgs {
     max_fps: Arc<AtomicU32>,
     max_bitrate_kbps: Arc<AtomicU32>,
     force_keyframe: Arc<AtomicBool>,
+    peer_connected: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 async fn capture_stream_loop(mut args: CaptureLoopArgs) {
     #[cfg(feature = "h264")]
     let mut h264_encoder: Option<H264VideoEncoder> = None;
+    #[cfg(feature = "h264")]
+    let mut last_keyframe_at: Option<Instant> = None;
     let mut h264_disabled = args.video_track.is_none();
     let mut consecutive_capture_errors = 0u32;
 
     loop {
         if *args.shutdown_rx.borrow() {
             break;
+        }
+        // Wait until ICE + DTLS reaches Connected before encoding Frame #1 so the
+        // very first H.264 sample delivered over SRTP is always a fresh SPS+PPS+IDR keyframe.
+        if !args.peer_connected.load(Ordering::Relaxed) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                _ = args.shutdown_rx.changed() => break,
+            }
         }
         let loop_start = Instant::now();
         let fps = args.max_fps.load(Ordering::Relaxed).clamp(5, 60);
@@ -497,6 +578,7 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
         #[cfg(feature = "h264")]
         if !h264_disabled {
             if let Some(ref track) = args.video_track {
+                let mut keyframe_sent = false;
                 let enc_res: Result<Vec<u8>> = (|| {
                     if let Some(ref mut enc) = h264_encoder {
                         enc.reconfigure_if_needed(frame.width, frame.height, bitrate_kbps, fps)?;
@@ -509,8 +591,13 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
                         )?);
                     }
                     let enc = h264_encoder.as_mut().unwrap();
-                    if args.force_keyframe.swap(false, Ordering::SeqCst) {
+                    let forced = args.force_keyframe.swap(false, Ordering::SeqCst);
+                    let periodic_due = last_keyframe_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if forced || periodic_due {
                         enc.force_keyframe();
+                        keyframe_sent = true;
                     }
                     enc.encode_rgba(&frame)
                 })();
@@ -524,9 +611,18 @@ async fn capture_stream_loop(mut args: CaptureLoopArgs) {
                         };
                         if let Err(err) = track.write_sample(&sample).await {
                             debug!(error = %err, "H.264 RTP write_sample failed");
+                            if keyframe_sent {
+                                args.force_keyframe.store(true, Ordering::SeqCst);
+                            }
+                        } else if keyframe_sent {
+                            last_keyframe_at = Some(Instant::now());
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if keyframe_sent {
+                            args.force_keyframe.store(true, Ordering::SeqCst);
+                        }
+                    }
                     Err(err) => {
                         warn!(error = %err, "H.264 encoder failed, falling back to E2EE JPEG DataChannel");
                         h264_disabled = true;
@@ -747,6 +843,15 @@ async fn detect_same_machine_connection(
     None
 }
 
+fn rtcp_requests_keyframe(packets: &[Box<dyn RtcpPacket + Send + Sync>]) -> bool {
+    packets.iter().any(|pkt| {
+        let any = pkt.as_any();
+        any.is::<PictureLossIndication>()
+            || any.is::<FullIntraRequest>()
+            || any.is::<SliceLossIndication>()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +920,25 @@ mod tests {
         let parsed_v6 = parse_ice_pair_display(v6).expect("ipv6 pair display should parse");
         assert_eq!(parsed_v6.1, "fe80::1");
         assert_eq!(parsed_v6.3, "::1");
+    }
+
+    #[test]
+    fn rtcp_pli_fir_triggers_keyframe_but_rr_does_not() {
+        use webrtc::rtcp::receiver_report::ReceiverReport;
+
+        let rr: Vec<Box<dyn RtcpPacket + Send + Sync>> = vec![Box::new(ReceiverReport::default())];
+        assert!(!rtcp_requests_keyframe(&rr));
+
+        let pli: Vec<Box<dyn RtcpPacket + Send + Sync>> =
+            vec![Box::new(PictureLossIndication::default())];
+        assert!(rtcp_requests_keyframe(&pli));
+
+        let fir: Vec<Box<dyn RtcpPacket + Send + Sync>> =
+            vec![Box::new(FullIntraRequest::default())];
+        assert!(rtcp_requests_keyframe(&fir));
+
+        let sli: Vec<Box<dyn RtcpPacket + Send + Sync>> =
+            vec![Box::new(SliceLossIndication::default())];
+        assert!(rtcp_requests_keyframe(&sli));
     }
 }

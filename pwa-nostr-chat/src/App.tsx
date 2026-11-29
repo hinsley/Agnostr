@@ -2696,7 +2696,40 @@ export function App() {
       data-bitchat-view={isBitchatWorkspace ? bitchatView : undefined}
       data-mobile-screen={mobileScreen}
       data-right-drawer={mobileUserListOpen ? 'open' : 'closed'}
+      data-update-banner={pwa.updateAvailable ? 'true' : undefined}
     >
+      {/* Global PWA Update-Ready Banner (visible across every workspace & tab) */}
+      {pwa.updateAvailable && (
+        <div
+          className="ag-pwa-banner update ag-pwa-banner-global"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="ag-pwa-banner-left">
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>New version ready</span>
+          </div>
+          <div className="ag-pwa-banner-actions">
+            <button
+              type="button"
+              className="ag-pwa-reload-btn"
+              onClick={() => void pwa.applyUpdate()}
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              className="ag-pwa-dismiss-btn"
+              onClick={pwa.dismissUpdate}
+              title="Dismiss update notice"
+              aria-label="Dismiss update notice"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <div
         ref={shellBodyRef}
         className={`ag-shell-body ${isSwipingLeft ? 'is-swiping-left' : ''} ${isSwipingRight ? 'is-swiping-right' : ''}`}
@@ -2958,39 +2991,12 @@ export function App() {
                     onOpenZap={handleOpenZap}
                   />
 
-                  {/* Compact PWA Offline & Update-Ready Status Strips */}
+                  {/* Compact PWA Offline Status Strip */}
                   {pwa.isOffline && (
                     <div className="ag-pwa-banner offline" role="status" aria-live="polite">
                       <div className="ag-pwa-banner-left">
                         <WifiOff size={14} />
                         <span>{engine.nearby.state.peers.some(p => p.gateway) && isBitchatRoom ? 'Offline · Bluetooth gateway available for public geohash text' : 'Offline · Viewing cached messages'}</span>
-                      </div>
-                    </div>
-                  )}
-
-                  {pwa.updateAvailable && (
-                    <div className="ag-pwa-banner update" role="status" aria-live="polite">
-                      <div className="ag-pwa-banner-left">
-                        <RefreshCw size={14} />
-                        <span>New version ready</span>
-                      </div>
-                      <div className="ag-pwa-banner-actions">
-                        <button
-                          type="button"
-                          className="ag-pwa-reload-btn"
-                          onClick={() => void pwa.applyUpdate()}
-                        >
-                          Reload
-                        </button>
-                        <button
-                          type="button"
-                          className="ag-pwa-dismiss-btn"
-                          onClick={pwa.dismissUpdate}
-                          title="Dismiss update notice"
-                          aria-label="Dismiss update notice"
-                        >
-                          <X size={14} />
-                        </button>
                       </div>
                     </div>
                   )}

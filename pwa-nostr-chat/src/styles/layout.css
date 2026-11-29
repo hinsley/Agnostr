@@ -521,6 +521,13 @@ body,
     }
   }
 
+  /* Global update banner already absorbs top safe-area inset above .ag-shell-body */
+  .ag-app[data-update-banner='true'] .ag-header,
+  .ag-app[data-update-banner='true'] .ag-conv-pane,
+  .ag-app[data-update-banner='true'] .ag-users-pane {
+    padding-top: 0;
+  }
+
   .ag-header-top {
     padding: 0 8px;
     gap: 0.3rem;
