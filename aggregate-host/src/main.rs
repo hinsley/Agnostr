@@ -67,6 +67,9 @@ enum Commands {
     /// Install and start aggregate-host as a background OS login service
     InstallService,
 
+    /// Restart the running background OS login service without modifying or re-signing the app bundle
+    RestartService,
+
     /// Stop and remove the background OS login service
     UninstallService,
 
@@ -299,6 +302,11 @@ async fn main() -> Result<()> {
             service::print_os_permission_hint();
             Ok(())
         }
+        Commands::RestartService => {
+            let msg = service::restart_service()?;
+            println!("{msg}");
+            Ok(())
+        }
         Commands::UninstallService => {
             let msg = service::uninstall_service()?;
             println!("{msg}");
@@ -314,7 +322,7 @@ async fn main() -> Result<()> {
                     println!("  1. Enable 'Aggregate Host' in Screen & System Audio Recording");
                     println!("     (or click '+' and choose {}).", bundle.display());
                     println!("  2. Enable 'Aggregate Host' in Accessibility.");
-                    println!("  3. Run `aggregate-host install-service` once after toggling Screen Recording ON so macOS applies the permission.");
+                    println!("  3. Run `aggregate-host restart-service` once after toggling Screen Recording ON so macOS applies the permission.");
                     return Ok(());
                 }
             }

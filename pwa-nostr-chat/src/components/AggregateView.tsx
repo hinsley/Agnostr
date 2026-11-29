@@ -356,7 +356,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
               <>
                 Open <strong>Privacy &amp; Security → Accessibility</strong> and enable{' '}
                 <strong>Aggregate Host</strong>, then run{' '}
-                <code className="ag-inline-code">aggregate-host install-service</code> once to
+                <code className="ag-inline-code">aggregate-host restart-service</code> once to
                 restart with the new permissions.
               </>
             ),

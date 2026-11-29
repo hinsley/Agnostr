@@ -1,4 +1,8 @@
 use anyhow::{anyhow, Context, Result};
+#[cfg(any(target_os = "macos", test))]
+use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "macos", test))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,7 +34,7 @@ pub fn print_os_permission_hint() {
             println!("     (If not listed yet, click '+' and select ~/Applications/Aggregate Host.app)");
             println!("  2. System Settings -> Privacy & Security -> Accessibility -> enable Aggregate Host");
             println!("  3. Run `aggregate-host request-permissions` anytime to re-trigger macOS prompts,");
-            println!("     then run `aggregate-host install-service` once to restart with your new permissions.");
+            println!("     then run `aggregate-host restart-service` once to restart with your new permissions.");
         }
         "linux" => {
             println!("\nLinux Desktop Notes:");
@@ -246,8 +250,43 @@ pub fn is_running_inside_macos_bundle() -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn file_sha256_hex(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_source_stamp_path() -> Option<PathBuf> {
+    crate::config::default_config_dir()
+        .ok()
+        .map(|d| d.join("bundle-source.sha256"))
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_bundle_is_valid(bundle_root: &Path) -> bool {
+    Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bundle_root)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Creates or updates `~/Applications/Aggregate Host.app` and ad-hoc signs it so macOS TCC
 /// displays "Aggregate Host" cleanly in Screen Recording and Accessibility System Settings.
+/// Idempotent: if the binary, Info.plist, and code signature are already up to date, skips
+/// copying and re-signing so the ad-hoc `cdhash` and existing macOS TCC grants remain intact.
 /// Returns the bundle root path (`~/Applications/Aggregate Host.app`).
 #[cfg(target_os = "macos")]
 pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
@@ -256,14 +295,36 @@ pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
     let bundle_root = macos_app_bundle_path()?;
     let contents_dir = bundle_root.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
-    std::fs::create_dir_all(&macos_dir)
-        .with_context(|| format!("Failed to create app bundle dir {}", macos_dir.display()))?;
-
     let dest_exe = macos_bundle_executable_path(&bundle_root);
+    let info_plist_path = contents_dir.join("Info.plist");
+    let plist_body = build_macos_app_info_plist(env!("CARGO_PKG_VERSION"));
+
     let same_file = match (std::fs::canonicalize(source_exe), std::fs::canonicalize(&dest_exe)) {
         (Ok(a), Ok(b)) => a == b,
         _ => source_exe == dest_exe,
     };
+    let source_hash = file_sha256_hex(source_exe)?;
+
+    if dest_exe.exists() && info_plist_path.exists() {
+        let dest_hash = file_sha256_hex(&dest_exe).ok();
+        let stamped_source_hash = bundle_source_stamp_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let binary_matches = same_file
+            || dest_hash.as_deref() == Some(source_hash.as_str())
+            || stamped_source_hash.as_deref() == Some(source_hash.as_str());
+        let plist_matches = std::fs::read_to_string(&info_plist_path)
+            .ok()
+            .as_deref()
+            == Some(plist_body.as_str());
+
+        if binary_matches && plist_matches && codesign_bundle_is_valid(&bundle_root) {
+            return Ok(bundle_root);
+        }
+    }
+
+    std::fs::create_dir_all(&macos_dir)
+        .with_context(|| format!("Failed to create app bundle dir {}", macos_dir.display()))?;
 
     if !same_file {
         let tmp_exe = macos_dir.join(format!("{MACOS_BUNDLE_EXEC_NAME}.tmp"));
@@ -278,9 +339,7 @@ pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
         std::fs::rename(&tmp_exe, &dest_exe)?;
     }
 
-    let info_plist_path = contents_dir.join("Info.plist");
-    let plist_body = build_macos_app_info_plist(env!("CARGO_PKG_VERSION"));
-    std::fs::write(&info_plist_path, plist_body).with_context(|| {
+    std::fs::write(&info_plist_path, &plist_body).with_context(|| {
         format!("Failed to write bundle Info.plist {}", info_plist_path.display())
     })?;
 
@@ -298,7 +357,14 @@ pub fn ensure_macos_app_bundle(source_exe: &Path) -> Result<PathBuf> {
         Err(err) => {
             tracing::warn!(error = %err, "codesign unavailable; continuing without ad-hoc signature");
         }
-        Ok(_) => {}
+        Ok(_) => {
+            if let Some(stamp_path) = bundle_source_stamp_path() {
+                if let Some(parent) = stamp_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&stamp_path, &source_hash);
+            }
+        }
     }
 
     Ok(bundle_root)
@@ -445,6 +511,9 @@ pub fn uninstall_service() -> Result<String> {
             removed_bundle = true;
         }
     }
+    if let Some(stamp_path) = bundle_source_stamp_path() {
+        let _ = std::fs::remove_file(stamp_path);
+    }
 
     if removed_bundle {
         Ok(format!(
@@ -454,6 +523,33 @@ pub fn uninstall_service() -> Result<String> {
     } else {
         Ok(format!("Removed macOS LaunchAgent {}", plist_path.display()))
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn restart_service() -> Result<String> {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Unable to determine current macOS user ID"))?;
+
+    let target = format!("gui/{uid}/{MACOS_LABEL}");
+    let out = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .output()
+        .context("Failed to execute launchctl kickstart")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!(
+            "Could not restart {target} ({stderr}). If not installed yet, run `aggregate-host install-service` first."
+        ));
+    }
+    Ok(format!(
+        "Restarted macOS LaunchAgent ({target}) without modifying Aggregate Host.app."
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -531,6 +627,20 @@ pub fn uninstall_service() -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn restart_service() -> Result<String> {
+    let status = Command::new("systemctl")
+        .args(["--user", "restart", LINUX_UNIT])
+        .status()
+        .context("Failed to execute systemctl --user restart")?;
+    if !status.success() {
+        return Err(anyhow!(
+            "systemctl --user restart {LINUX_UNIT} failed with status {status}"
+        ));
+    }
+    Ok(format!("Restarted systemd user service {LINUX_UNIT}"))
+}
+
+#[cfg(target_os = "linux")]
 pub fn service_status() -> String {
     match linux_unit_path() {
         Ok(path) if path.exists() => {
@@ -578,6 +688,21 @@ pub fn uninstall_service() -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
+pub fn restart_service() -> Result<String> {
+    let _ = Command::new("schtasks")
+        .args(["/End", "/TN", WINDOWS_TASK])
+        .status();
+    let status = Command::new("schtasks")
+        .args(["/Run", "/TN", WINDOWS_TASK])
+        .status()
+        .context("Failed to execute schtasks /Run")?;
+    if !status.success() {
+        return Err(anyhow!("schtasks /Run {WINDOWS_TASK} failed with status {status}"));
+    }
+    Ok(format!("Restarted Windows task {WINDOWS_TASK}"))
+}
+
+#[cfg(target_os = "windows")]
 pub fn service_status() -> String {
     let ok = Command::new("schtasks")
         .args(["/Query", "/TN", WINDOWS_TASK])
@@ -602,6 +727,11 @@ pub fn uninstall_service() -> Result<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn restart_service() -> Result<String> {
+    Err(anyhow!("Background service restart is not supported on this OS"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn service_status() -> String {
     "Unsupported OS".to_string()
 }
@@ -619,5 +749,23 @@ mod tests {
         assert!(plist.contains("<key>LSUIElement</key>"));
         assert!(plist.contains("<key>NSScreenCaptureUsageDescription</key>"));
         assert!(plist.contains("<key>NSAccessibilityUsageDescription</key>"));
+    }
+
+    #[test]
+    fn file_sha256_hex_matches_known_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "agg-sha-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"agnostr-aggregate-idempotent").unwrap();
+        let h1 = file_sha256_hex(&path).unwrap();
+        let h2 = file_sha256_hex(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(
+            h1,
+            hex::encode(Sha256::digest(b"agnostr-aggregate-idempotent"))
+        );
     }
 }

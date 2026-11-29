@@ -45,6 +45,9 @@ aggregate-host install-service
 # Trigger macOS Screen Recording & Accessibility prompts for ~/Applications/Aggregate Host.app
 aggregate-host request-permissions
 
+# Restart the background service cleanly without re-signing Aggregate Host.app
+aggregate-host restart-service
+
 # Check status, host npub, displays, permissions, and service state
 aggregate-host status
 
@@ -54,6 +57,6 @@ aggregate-host uninstall-service
 
 ## OS Permissions
 
-- **macOS**: `install-service` packages the daemon into `~/Applications/Aggregate Host.app` and `request-permissions` registers it with macOS privacy prompts. Enable **Aggregate Host** in *System Settings -> Privacy & Security -> Screen & System Audio Recording* (click **+** and select `~/Applications/Aggregate Host.app` if not listed yet) and in *Accessibility*, then run `aggregate-host install-service` once to restart with the new permissions.
+- **macOS**: `install-service` packages the daemon into `~/Applications/Aggregate Host.app` (idempotently preserving its code signature on re-runs) and `request-permissions` registers it with macOS privacy prompts. Enable **Aggregate Host** in *System Settings -> Privacy & Security -> Screen & System Audio Recording* (click **+** and select `~/Applications/Aggregate Host.app` if not listed yet) and in *Accessibility*, then run `aggregate-host restart-service` once to restart with the new permissions.
 - **Linux**: Works directly on X11; on Wayland, approve the desktop portal prompt when connecting.
 - **Windows**: Allow peer-to-peer WebRTC traffic through Windows Defender Firewall if prompted.
