@@ -67,20 +67,22 @@ export const PostEmbedCard: React.FC<PostEmbedCardProps> = React.memo(
     })
     const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null)
 
+    const { statusId, handle, canonicalUrl, rawUrl } = link
+
     useEffect(() => {
-      const cached = getCachedPostCardPreview(link.statusId)
+      const cached = getCachedPostCardPreview(statusId)
       if (cached !== undefined) return
 
       let active = true
-      void fetchPostCardPreview(link).then((result) => {
+      void fetchPostCardPreview({ statusId, handle, canonicalUrl, rawUrl }).then((result) => {
         if (!active) return
-        setFetched({ statusId: link.statusId, card: result })
+        setFetched({ statusId, card: result })
       })
 
       return () => {
         active = false
       }
-    }, [link])
+    }, [statusId, handle, canonicalUrl, rawUrl])
 
     const cachedSync = getCachedPostCardPreview(link.statusId)
     const card =
