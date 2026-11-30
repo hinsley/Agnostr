@@ -50,6 +50,7 @@ import { copyImageToClipboard, isCopyableImageElement } from '../utils/clipboard
 import { pubkeyToColor, formatHandle } from '../utils/identicon'
 import { RichMessageContent } from '../utils/markdown'
 import { AvatarImg } from './AvatarImg'
+import { useOptionalContentFilter } from './ContentFilterContext'
 import { useContextMenu, type ContextMenuItem, type ContextMenuReaction } from './ContextMenu'
 import { ReactionPickerPopover } from './ReactionPickerPopover'
 import { requestUntrustedLinkOpen, tryOpenInternalAgoraLink } from './UntrustedLinkModal'
@@ -60,6 +61,144 @@ import { PostEmbedCard } from './PostEmbedCard'
 import { extractPostEmbedLinks } from '../lib/postEmbed'
 import { parseInlineChatVoice } from '../lib/inlineChatVoice'
 import { parseInlineChatImage } from '../lib/inlineChatImage'
+
+function sanitizeHttpsEmojiUrl(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2048 || !/^https:\/\//i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+      return null
+    }
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+interface CustomReactionEmojiProps {
+  emoji: string
+  customEmojiUrl?: string
+  pubkeys: readonly string[]
+  reactedByMe: boolean
+}
+
+const CustomReactionEmoji: React.FC<CustomReactionEmojiProps> = React.memo(
+  ({ emoji, customEmojiUrl, pubkeys, reactedByMe }) => {
+    const ctx = useOptionalContentFilter()
+    const safeUrl = useMemo(() => sanitizeHttpsEmojiUrl(customEmojiUrl), [customEmojiUrl])
+    const [failedUrl, setFailedUrl] = useState<string | null>(null)
+
+    const normalizedPubkeys = useMemo(
+      () => pubkeys.map((pk) => pk.trim().toLowerCase()).filter(Boolean),
+      [pubkeys]
+    )
+    const primaryReactor =
+      normalizedPubkeys.find((pk) => !(ctx?.isPeerBlocked && ctx.isPeerBlocked(pk))) ??
+      normalizedPubkeys[0] ??
+      ''
+    const allReactorsBlocked = Boolean(
+      ctx?.isPeerBlocked &&
+        !reactedByMe &&
+        normalizedPubkeys.length > 0 &&
+        normalizedPubkeys.every((pk) => !ctx.ownPubkeys.has(pk) && ctx.isPeerBlocked!(pk))
+    )
+    const endorsedBySelfOrTrusted = Boolean(
+      ctx &&
+        (reactedByMe ||
+          normalizedPubkeys.some((pk) => {
+            if (ctx.ownPubkeys.has(pk)) return true
+            if (ctx.isPeerBlocked && ctx.isPeerBlocked(pk)) return false
+            return !ctx.contentFilter.shouldScreenMedia(pk, false)
+          }))
+    )
+    const needsScreening = Boolean(
+      ctx && safeUrl && !allReactorsBlocked && !endorsedBySelfOrTrusted
+    )
+    const cacheKey = safeUrl ? `emoji:${safeUrl}` : null
+
+    const verdict =
+      needsScreening && cacheKey && ctx
+        ? (ctx.contentFilter.verdicts[cacheKey] ?? ctx.contentFilter.getVerdict(cacheKey))
+        : null
+    const safeObjUrl =
+      needsScreening && cacheKey && ctx
+        ? ctx.contentFilter.getSafeImageObjectUrl(cacheKey)
+        : null
+
+    useEffect(() => {
+      if (!ctx || !needsScreening || !safeUrl || !cacheKey) return
+      const currentVerdict =
+        ctx.contentFilter.verdicts[cacheKey] ?? ctx.contentFilter.getVerdict(cacheKey)
+      const currentSafeUrl = ctx.contentFilter.getSafeImageObjectUrl(cacheKey)
+      const shouldStart =
+        !currentVerdict ||
+        currentVerdict.status === 'idle' ||
+        (currentVerdict.status === 'safe' && !currentSafeUrl)
+      if (!shouldStart) return
+
+      void ctx.contentFilter.screenExternalImageUrl(
+        cacheKey,
+        safeUrl,
+        primaryReactor || 'anon',
+        { pinSafeUrl: false }
+      )
+    }, [ctx, needsScreening, safeUrl, cacheKey, primaryReactor, verdict?.status, safeObjUrl])
+
+    if (!safeUrl) {
+      return <span>{emoji}</span>
+    }
+
+    if (allReactorsBlocked) {
+      return <span className="ag-reaction-shortcode">{emoji}</span>
+    }
+
+    if (needsScreening) {
+      const canShowScreened = Boolean(
+        verdict?.status === 'safe' &&
+          verdict.safe &&
+          !verdict.flagged &&
+          safeObjUrl &&
+          failedUrl !== safeObjUrl
+      )
+      if (!canShowScreened || !safeObjUrl) {
+        return <span className="ag-reaction-shortcode">{emoji}</span>
+      }
+      return (
+        <img
+          src={safeObjUrl}
+          alt={emoji}
+          title={emoji}
+          className="ag-reaction-custom-emoji"
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setFailedUrl(safeObjUrl)}
+        />
+      )
+    }
+
+    if (failedUrl === safeUrl) {
+      return <span className="ag-reaction-shortcode">{emoji}</span>
+    }
+
+    return (
+      <img
+        src={safeUrl}
+        alt={emoji}
+        title={emoji}
+        className="ag-reaction-custom-emoji"
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onError={() => setFailedUrl(safeUrl)}
+      />
+    )
+  }
+)
+
+CustomReactionEmoji.displayName = 'CustomReactionEmoji'
 
 function formatMintHost(url: string): string {
   try {
@@ -642,6 +781,9 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
 
       return {
         emoji: activeHoveredReaction.emoji,
+        customEmojiUrl: activeHoveredReaction.customEmojiUrl,
+        pubkeys: activeHoveredReaction.pubkeys ?? [],
+        reactedByMe: activeHoveredReaction.reactedByMe,
         visibleNames,
         extraCount,
         totalCount,
@@ -1928,7 +2070,12 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                     onBlur={hideReactionTooltip}
                     aria-label={`React with ${rx.emoji} (${rx.count})`}
                   >
-                    <span>{rx.emoji}</span>
+                    <CustomReactionEmoji
+                      emoji={rx.emoji}
+                      customEmojiUrl={rx.customEmojiUrl}
+                      pubkeys={rx.pubkeys}
+                      reactedByMe={rx.reactedByMe}
+                    />
                     <span className="ag-reaction-count tabular">{rx.count}</span>
                   </button>
                 ))}
@@ -1994,7 +2141,12 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               }}
             >
               <span className="ag-reaction-tooltip-emoji" aria-hidden="true">
-                {reactionTooltipContent.emoji}
+                <CustomReactionEmoji
+                  emoji={reactionTooltipContent.emoji}
+                  customEmojiUrl={reactionTooltipContent.customEmojiUrl}
+                  pubkeys={reactionTooltipContent.pubkeys}
+                  reactedByMe={reactionTooltipContent.reactedByMe}
+                />
               </span>
               <div className="ag-reaction-tooltip-body">
                 {reactionTooltipContent.visibleNames.length > 0 ? (

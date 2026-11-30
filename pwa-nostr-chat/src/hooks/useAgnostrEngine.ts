@@ -74,6 +74,7 @@ import {
   KIND_GEOHASH_PRESENCE,
   KIND_LOCATION_NOTE,
   KIND_NAMED_BITCHAT_CHAT,
+  KIND_NIP25_REACTION,
   mineNip13NonceTag,
   parseClientTag,
   parseGeohashChatEvent,
@@ -266,15 +267,75 @@ function extractLatestVisiblePreview(
   return null
 }
 
+const MAX_REACTION_ACTION_TS = 5000
+
+interface ReactionActionRecord {
+  createdAt: number
+  isRemoval: boolean
+  eventId: string
+}
+
+function shouldApplyReactionAction(
+  map: Map<string, ReactionActionRecord>,
+  key: string,
+  next: ReactionActionRecord
+): boolean {
+  const prev = map.get(key)
+  if (prev) {
+    if (next.createdAt < prev.createdAt) return false
+    if (next.createdAt === prev.createdAt) {
+      const nextRank = next.isRemoval ? 1 : 0
+      const prevRank = prev.isRemoval ? 1 : 0
+      if (nextRank < prevRank) return false
+      if (nextRank === prevRank && next.eventId <= prev.eventId) return false
+    }
+    map.delete(key)
+  } else if (map.size >= MAX_REACTION_ACTION_TS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, next)
+  return true
+}
+
 function applyReactionToMessage(
   msg: GeoMessage,
   reaction: ParsedReaction,
   ownPubkeys: Set<string>
 ): GeoMessage {
   const existingIdx = msg.reactions.findIndex((r) => r.emoji === reaction.emoji)
+  if (reaction.isRemoval) {
+    if (existingIdx === -1) return msg
+    const rec = msg.reactions[existingIdx]
+    if (!rec.pubkeys.includes(reaction.pubkey)) return msg
+    const pubkeys = rec.pubkeys.filter((pk) => pk !== reaction.pubkey)
+    if (pubkeys.length === 0) {
+      return {
+        ...msg,
+        reactions: msg.reactions.filter((_, idx) => idx !== existingIdx),
+      }
+    }
+    const updatedReactions = [...msg.reactions]
+    updatedReactions[existingIdx] = {
+      ...rec,
+      count: pubkeys.length,
+      pubkeys,
+      reactedByMe: pubkeys.some((pk) => ownPubkeys.has(pk)),
+    }
+    return { ...msg, reactions: updatedReactions }
+  }
+
   if (existingIdx !== -1) {
     const rec = msg.reactions[existingIdx]
-    if (rec.pubkeys.includes(reaction.pubkey)) return msg
+    const customEmojiUrl = rec.customEmojiUrl ?? reaction.customEmojiUrl
+    if (rec.pubkeys.includes(reaction.pubkey)) {
+      if (customEmojiUrl && customEmojiUrl !== rec.customEmojiUrl) {
+        const updatedReactions = [...msg.reactions]
+        updatedReactions[existingIdx] = { ...rec, customEmojiUrl }
+        return { ...msg, reactions: updatedReactions }
+      }
+      return msg
+    }
     const pubkeys = [...rec.pubkeys, reaction.pubkey]
     const updatedReactions = [...msg.reactions]
     updatedReactions[existingIdx] = {
@@ -282,6 +343,7 @@ function applyReactionToMessage(
       count: pubkeys.length,
       pubkeys,
       reactedByMe: rec.reactedByMe || ownPubkeys.has(reaction.pubkey),
+      ...(customEmojiUrl ? { customEmojiUrl } : {}),
     }
     return { ...msg, reactions: updatedReactions }
   }
@@ -294,6 +356,7 @@ function applyReactionToMessage(
         count: 1,
         pubkeys: [reaction.pubkey],
         reactedByMe: ownPubkeys.has(reaction.pubkey),
+        ...(reaction.customEmojiUrl ? { customEmojiUrl: reaction.customEmojiUrl } : {}),
       },
     ],
   }
@@ -782,6 +845,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     Record<string, Array<{ id: string; pubkey: string; isDirectPing: boolean }>>
   >({})
   const geoSeenIdsRef = useRef<Set<string>>(new Set())
+  const reactionActionTsRef = useRef<Map<string, ReactionActionRecord>>(new Map())
   const [initialGeoNotifMode] = useState<NotificationFilterMode>(
     () => loadNotificationSettings().geoMessages
   )
@@ -2011,9 +2075,16 @@ export function useAgnostrEngine(): AgnostrEngine {
               limit: 80,
             },
             {
-              kinds: [KIND_EPHEMERAL_REACTION],
+              kinds: [KIND_EPHEMERAL_REACTION, KIND_NIP25_REACTION],
               '#d': [topicSlug],
               since,
+              limit: 200,
+            },
+            {
+              kinds: [KIND_NIP25_REACTION],
+              '#t': [topicSlug],
+              since,
+              limit: 200,
             },
           ]
         : [
@@ -2022,6 +2093,12 @@ export function useAgnostrEngine(): AgnostrEngine {
               '#g': [gh],
               since,
               limit: 250,
+            },
+            {
+              kinds: [KIND_NIP25_REACTION],
+              '#g': [gh],
+              since,
+              limit: 200,
             },
           ]
 
@@ -2073,10 +2150,20 @@ export function useAgnostrEngine(): AgnostrEngine {
             return
           }
 
-          // Ephemeral reaction (kind 20007)
-          if (ev.kind === KIND_EPHEMERAL_REACTION) {
+          // Ephemeral (kind 20007) or NIP-25 (kind 7) reaction
+          if (ev.kind === KIND_EPHEMERAL_REACTION || ev.kind === KIND_NIP25_REACTION) {
             const parsed = parseReactionEvent(ev, gh)
             if (!parsed || parsed.geohash !== gh) return
+            const actionKey = `${parsed.targetEventId}\0${parsed.emoji}\0${parsed.pubkey}`
+            if (
+              !shouldApplyReactionAction(reactionActionTsRef.current, actionKey, {
+                createdAt: parsed.createdAt,
+                isRemoval: Boolean(parsed.isRemoval),
+                eventId: parsed.id,
+              })
+            ) {
+              return
+            }
             const evClient = parseClientTag(ev.tags, ev.kind)
             const isAgnostr = isAgnostrClientTag(ev.tags)
             if (evClient || isAgnostr) {
@@ -2229,7 +2316,13 @@ export function useAgnostrEngine(): AgnostrEngine {
               const queuedReactions = pendingReactions.get(hydrated.id)
               if (queuedReactions && queuedReactions.length > 0) {
                 pendingReactions.delete(hydrated.id)
-                for (const qr of queuedReactions) {
+                const ordered = [...queuedReactions].sort(
+                  (a, b) =>
+                    a.createdAt - b.createdAt ||
+                    (a.isRemoval ? 1 : 0) - (b.isRemoval ? 1 : 0) ||
+                    a.id.localeCompare(b.id)
+                )
+                for (const qr of ordered) {
                   hydrated = applyReactionToMessage(hydrated, qr, ownPubkeysRef.current)
                 }
               }
@@ -4330,6 +4423,12 @@ export function useAgnostrEngine(): AgnostrEngine {
       try {
         const signed = await identityManager.signEvent(template, gh)
         const myPk = signed.pubkey.toLowerCase()
+        const actionKey = `${message.id}\0${cleanEmoji}\0${myPk}`
+        shouldApplyReactionAction(reactionActionTsRef.current, actionKey, {
+          createdAt: signed.created_at,
+          isRemoval: false,
+          eventId: signed.id,
+        })
 
         // Optimistic reaction update (scoped strictly to message's own channel)
         updateChannelMessages(
@@ -4344,7 +4443,13 @@ export function useAgnostrEngine(): AgnostrEngine {
                 changed = true
                 const pubkeys = [...m.reactions[idx].pubkeys, myPk]
                 const copy = [...m.reactions]
-                copy[idx] = { emoji: cleanEmoji, count: pubkeys.length, pubkeys, reactedByMe: true }
+                copy[idx] = {
+                  ...m.reactions[idx],
+                  emoji: cleanEmoji,
+                  count: pubkeys.length,
+                  pubkeys,
+                  reactedByMe: true,
+                }
                 return { ...m, reactions: copy }
               }
               changed = true
@@ -6751,6 +6856,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     setSettings(DEFAULT_SETTINGS)
     setPinnedChannels([])
     geoSeenIdsRef.current.clear()
+    reactionActionTsRef.current.clear()
     geoUnreadItemsRef.current = {}
     geoUnreadCountsRef.current = {}
     setGeoUnreadCounts({})

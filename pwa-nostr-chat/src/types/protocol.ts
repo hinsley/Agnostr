@@ -132,6 +132,7 @@ export interface ReactionSummary {
   count: number
   pubkeys: string[]
   reactedByMe: boolean
+  customEmojiUrl?: string
 }
 
 export interface ReplyReference {

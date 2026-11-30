@@ -21,7 +21,13 @@ import type {
 } from '../types/protocol.ts'
 import type { TorrentAttachment } from '../types/torrent.ts'
 import { isDmTargetId } from './dmMessageActions.ts'
-import { KIND_DM_RUMOR, KIND_GIFT_WRAP, KIND_SEAL } from './bitchatProtocol.ts'
+import {
+  KIND_DM_RUMOR,
+  KIND_GIFT_WRAP,
+  KIND_NIP25_REACTION,
+  KIND_SEAL,
+  normalizeReactionContent,
+} from './bitchatProtocol.ts'
 import { bytesToHex, type SigningKeyMaterial } from './identity.ts'
 import { normalizeTorrentAttachment } from './torrentProtocol.ts'
 
@@ -259,6 +265,8 @@ export interface DecryptedDm {
   embeddedMessageId?: string
   replyToId?: string
   reactionToId?: string
+  reactionRemoval?: boolean
+  customEmojiUrl?: string
   ackType?: 'delivered' | 'read'
 }
 
@@ -602,7 +610,7 @@ export async function decryptGiftWrapEvent(
       return null
     }
     if (
-      (rumor.kind !== KIND_DM_RUMOR && rumor.kind !== 7) ||
+      (rumor.kind !== KIND_DM_RUMOR && rumor.kind !== KIND_NIP25_REACTION) ||
       typeof rumor.pubkey !== 'string' ||
       rumor.pubkey.toLowerCase() !== seal.pubkey.toLowerCase() ||
       typeof rumor.content !== 'string'
@@ -612,10 +620,22 @@ export async function decryptGiftWrapEvent(
 
     const refId = privateTarget(rumor.tags, recipient.pubkey, seal.pubkey)
     if (refId === null) return null
-    if (rumor.kind === 7) {
-      if (!refId || !validReaction(rumor.content)) return null
-      return { id: giftWrap.id, senderPubkey: seal.pubkey, protocol: 'bitchat', content: rumor.content,
-        reactionToId: refId, createdAt: clampDmCreatedAtSec(rumor.created_at ?? giftWrap.created_at) }
+    if (rumor.kind === KIND_NIP25_REACTION) {
+      if (!refId) return null
+      const safeTags = normalizeRumorTags(rumor.tags)
+      const normalized = normalizeReactionContent(rumor.content, safeTags)
+      if (!normalized) return null
+      const reactionRemoval = hasReactionRemoveAction(rumor.tags)
+      return {
+        id: giftWrap.id,
+        senderPubkey: seal.pubkey,
+        protocol: 'bitchat',
+        content: normalized.emoji,
+        reactionToId: refId,
+        createdAt: clampDmCreatedAtSec(rumor.created_at ?? giftWrap.created_at),
+        ...(reactionRemoval ? { reactionRemoval: true } : {}),
+        ...(normalized.customEmojiUrl ? { customEmojiUrl: normalized.customEmojiUrl } : {}),
+      }
     }
     const decodedEmbedded = decodeBitchatEmbeddedPayload(rumor.content)
     const rawRumorSec = typeof rumor.created_at === 'number' ? rumor.created_at : giftWrap.created_at
@@ -675,13 +695,30 @@ export async function decryptGiftWrapEvent(
     const seal = JSON.parse(await decrypt(giftWrap.pubkey, giftWrap.content)) as NostrEvent
     if (!seal || seal.kind !== KIND_SEAL || !verifyEvent(seal)) return null
     const rumor = JSON.parse(await decrypt(seal.pubkey, seal.content)) as NostrEvent
-    if (!rumor || (rumor.kind !== KIND_DM_RUMOR && rumor.kind !== 7) ||
+    if (!rumor || (rumor.kind !== KIND_DM_RUMOR && rumor.kind !== KIND_NIP25_REACTION) ||
         rumor.pubkey !== seal.pubkey || typeof rumor.content !== 'string') return null
     if (rumor.id && rumor.id !== getEventHash(rumor)) return null
     const refId = privateTarget(rumor.tags, recipient.pubkey, seal.pubkey, rumor.kind === KIND_DM_RUMOR)
-    if (refId === null || (rumor.kind === 7 && (!refId || !validReaction(rumor.content)))) return null
-    const embeddedMessageId =
-      rumor.kind === KIND_DM_RUMOR ? privateEmbeddedMessageId(rumor.tags) : undefined
+    if (refId === null) return null
+    if (rumor.kind === KIND_NIP25_REACTION) {
+      if (!refId) return null
+      const safeTags = normalizeRumorTags(rumor.tags)
+      const normalized = normalizeReactionContent(rumor.content, safeTags)
+      if (!normalized) return null
+      const reactionRemoval = hasReactionRemoveAction(rumor.tags)
+      return {
+        id: rumor.id || giftWrap.id,
+        senderPubkey: seal.pubkey,
+        protocol: 'nip17',
+        content: normalized.emoji,
+        createdAt: clampDmCreatedAtSec(rumor.created_at ?? giftWrap.created_at),
+        timestampMs: privateOrderingTime(rumor.tags, rumor.created_at),
+        reactionToId: refId,
+        ...(reactionRemoval ? { reactionRemoval: true } : {}),
+        ...(normalized.customEmojiUrl ? { customEmojiUrl: normalized.customEmojiUrl } : {}),
+      }
+    }
+    const embeddedMessageId = privateEmbeddedMessageId(rumor.tags)
     return {
       id: rumor.id || giftWrap.id,
       senderPubkey: seal.pubkey,
@@ -690,7 +727,7 @@ export async function decryptGiftWrapEvent(
       createdAt: clampDmCreatedAtSec(rumor.created_at ?? giftWrap.created_at),
       timestampMs: privateOrderingTime(rumor.tags, rumor.created_at),
       ...(embeddedMessageId ? { embeddedMessageId } : {}),
-      ...(rumor.kind === 7 ? { reactionToId: refId } : { replyToId: refId }),
+      replyToId: refId,
     }
   } catch {
     return null
@@ -712,8 +749,18 @@ function privateEmbeddedMessageId(tags: unknown): string | undefined {
   return isDmTargetId(raw) ? raw : undefined
 }
 
-function validReaction(content: string): boolean {
-  return !!content.trim() && content.length <= 32 && !/\s/u.test(content)
+function normalizeRumorTags(tags: unknown): string[][] {
+  if (!Array.isArray(tags)) return []
+  return tags.filter(
+    (tag): tag is string[] => Array.isArray(tag) && tag.every((v) => typeof v === 'string')
+  )
+}
+
+function hasReactionRemoveAction(tags: unknown): boolean {
+  return (
+    Array.isArray(tags) &&
+    tags.some((tag) => Array.isArray(tag) && tag[0] === 'action' && tag[1] === 'remove')
+  )
 }
 
 // Never resolve a group-chat reference against a 1:1 conversation.

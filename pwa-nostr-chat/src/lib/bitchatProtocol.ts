@@ -26,6 +26,7 @@ import {
 } from './bitchatChannel.ts'
 
 export const KIND_LOCATION_NOTE = 1
+export const KIND_NIP25_REACTION = 7
 export const KIND_SEAL = 13
 export const KIND_DM_RUMOR = 14
 export const KIND_GIFT_WRAP = 1059
@@ -1071,6 +1072,80 @@ export function parseNamedBitchatChatEvent(
   }
 }
 
+const NIP30_SHORTCODE_RE = /^:([A-Za-z0-9_]{1,40}):$/
+const MAX_CUSTOM_EMOJI_URL_LEN = 2048
+
+function isBlockedCustomEmojiHost(host: string): boolean {
+  const lower = host.toLowerCase()
+  if (
+    !lower ||
+    lower === 'localhost' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower === '0.0.0.0' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.localhost') ||
+    lower.startsWith('127.') ||
+    lower.startsWith('10.') ||
+    lower.startsWith('192.168.') ||
+    lower.startsWith('169.254.')
+  ) {
+    return true
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(lower)
+  if (m172) {
+    const second = Number.parseInt(m172[1], 10)
+    if (second >= 16 && second <= 31) return true
+  }
+  return false
+}
+
+export function parseNip30CustomEmojiUrl(tags: string[][], content: string): string | undefined {
+  if (!Array.isArray(tags)) return undefined
+  const match = NIP30_SHORTCODE_RE.exec((content ?? '').trim())
+  if (!match) return undefined
+  const shortcode = match[1]
+  for (const tag of tags) {
+    if (!Array.isArray(tag) || tag[0] !== 'emoji' || tag[1] !== shortcode || typeof tag[2] !== 'string') {
+      continue
+    }
+    const rawUrl = tag[2].trim()
+    if (!rawUrl || rawUrl.length > MAX_CUSTOM_EMOJI_URL_LEN) continue
+    try {
+      const parsed = new URL(rawUrl)
+      if (parsed.protocol !== 'https:') continue
+      if (parsed.username || parsed.password) continue
+      if (isBlockedCustomEmojiHost(parsed.hostname)) continue
+      return parsed.href
+    } catch {
+      continue
+    }
+  }
+  return undefined
+}
+
+export function normalizeReactionContent(
+  rawContent: string,
+  tags: string[][]
+): { emoji: string; customEmojiUrl?: string } | null {
+  const trimmed = (rawContent ?? '').trim()
+  if (trimmed === '' || trimmed === '+') {
+    return { emoji: '❤️' }
+  }
+  if (trimmed === '-') {
+    return { emoji: '👎' }
+  }
+  if (NIP30_SHORTCODE_RE.test(trimmed)) {
+    const customEmojiUrl = parseNip30CustomEmojiUrl(tags, trimmed)
+    return customEmojiUrl ? { emoji: trimmed, customEmojiUrl } : { emoji: trimmed }
+  }
+  if (trimmed.length > 24 || /[\s\p{Cc}]/u.test(trimmed)) {
+    return null
+  }
+  return { emoji: trimmed }
+}
+
 export interface ParsedReaction {
   id: string
   geohash: string
@@ -1078,35 +1153,89 @@ export interface ParsedReaction {
   pubkey: string
   emoji: string
   createdAt: number
+  isRemoval?: boolean
+  customEmojiUrl?: string
 }
 
 export function parseReactionEvent(
   event: NostrEvent,
   expectedGeohash: string
 ): ParsedReaction | null {
-  if (event.kind !== KIND_EPHEMERAL_REACTION) return null
+  if (event.kind !== KIND_EPHEMERAL_REACTION && event.kind !== KIND_NIP25_REACTION) return null
+  if (!Array.isArray(event.tags)) return null
+
+  const expRaw = getTagValue(event.tags, 'expiration')
+  if (expRaw !== null) {
+    const expSec = Number.parseInt(expRaw, 10)
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (!Number.isFinite(expSec) || expSec <= nowSec) return null
+  }
+
+  const isNip25 = event.kind === KIND_NIP25_REACTION
   let channelKey: string | null = null
   if (isTopicChannel(expectedGeohash)) {
     const expectedSlug = getTopicSlug(expectedGeohash)
-    const slug = extractTopicChannelTag(event.tags)
-    if (!slug || !expectedSlug || slug !== expectedSlug) return null
-    channelKey = `${TOPIC_CHANNEL_PREFIX}${slug}`
+    if (!expectedSlug) return null
+    if (isNip25) {
+      const kVal = getTagValue(event.tags, 'k')?.trim()
+      if (kVal && kVal !== String(KIND_NAMED_BITCHAT_CHAT)) return null
+      const matchesTopic =
+        extractTopicChannelTag(event.tags) === expectedSlug ||
+        event.tags.some(
+          (t) =>
+            (t[0] === 'd' || t[0] === 't') &&
+            typeof t[1] === 'string' &&
+            normalizeTopicSlug(t[1]) === expectedSlug
+        )
+      if (!matchesTopic) return null
+    } else {
+      const slug = extractTopicChannelTag(event.tags)
+      if (!slug || slug !== expectedSlug) return null
+    }
+    channelKey = `${TOPIC_CHANNEL_PREFIX}${expectedSlug}`
   } else {
-    const gh = extractGeohashTag(event.tags)
     const expected = normalizeBitchatChannelKey(expectedGeohash) ?? normalizeGeohash(expectedGeohash)
-    if (!gh || gh !== expected) return null
-    channelKey = gh
+    if (!expected) return null
+    if (isNip25) {
+      const kVal = getTagValue(event.tags, 'k')?.trim()
+      if (kVal && kVal !== String(KIND_GEOHASH_CHAT)) return null
+      const matchesGeo =
+        extractGeohashTag(event.tags) === expected ||
+        event.tags.some((t) => {
+          if (t[0] !== 'g' || typeof t[1] !== 'string') return false
+          const parsed = parseCelestialChannelKey(t[1])
+          return parsed ? makeCelestialChannelKey(parsed.bodyId, parsed.geohash) === expected : false
+        })
+      if (!matchesGeo) return null
+    } else {
+      const gh = extractGeohashTag(event.tags)
+      if (!gh || gh !== expected) return null
+    }
+    channelKey = expected
   }
-  const targetEventId = getTagValue(event.tags, 'e')
-  const emoji = (event.content ?? '').trim()
-  if (!targetEventId || !emoji || emoji.length > 16) return null
+
+  let targetEventId: string | null = null
+  for (const tag of event.tags) {
+    if (tag[0] === 'e' && typeof tag[1] === 'string') {
+      const trimmed = tag[1].trim()
+      if (trimmed) targetEventId = trimmed
+    }
+  }
+  if (!targetEventId) return null
+
+  const normalized = normalizeReactionContent(event.content ?? '', event.tags)
+  if (!normalized) return null
+
+  const isRemoval = isNip25 && event.tags.some((t) => t[0] === 'action' && t[1] === 'remove')
   return {
     id: event.id,
     geohash: channelKey,
     targetEventId,
     pubkey: event.pubkey.toLowerCase(),
-    emoji,
+    emoji: normalized.emoji,
     createdAt: clampTimestamp(event.created_at),
+    ...(isRemoval ? { isRemoval: true } : {}),
+    ...(normalized.customEmojiUrl ? { customEmojiUrl: normalized.customEmojiUrl } : {}),
   }
 }
 

@@ -2,7 +2,6 @@ import { chatRetries, isUnconfirmed, publishChatWire } from '../lib/chatDelivery
 import {
   applyDmReaction,
   dmTargetId,
-  findDmReactionTarget,
   isDmTargetId,
   mergeDmMessageMetadata,
   type DmReactionUpdate,
@@ -20,6 +19,7 @@ import type {
   DmProtocol,
   DmThread,
   ImageAttachment,
+  ReactionSummary,
   VoiceMemoAttachment,
 } from '../types/protocol.ts'
 import type { TorrentAttachment } from '../types/torrent.ts'
@@ -158,6 +158,150 @@ function isDuplicateIncomingDm(existingMessages: readonly DmMessage[], candidate
   )
 }
 
+const MAX_DM_REACTION_ACTION_TS = 5000
+
+interface IncomingDmReactionUpdate {
+  peer: string
+  target: string
+  sender: string
+  emoji: string
+  own: boolean
+  isRemoval?: boolean
+  customEmojiUrl?: string
+  createdAt: number
+  eventId: string
+}
+
+interface DmReactionActionRecord {
+  peer: string
+  createdAt: number
+  isRemoval: boolean
+  eventId: string
+}
+
+function shouldApplyDmReactionAction(
+  map: Map<string, DmReactionActionRecord>,
+  key: string,
+  next: DmReactionActionRecord
+): boolean {
+  const prev = map.get(key)
+  if (prev) {
+    if (next.createdAt < prev.createdAt) return false
+    if (next.createdAt === prev.createdAt) {
+      const nextRank = next.isRemoval ? 1 : 0
+      const prevRank = prev.isRemoval ? 1 : 0
+      if (nextRank < prevRank) return false
+      if (nextRank === prevRank && next.eventId <= prev.eventId) return false
+    }
+    map.delete(key)
+  } else if (map.size >= MAX_DM_REACTION_ACTION_TS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, next)
+  return true
+}
+
+function matchesDmReactionTarget(message: DmMessage, target: string): boolean {
+  return (
+    dmTargetId(message) === target ||
+    message.id === target ||
+    (typeof message.wireId === 'string' && message.wireId === target)
+  )
+}
+
+function findIncomingDmReactionTarget(
+  threads: DmThread[],
+  update: IncomingDmReactionUpdate
+): DmMessage | undefined {
+  const peerLower = update.peer.toLowerCase()
+  return threads
+    .find((thread) => thread.peerPubkey.toLowerCase() === peerLower)
+    ?.messages.find((message) => matchesDmReactionTarget(message, update.target))
+}
+
+function applyIncomingDmReactionToMessage(
+  message: DmMessage,
+  update: IncomingDmReactionUpdate
+): DmMessage {
+  const reactions = message.reactions ?? []
+  const idx = reactions.findIndex((r) => r.emoji === update.emoji)
+  if (update.isRemoval) {
+    if (idx === -1) return message
+    const rec = reactions[idx]
+    if (!rec.pubkeys.includes(update.sender)) return message
+    const pubkeys = rec.pubkeys.filter((pk) => pk !== update.sender)
+    if (pubkeys.length === 0) {
+      return { ...message, reactions: reactions.filter((_, i) => i !== idx) }
+    }
+    const nextReactions = reactions.slice()
+    nextReactions[idx] = {
+      ...rec,
+      pubkeys,
+      count: pubkeys.length,
+      reactedByMe: update.own ? false : rec.reactedByMe,
+    }
+    return { ...message, reactions: nextReactions }
+  }
+  if (idx !== -1) {
+    const rec = reactions[idx]
+    const customEmojiUrl = rec.customEmojiUrl ?? update.customEmojiUrl
+    if (rec.pubkeys.includes(update.sender)) {
+      const needsOwn = update.own && !rec.reactedByMe
+      const needsUrl = Boolean(customEmojiUrl && customEmojiUrl !== rec.customEmojiUrl)
+      if (!needsOwn && !needsUrl) return message
+      const nextReactions = reactions.slice()
+      nextReactions[idx] = {
+        ...rec,
+        ...(needsOwn ? { reactedByMe: true } : {}),
+        ...(customEmojiUrl ? { customEmojiUrl } : {}),
+      }
+      return { ...message, reactions: nextReactions }
+    }
+    const pubkeys = [...rec.pubkeys, update.sender]
+    const nextReactions = reactions.slice()
+    nextReactions[idx] = {
+      emoji: update.emoji,
+      pubkeys,
+      count: pubkeys.length,
+      reactedByMe: update.own || rec.reactedByMe,
+      ...(customEmojiUrl ? { customEmojiUrl } : {}),
+    }
+    return { ...message, reactions: nextReactions }
+  }
+  if (reactions.length >= 64) return message
+  const next: ReactionSummary = {
+    emoji: update.emoji,
+    pubkeys: [update.sender],
+    count: 1,
+    reactedByMe: update.own,
+    ...(update.customEmojiUrl ? { customEmojiUrl: update.customEmojiUrl } : {}),
+  }
+  return { ...message, reactions: [...reactions, next] }
+}
+
+function applyIncomingDmReaction(
+  threads: DmThread[],
+  update: IncomingDmReactionUpdate
+): DmThread[] {
+  const peerLower = update.peer.toLowerCase()
+  const index = threads.findIndex((thread) => thread.peerPubkey.toLowerCase() === peerLower)
+  if (index === -1) return threads
+  const thread = threads[index]
+  const messageIndex = thread.messages.findIndex((message) =>
+    matchesDmReactionTarget(message, update.target)
+  )
+  if (messageIndex === -1) return threads
+  const message = thread.messages[messageIndex]
+  const next = applyIncomingDmReactionToMessage(message, update)
+  if (next === message) return threads
+  const messages = thread.messages.slice()
+  messages[messageIndex] = next
+  const result = threads.slice()
+  result[index] = { ...thread, messages }
+  return result
+}
+
 export interface UseDirectMessagesOptions {
   pool: RelayPool | null
   identityManager: IdentityManager
@@ -226,28 +370,49 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
   // Hold out-of-order authenticated actions until their parent is genuinely available.
   // Existing parents update directly, without a separate render/effect round trip.
-  const pendingReactions = useRef(new Map<string, DmReactionUpdate>())
-  const acceptIncomingReaction = useCallback((reaction: DmReactionUpdate) => {
-    if (findDmReactionTarget(threadsRef.current, reaction)) {
-      setThreads((prev) => applyDmReaction(prev, reaction))
+  const reactionActionTsRef = useRef(new Map<string, DmReactionActionRecord>())
+  const pendingReactions = useRef(new Map<string, IncomingDmReactionUpdate>())
+  const acceptIncomingReaction = useCallback((reaction: IncomingDmReactionUpdate) => {
+    const actionKey = `${reaction.target}\0${reaction.emoji}\0${reaction.sender}`
+    if (
+      !shouldApplyDmReactionAction(reactionActionTsRef.current, actionKey, {
+        peer: reaction.peer,
+        createdAt: reaction.createdAt,
+        isRemoval: Boolean(reaction.isRemoval),
+        eventId: reaction.eventId,
+      })
+    ) {
+      return
+    }
+    if (findIncomingDmReactionTarget(threadsRef.current, reaction)) {
+      setThreads((prev) => applyIncomingDmReaction(prev, reaction))
       return
     }
     const key = JSON.stringify([reaction.peer, reaction.target, reaction.sender, reaction.emoji])
     const pending = pendingReactions.current
-    if (pending.has(key)) return
-    if (pending.size >= 256) pending.delete(pending.keys().next().value!)
+    if (pending.has(key)) {
+      pending.delete(key)
+    } else if (pending.size >= 256) {
+      pending.delete(pending.keys().next().value!)
+    }
     pending.set(key, reaction)
   }, [])
 
   useLayoutEffect(() => {
-    const matched: DmReactionUpdate[] = []
+    const matched: IncomingDmReactionUpdate[] = []
     for (const [key, reaction] of pendingReactions.current) {
-      if (!findDmReactionTarget(threads, reaction)) continue
+      if (!findIncomingDmReactionTarget(threads, reaction)) continue
       pendingReactions.current.delete(key)
       if (!blockedRef.current.has(reaction.sender)) matched.push(reaction)
     }
     if (matched.length) {
-      setThreads((prev) => matched.reduce(applyDmReaction, prev))
+      matched.sort(
+        (a, b) =>
+          a.createdAt - b.createdAt ||
+          (a.isRemoval ? 1 : 0) - (b.isRemoval ? 1 : 0) ||
+          a.eventId.localeCompare(b.eventId)
+      )
+      setThreads((prev) => matched.reduce(applyIncomingDmReaction, prev))
     }
   }, [threads])
 
@@ -262,11 +427,15 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     setOptimisticReactions(Array.from(outgoingReactions.current.values()))
   }, [])
   const dropReactionsForPeer = useCallback((peer: string) => {
+    const peerLower = peer.toLowerCase()
     for (const [key, r] of pendingReactions.current) {
-      if (r.peer === peer) pendingReactions.current.delete(key)
+      if (r.peer.toLowerCase() === peerLower) pendingReactions.current.delete(key)
     }
     for (const [key, r] of outgoingReactions.current) {
-      if (r.peer === peer) outgoingReactions.current.delete(key)
+      if (r.peer.toLowerCase() === peerLower) outgoingReactions.current.delete(key)
+    }
+    for (const [key, rec] of reactionActionTsRef.current) {
+      if (rec.peer.toLowerCase() === peerLower) reactionActionTsRef.current.delete(key)
     }
     updateOptimisticReactions()
   }, [updateOptimisticReactions])
@@ -657,8 +826,15 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
             if (decrypted.reactionToId) {
               acceptIncomingReaction({
-                peer: senderPk, target: decrypted.reactionToId, sender: senderPk,
-                emoji: decrypted.content, own: false,
+                peer: senderPk,
+                target: decrypted.reactionToId,
+                sender: senderPk,
+                emoji: decrypted.content,
+                own: false,
+                isRemoval: Boolean(decrypted.reactionRemoval),
+                customEmojiUrl: decrypted.customEmojiUrl,
+                createdAt: decrypted.createdAt,
+                eventId: evId,
               })
               return
             }
@@ -2160,6 +2336,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     }
     dmSendQueueRef.current.clearAll()
     processedWrapIdsRef.current.clear()
+    reactionActionTsRef.current.clear()
     pendingReactions.current.clear()
     outgoingReactions.current.clear()
     updateOptimisticReactions()
