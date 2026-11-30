@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { identiconDataUrl } from '../utils/identicon.ts'
+import { useOptionalContentFilter } from './ContentFilterContext.tsx'
 
 export interface AvatarImgProps {
   pubkey: string
@@ -45,6 +46,7 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
   loading,
   style,
 }) => {
+  const ctx = useOptionalContentFilter()
   const validPictureUrl = useMemo(() => sanitizeHttpsPictureUrl(pictureUrl), [pictureUrl])
   const [retryState, setRetryState] = useState<AvatarRetryState>({
     url: '',
@@ -53,7 +55,50 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
     timedRetryUsed: false,
     onlineRetryUsed: false,
   })
+  const [failedSafeBlobUrl, setFailedSafeBlobUrl] = useState<string | null>(null)
   const fallbackSrc = useMemo(() => identiconDataUrl(pubkey || 'anon'), [pubkey])
+
+  const normalizedPk = (pubkey || '').trim().toLowerCase()
+  const isSelf = Boolean(ctx && normalizedPk && ctx.ownPubkeys.has(normalizedPk))
+  const isBlocked = Boolean(
+    ctx?.isPeerBlocked && normalizedPk && !isSelf && ctx.isPeerBlocked(normalizedPk)
+  )
+  const needsScreening = Boolean(
+    ctx &&
+      validPictureUrl &&
+      !isBlocked &&
+      ctx.contentFilter.shouldScreenMedia(normalizedPk, isSelf)
+  )
+  const cacheKey = validPictureUrl ? `avatar:${validPictureUrl}` : null
+
+  const verdict =
+    needsScreening && cacheKey && ctx
+      ? (ctx.contentFilter.verdicts[cacheKey] ?? ctx.contentFilter.getVerdict(cacheKey))
+      : null
+  const safeObjUrl =
+    needsScreening && cacheKey && ctx
+      ? ctx.contentFilter.getSafeImageObjectUrl(cacheKey)
+      : null
+
+  // Screen untrusted (or all under 'all' scope) profile pictures strictly in-memory before display
+  useEffect(() => {
+    if (!ctx || !needsScreening || !validPictureUrl || !cacheKey) return
+    const currentVerdict =
+      ctx.contentFilter.verdicts[cacheKey] ?? ctx.contentFilter.getVerdict(cacheKey)
+    const currentSafeUrl = ctx.contentFilter.getSafeImageObjectUrl(cacheKey)
+    const shouldStart =
+      !currentVerdict ||
+      currentVerdict.status === 'idle' ||
+      (currentVerdict.status === 'safe' && !currentSafeUrl)
+    if (!shouldStart) return
+
+    void ctx.contentFilter.screenExternalImageUrl(
+      cacheKey,
+      validPictureUrl,
+      normalizedPk || 'anon',
+      { pinSafeUrl: false }
+    )
+  }, [ctx, needsScreening, validPictureUrl, cacheKey, normalizedPk, verdict?.status, safeObjUrl])
 
   const stateMatchesUrl = Boolean(validPictureUrl && retryState.url === validPictureUrl)
   const isFailed = stateMatchesUrl ? retryState.failed : false
@@ -61,9 +106,9 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
   const timedRetryUsed = stateMatchesUrl ? retryState.timedRetryUsed : false
   const onlineRetryUsed = stateMatchesUrl ? retryState.onlineRetryUsed : false
 
-  // Recover cleanly from transient offline / CDN hiccups without looping on genuinely dead URLs
+  // Direct-load auto-retry ONLY when screening is NOT required (trusted peers / own avatar)
   useEffect(() => {
-    if (!validPictureUrl || !isFailed) return
+    if (!validPictureUrl || !isFailed || needsScreening || isBlocked) return
     if (attempt >= MAX_AUTO_RETRIES) return
 
     let timerId: number | null = null
@@ -104,14 +149,34 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
       if (timerId !== null) window.clearTimeout(timerId)
       window.removeEventListener('online', onOnline)
     }
-  }, [validPictureUrl, isFailed, attempt, timedRetryUsed, onlineRetryUsed])
+  }, [validPictureUrl, isFailed, needsScreening, isBlocked, attempt, timedRetryUsed, onlineRetryUsed])
 
-  const useRemote = Boolean(validPictureUrl && !isFailed)
-  const src = useRemote && validPictureUrl ? validPictureUrl : fallbackSrc
+  const useScreenedSafeBlob = Boolean(
+    needsScreening &&
+      !isBlocked &&
+      verdict?.status === 'safe' &&
+      verdict.safe &&
+      !verdict.flagged &&
+      safeObjUrl &&
+      failedSafeBlobUrl !== safeObjUrl
+  )
+  const useDirectRemote = Boolean(!needsScreening && !isBlocked && validPictureUrl && !isFailed)
+
+  const src = useScreenedSafeBlob && safeObjUrl
+    ? safeObjUrl
+    : useDirectRemote && validPictureUrl
+      ? validPictureUrl
+      : fallbackSrc
+
+  const imgKey = useScreenedSafeBlob && safeObjUrl
+    ? `safe:${safeObjUrl}`
+    : useDirectRemote && validPictureUrl
+      ? `${validPictureUrl}#${attempt}`
+      : 'fallback'
 
   return (
     <img
-      key={useRemote && validPictureUrl ? `${validPictureUrl}#${attempt}` : 'fallback'}
+      key={imgKey}
       src={src}
       alt={alt ?? ''}
       width={width}
@@ -122,7 +187,11 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
       className={className}
       style={{ objectFit: 'cover', ...style }}
       onError={() => {
-        if (useRemote && validPictureUrl) {
+        if (useScreenedSafeBlob && safeObjUrl) {
+          setFailedSafeBlobUrl(safeObjUrl)
+          return
+        }
+        if (useDirectRemote && validPictureUrl) {
           setRetryState((prev) =>
             prev.url === validPictureUrl
               ? { ...prev, failed: true }

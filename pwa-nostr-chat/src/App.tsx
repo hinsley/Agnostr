@@ -85,6 +85,7 @@ import TrustConfirmModal from './components/TrustConfirmModal'
 import TorrentDownloadModal from './components/TorrentDownloadModal'
 import TorrentSharesModal from './components/TorrentSharesModal'
 import { ContextMenuProvider } from './components/ContextMenu'
+import { ContentFilterProvider } from './components/ContentFilterContext'
 import { EmojiAutocompleteOverlay } from './components/EmojiAutocompleteOverlay'
 import type { SettingsTab } from './components/SettingsModal'
 import type { ServerHubTab } from './components/ServerHubModal'
@@ -2697,7 +2698,26 @@ export function App() {
     </>
   )
 
+  const ownPubkeys = useMemo(() => {
+    const set = new Set<string>()
+    if (engine.identity.masterPubkey) set.add(engine.identity.masterPubkey.toLowerCase())
+    if (engine.identity.activePubkey) set.add(engine.identity.activePubkey.toLowerCase())
+    return set
+  }, [engine.identity.masterPubkey, engine.identity.activePubkey])
+
+  const contentFilterContextValue = useMemo(
+    () => ({
+      contentFilter: engine.contentFilter,
+      ownPubkeys,
+      isPeerBlocked: engine.isPeerBlocked,
+    }),
+    // Re-publish context when trusted/blocked sets change so mounted avatars re-check scope immediately
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engine.contentFilter, ownPubkeys, engine.isPeerBlocked, engine.trustedPubkeys, engine.blockedPubkeys]
+  )
+
   return (
+    <ContentFilterProvider value={contentFilterContextValue}>
     <ContextMenuProvider>
     <div
       className={`ag-app ag-shell ${panicFlash ? 'ag-panic-active' : ''}`}
@@ -3847,6 +3867,7 @@ export function App() {
     </div>
     <EmojiAutocompleteOverlay />
     </ContextMenuProvider>
+    </ContentFilterProvider>
   )
 }
 

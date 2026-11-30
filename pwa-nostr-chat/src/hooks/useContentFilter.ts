@@ -30,8 +30,8 @@ import {
 } from '../lib/storage.ts'
 
 const MAX_FLAGGED_REVEAL_BLOBS = 24
-const MAX_IN_MEMORY_VERDICTS = 250
-const MAX_SAFE_OBJECT_URLS = 240
+const MAX_IN_MEMORY_VERDICTS = 450
+const MAX_SAFE_OBJECT_URLS = 400
 const MAX_PINNED_SAFE_URLS = 12
 const MAX_EXTERNAL_IMAGE_BYTES = 16 * 1024 * 1024
 const EXTERNAL_IMAGE_FETCH_TIMEOUT_MS = 20_000
@@ -50,7 +50,7 @@ function detectWebGpuSupport(): boolean {
 }
 
 function computeRulesFingerprint(settings: ContentFilterSettings): string {
-  return [settings.filterNsfw ? '1' : '0', '1'].join('|')
+  return ['v2', settings.filterNsfw ? '1' : '0', '1'].join('|')
 }
 
 function hasAnyActiveRule(): boolean {
@@ -69,6 +69,7 @@ function sanitizeMediaScope(scope: unknown): ContentFilterSettings['mediaScope']
 
 function isLegacyCacheUrl(url: string): boolean {
   return (
+    url.includes('image-safety-classifier-s') ||
     url.includes('LiquidAI/d1-2B-ONNX') ||
     url.includes('LiquidAI%2Fd1-2B-ONNX') ||
     url.includes('decoder_q4f16.onnx') ||
@@ -621,7 +622,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
     pushToastRef.current?.('info', 'Content filter download cancelled')
   }, [terminateWorker])
 
-  // Auto-load the 22.6 MB image safety model on app startup
+  // Auto-load the on-device Safety Suite v2 models on app startup
   useEffect(() => {
     if (!shouldAutoPreloadModel()) return
     if (skipNextAutoLoadRef.current) return

@@ -4332,7 +4332,7 @@ export function SettingsModal({
         {/* 1. What's Filtered (FIRST) */}
         <SettingsSection
           title="What's Filtered"
-          description="Screening runs 100% locally on your device — images are never sent to moderation servers."
+          description={`Screening runs 100% locally on your device with ${cf.modelLabel} — chat images, profile pictures, and media are never sent to moderation servers.`}
         >
           <div className="ag-set-card-list">
             <label className="ag-set-notif-row">
@@ -4379,18 +4379,18 @@ export function SettingsModal({
         {/* 2. Where It Applies */}
         <SettingsSection
           title="Where It Applies"
-          description="Choose how broadly to screen media in chats and video calls."
+          description="Choose how broadly to screen chat images, profile pictures, media, and video calls."
         >
           <div className="ag-set-card-list">
             <div className="ag-set-card-field">
               <div className="ag-set-label-row">
-                <span className="ag-set-field-label">Chat Images &amp; Media</span>
+                <span className="ag-set-field-label">Chat Images, Profile Pictures &amp; Media</span>
                 <span className="ag-set-scope-default">Default: Untrusted Only</span>
               </div>
               <div
                 className="ag-segmented"
                 role="group"
-                aria-label="Chat images and media filter scope"
+                aria-label="Chat images, profile pictures, and media filter scope"
               >
                 {MEDIA_SCOPE_OPTIONS.map((opt) => (
                   <button
@@ -4408,7 +4408,8 @@ export function SettingsModal({
                 ))}
               </div>
               <p className="ag-set-helper">
-                Agora feeds always screen all images automatically.
+                Untrusted profile pictures stay on identicons until cleared on-device. Agora feeds
+                always screen all images automatically.
               </p>
             </div>
 
@@ -4442,11 +4443,11 @@ export function SettingsModal({
           </div>
         </SettingsSection>
 
-        {/* 3. Collapsible On-Device Model & Test Tool */}
+        {/* 3. Collapsible On-Device Safety Suite & Test Tool */}
         <SettingsDisclosure
           icon={<Sparkles size={15} />}
-          title="On-Device Model & Test Tool"
-          description="Inspect the local classifier, clear cached verdicts, or test an image file."
+          title="On-Device Safety Suite & Test Tool"
+          description="Inspect the local safety suite, clear cached verdicts, or test an image file."
           badge={<span className={`ag-badge ${statusBadge.cls}`}>{statusBadge.text}</span>}
           open={isCfModelOpen}
           onToggle={() => {

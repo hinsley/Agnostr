@@ -1,7 +1,8 @@
 import type { ImageAttachment } from './protocol.ts'
 
-export const CONTENT_FILTER_MODEL_ID = 'OwenElliott/image-safety-classifier-s'
-export const CONTENT_FILTER_MODEL_LABEL = 'Image Safety Classifier (23 MB)'
+export const CONTENT_FILTER_MODEL_ID = 'OwenElliott/image-safety-classifier-m'
+export const CONTENT_FILTER_MODEL_LABEL =
+  'Safety Suite v2 (SwiftFormer-M + Marqo-384 + NudeNet · 77 MB)'
 export const CONTENT_FILTER_CACHE_NAME = 'content-filter-cache'
 
 export type ContentFilterMediaScope = 'untrusted' | 'all'
