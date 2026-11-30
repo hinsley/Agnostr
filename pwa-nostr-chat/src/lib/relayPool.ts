@@ -60,6 +60,7 @@ interface RelayConnection {
   rejectCount: number
   connectedAt: number | null
   lastActivityAt: number | null
+  lastRxAt: number | null
   lastError: string | null
   reconnectAttempts: number
   handshakeFailures: number
@@ -308,11 +309,41 @@ export class RelayPool {
   }
 
   /** Wait before constructing a chat event, rather than aging its timestamp during reconnect. */
-  async waitForChatRelay(relayUrls: readonly string[]): Promise<boolean> {
+  async waitForChatRelay(
+    relayUrls: readonly string[],
+    opts?: { forceWake?: boolean; timeoutMs?: number }
+  ): Promise<boolean> {
+    const uniqueUrls = Array.from(new Set(relayUrls)).filter(Boolean)
+    if (uniqueUrls.length === 0) return false
+
+    const timeoutMs = opts?.timeoutMs ?? 4500
+    const forceWake = Boolean(opts?.forceWake)
+    const hasOpenSocket = uniqueUrls.some((url) => {
+      const conn = this.connections.get(url)
+      return Boolean(conn?.ws && conn.ws.readyState === WebSocket.OPEN)
+    })
+
+    if (forceWake || !hasOpenSocket) {
+      this.ensureRelaysAlive(uniqueUrls, forceWake ? { staleMs: 5_000 } : undefined)
+    }
+
+    if (
+      uniqueUrls.some((url) => {
+        const conn = this.connections.get(url)
+        return Boolean(conn?.ws && conn.ws.readyState === WebSocket.OPEN)
+      })
+    ) {
+      return true
+    }
+
     try {
-      await Promise.any(Array.from(new Set(relayUrls), async (url) => {
-        if (!await this.waitForOpen(this.ensureConnection(url), 1800)) throw new Error('Relay is offline')
-      }))
+      await Promise.any(
+        uniqueUrls.map(async (url) => {
+          if (!(await this.waitForOpen(this.ensureConnection(url), timeoutMs))) {
+            throw new Error('Relay is offline')
+          }
+        })
+      )
       return true
     } catch {
       return false
@@ -322,7 +353,7 @@ export class RelayPool {
   async publish(
     relayUrls: readonly string[],
     event: NostrEvent,
-    timeoutMs = 4500,
+    timeoutMs = 6500,
     onAccepted?: (count: number) => void
   ): Promise<PublishResult> {
     const acceptedRelays: string[] = []
@@ -332,17 +363,19 @@ export class RelayPool {
     const uniqueUrls = Array.from(new Set(relayUrls))
     const promises = uniqueUrls.map(async (url) => {
       const conn = this.ensureConnection(url)
-      const ready = await this.waitForOpen(conn, 1800)
+      const ready = await this.waitForOpen(conn, 3500)
       if (!ready || !conn.ws || conn.ws.readyState !== WebSocket.OPEN) {
         rejectedRelays.push({ url, reason: 'not connected' })
         return
       }
 
+      const activeWs = conn.ws
       const sentAt = performance.now()
+      const sentWallAt = Date.now()
       try {
-        conn.ws.send(JSON.stringify(['EVENT', event]))
+        activeWs.send(JSON.stringify(['EVENT', event]))
         conn.txCount += 1
-        conn.lastActivityAt = Date.now()
+        conn.lastActivityAt = sentWallAt
         sentCount += 1
       } catch (err) {
         rejectedRelays.push({ url, reason: err instanceof Error ? err.message : 'send error' })
@@ -368,6 +401,21 @@ export class RelayPool {
         onAccepted?.(acceptedRelays.length)
       } else {
         rejectedRelays.push({ url, reason: okRes.reason || 'rejected' })
+        // Recycle half-open mobile zombie sockets when OK times out with zero RX since TX
+        if (
+          okRes.reason === 'timeout' &&
+          !this.disposed &&
+          !conn.manuallyClosed &&
+          conn.ws === activeWs &&
+          (conn.lastRxAt ?? 0) < sentWallAt
+        ) {
+          conn.reconnectAttempts = 0
+          conn.handshakeFailures = 0
+          conn.nextRetryAt = null
+          conn.lastError = 'stale socket timeout'
+          this.closeSocketOnly(conn)
+          this.openConnection(conn)
+        }
       }
     })
 
@@ -407,7 +455,7 @@ export class RelayPool {
       const readyState = conn.ws?.readyState
       const isOpen = readyState === WebSocket.OPEN
       const isConnecting = readyState === WebSocket.CONNECTING
-      const lastTraffic = conn.lastActivityAt ?? conn.connectedAt ?? 0
+      const lastTraffic = conn.lastRxAt ?? conn.connectedAt ?? 0
       const isStaleOpen =
         isOpen &&
         typeof staleMs === 'number' &&
@@ -545,6 +593,7 @@ export class RelayPool {
       rejectCount: 0,
       connectedAt: null,
       lastActivityAt: null,
+      lastRxAt: null,
       lastError: null,
       reconnectAttempts: 0,
       handshakeFailures: 0,
@@ -591,10 +640,12 @@ export class RelayPool {
       if (conn.ws !== ws || this.disposed) return
       socketOpened = true
       const rtt = conn.connectStartedAt !== null ? Math.round(performance.now() - conn.connectStartedAt) : null
+      const now = Date.now()
       conn.status = 'connected'
       conn.everConnected = true
-      conn.connectedAt = Date.now()
-      conn.lastActivityAt = Date.now()
+      conn.connectedAt = now
+      conn.lastActivityAt = now
+      conn.lastRxAt = now
       conn.lastError = null
       conn.reconnectAttempts = 0
       conn.handshakeFailures = 0
@@ -619,7 +670,9 @@ export class RelayPool {
     ws.addEventListener('message', (msgEvent) => {
       if (conn.ws !== ws || this.disposed) return
       conn.rxCount += 1
-      conn.lastActivityAt = Date.now()
+      const now = Date.now()
+      conn.lastActivityAt = now
+      conn.lastRxAt = now
       if (typeof msgEvent.data !== 'string') return
       const raw = msgEvent.data
       // Keep OK / AUTH / NOTICE control frames immediately responsive even during EVENT bursts
@@ -1099,6 +1152,11 @@ export class RelayPool {
       }
       conn.ws = null
     }
+    for (const pending of conn.pendingOks.values()) {
+      window.clearTimeout(pending.timer)
+      pending.resolve({ ok: false, reason: 'socket recycled' })
+    }
+    conn.pendingOks.clear()
   }
 
   private closeConnection(conn: RelayConnection): void {

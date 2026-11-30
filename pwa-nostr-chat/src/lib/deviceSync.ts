@@ -201,7 +201,10 @@ function isSupportedEncryptedGroupSummary(s: ServerSummary | undefined): s is Se
   return Boolean(
     s &&
       s.kind === 'virtual' &&
-      (s.encrypted === true || s.protocolVersion === 2 || Boolean(s.v2State))
+      (s.encrypted === true ||
+        s.protocolVersion === 2 ||
+        Boolean(s.v2State) ||
+        isValidB64Key32(s.v2EpochSecretB64))
   )
 }
 
@@ -218,8 +221,9 @@ function stripServerRuntimeCounts(server: ServerSummary): ServerSummary {
   } = server
 
   const cleanV2State = rawV2State !== undefined ? sanitizeSecureGroupStateV2(rawV2State) : null
+  const hasValidTopLevelV2Secret = isValidB64Key32(rawV2EpochSecretB64)
   const protocolVersion: 1 | 2 | undefined =
-    cleanV2State !== null || rawProtocolVersion === 2
+    cleanV2State !== null || rawProtocolVersion === 2 || hasValidTopLevelV2Secret
       ? 2
       : rawProtocolVersion === 1
         ? 1
@@ -380,6 +384,11 @@ function compareSyncedV2ServerSummaries(
   const epochB = b.v2State?.epoch ?? b.v2Epoch ?? 0
   if (epochB !== epochA) return epochB - epochA
 
+  // At the same epoch, a full `v2State` always supersedes a compacted summary without `v2State`.
+  const hasStateA = a.v2State ? 1 : 0
+  const hasStateB = b.v2State ? 1 : 0
+  if (hasStateB !== hasStateA) return hasStateB - hasStateA
+
   const revA = a.v2State?.rev ?? a.rev ?? 0
   const revB = b.v2State?.rev ?? b.rev ?? 0
   if (revB !== revA) return revB - revA
@@ -387,10 +396,6 @@ function compareSyncedV2ServerSummaries(
   const stateUpdA = a.v2State?.updatedAt ?? a.v2EpochStartedAt ?? 0
   const stateUpdB = b.v2State?.updatedAt ?? b.v2EpochStartedAt ?? 0
   if (stateUpdB !== stateUpdA) return stateUpdB - stateUpdA
-
-  const hasStateA = a.v2State ? 1 : 0
-  const hasStateB = b.v2State ? 1 : 0
-  if (hasStateB !== hasStateA) return hasStateB - hasStateA
 
   if (bRecUpdatedAt !== aRecUpdatedAt) return bRecUpdatedAt - aRecUpdatedAt
 
@@ -407,7 +412,8 @@ function compareSyncedV2ServerSummaries(
  * Commutatively merges two synced `ServerSummary` copies for the same server ID:
  * - v2 (`protocolVersion === 2`) always supersedes legacy v1 for the same `server.id`.
  * - Between two v2 records, higher `(v2Epoch, v2State.rev, v2State.updatedAt)` wins canonically,
- *   while `epochHistory` is always merged as a union by `epoch` so neither device loses prior secrets.
+ *   while a compacted summary without `v2State` at the same or older epoch never overwrites a
+ *   full `v2State`, `v2EpochSecretB64` is always preserved, and `epochHistory` is merged as a union.
  */
 export function mergeSyncedServerSummaries(
   aRaw: ServerSummary,
@@ -448,7 +454,8 @@ export function mergeSyncedServerSummaries(
         ...winner.v2State,
         epochHistory: mergedEpochHistory,
       }
-    } else if (fallback.v2State && fallback.v2State.epoch === winnerEpoch) {
+    } else if (fallback.v2State && fallback.v2State.epoch >= winnerEpoch) {
+      // Never overwrite a full `v2State` with `undefined` from a compacted summary at the same or older epoch.
       mergedV2State = {
         ...fallback.v2State,
         epochHistory: mergedEpochHistory,
@@ -471,8 +478,27 @@ export function mergeSyncedServerSummaries(
         ? fallback.v2PendingInviteSecret
         : undefined)
 
+    const founderPubkey =
+      winner.founderPubkey || mergedV2State?.founderPubkey || fallback.founderPubkey
+    const relays =
+      winner.relays.length > 0
+        ? winner.relays
+        : mergedV2State && mergedV2State.relays.length > 0
+          ? mergedV2State.relays
+          : fallback.relays
+    const channels =
+      winner.channels.length > 0
+        ? winner.channels
+        : mergedV2State && mergedV2State.channels.length > 0
+          ? mergedV2State.channels
+          : fallback.channels
+
     return stripServerRuntimeCounts({
       ...winner,
+      founderPubkey,
+      relays,
+      channels,
+      encrypted: true,
       encryptionKeyB64: winner.encryptionKeyB64 ?? fallback.encryptionKeyB64,
       protocolVersion: 2,
       ...(v2Epoch !== undefined ? { v2Epoch } : {}),
@@ -693,26 +719,43 @@ export function reconcileLocalSnapshotIntoCrdt(
       changed = true
     } else if (!areServersEqual(existing.summary, cleanSummary)) {
       let nextSummary = cleanSummary
-      if (
-        existing.summary?.protocolVersion === 2 &&
-        cleanSummary.protocolVersion === 2 &&
-        cleanSummary.v2State
-      ) {
+      if (existing.summary?.protocolVersion === 2 && cleanSummary.protocolVersion === 2) {
         const mergedHistory = mergeEpochHistoryUnion(cleanSummary, existing.summary)
-        nextSummary = stripServerRuntimeCounts({
-          ...cleanSummary,
-          v2State: {
-            ...cleanSummary.v2State,
-            epochHistory: mergedHistory,
-          },
-        })
+        const incomingEpoch = cleanSummary.v2State?.epoch ?? cleanSummary.v2Epoch ?? 0
+        const existingEpoch = existing.summary.v2State?.epoch ?? existing.summary.v2Epoch ?? 0
+        if (cleanSummary.v2State) {
+          nextSummary = stripServerRuntimeCounts({
+            ...cleanSummary,
+            v2State: {
+              ...cleanSummary.v2State,
+              epochHistory: mergedHistory,
+            },
+          })
+        } else if (existing.summary.v2State && existing.summary.v2State.epoch >= incomingEpoch) {
+          nextSummary = stripServerRuntimeCounts({
+            ...cleanSummary,
+            v2State: {
+              ...existing.summary.v2State,
+              epochHistory: mergedHistory,
+            },
+            v2EpochSecretB64:
+              cleanSummary.v2EpochSecretB64 ?? existing.summary.v2EpochSecretB64,
+          })
+        } else if (!cleanSummary.v2EpochSecretB64 && existing.summary.v2EpochSecretB64 && incomingEpoch <= existingEpoch) {
+          nextSummary = stripServerRuntimeCounts({
+            ...cleanSummary,
+            v2EpochSecretB64: existing.summary.v2EpochSecretB64,
+          })
+        }
       }
-      nextServers[id] = {
-        ...existing,
-        updatedAt: Math.max(nowMs, existing.updatedAt + 1),
-        summary: nextSummary,
+      if (!areServersEqual(existing.summary, nextSummary)) {
+        nextServers[id] = {
+          ...existing,
+          updatedAt: Math.max(nowMs, existing.updatedAt + 1),
+          summary: nextSummary,
+        }
+        changed = true
       }
-      changed = true
     }
   }
 
@@ -1668,6 +1711,7 @@ export function computeCrdtStateHash(crdt: DeviceSyncCrdtState): string {
           ...(sum?.protocolVersion === 2
             ? [
                 2,
+                sum.v2State ? 1 : 0,
                 sum.v2State?.epoch ?? sum.v2Epoch ?? 0,
                 sum.v2State?.rev ?? 0,
                 sum.v2State?.updatedAt ?? sum.v2EpochStartedAt ?? 0,
@@ -2275,27 +2319,114 @@ export function fitCheckpointStateWithinBudget(
       return base
     }
 
-    // Last-resort compaction for oversized v2 group caches only: trim bulky audit/edit logs first
-    // while keeping full roles, members, invites, and epochHistory intact.
-    const compactV2Servers = (stripFullState: boolean): Record<string, SyncedServerRecord> => {
+    // Progressive 3-stage compaction for oversized v2 group caches so full `v2State` is
+    // preserved whenever possible and encryption keys/epochs are never lost on mobile PWAs.
+    const trimEpochHistoryForBudget = (
+      epochHistory: readonly GroupEpochSecretEntry[],
+      currentEpoch: number,
+      maxEntries: number
+    ): GroupEpochSecretEntry[] => {
+      const sorted = [...epochHistory].sort((x, y) => x.epoch - y.epoch)
+      const currentEntry = sorted.find((entry) => entry.epoch === currentEpoch)
+      if (maxEntries <= 1) {
+        return currentEntry ? [currentEntry] : sorted.slice(-1)
+      }
+      const tail = sorted.slice(-maxEntries)
+      if (currentEntry && !tail.some((entry) => entry.epoch === currentEpoch)) {
+        const replaced = [...tail.slice(1), currentEntry].sort((x, y) => x.epoch - y.epoch)
+        return replaced
+      }
+      return tail
+    }
+
+    const resolveV2EpochSecret = (summary: ServerSummary): string | undefined => {
+      const state = summary.v2State
+      const targetEpoch = state?.epoch ?? summary.v2Epoch
+      const fromHistory =
+        targetEpoch !== undefined
+          ? state?.epochHistory.find((entry) => entry.epoch === targetEpoch)?.secretB64
+          : undefined
+      if (isValidB64Key32(fromHistory)) return fromHistory
+      if (isValidB64Key32(summary.v2EpochSecretB64)) return summary.v2EpochSecretB64
+      return undefined
+    }
+
+    const compactV2Servers = (
+      stage: 'stageA' | 'stageB' | 'stageC'
+    ): Record<string, SyncedServerRecord> => {
       const out: Record<string, SyncedServerRecord> = {}
       for (const [id, rec] of Object.entries(base.servers)) {
         if (rec.summary?.protocolVersion === 2 && rec.summary.v2State) {
-          if (stripFullState) {
-            const { v2State: _dropped, ...lightSummary } = rec.summary
-            void _dropped
-            out[id] = { ...rec, summary: lightSummary }
-          } else {
+          const state = rec.summary.v2State
+          const resolvedSecret = resolveV2EpochSecret(rec.summary)
+          const guaranteedEpoch = state.epoch ?? rec.summary.v2Epoch
+          const guaranteedStartedAt = state.epochStartedAt ?? rec.summary.v2EpochStartedAt
+
+          if (stage === 'stageA') {
             out[id] = {
               ...rec,
               summary: {
                 ...rec.summary,
+                encrypted: true,
+                protocolVersion: 2,
+                ...(guaranteedEpoch !== undefined ? { v2Epoch: guaranteedEpoch } : {}),
+                ...(guaranteedStartedAt !== undefined ? { v2EpochStartedAt: guaranteedStartedAt } : {}),
+                ...(resolvedSecret !== undefined ? { v2EpochSecretB64: resolvedSecret } : {}),
                 v2State: {
-                  ...rec.summary.v2State,
-                  auditLog: rec.summary.v2State.auditLog.slice(-20),
-                  deletedMessageIds: rec.summary.v2State.deletedMessageIds.slice(-100),
+                  ...state,
+                  auditLog: state.auditLog.slice(-15),
+                  deletedMessageIds: state.deletedMessageIds.slice(-60),
                   messageEdits: {},
+                  epochHistory: trimEpochHistoryForBudget(state.epochHistory, state.epoch, 8),
                 },
+              },
+            }
+          } else if (stage === 'stageB') {
+            out[id] = {
+              ...rec,
+              summary: {
+                ...rec.summary,
+                encrypted: true,
+                protocolVersion: 2,
+                ...(guaranteedEpoch !== undefined ? { v2Epoch: guaranteedEpoch } : {}),
+                ...(guaranteedStartedAt !== undefined ? { v2EpochStartedAt: guaranteedStartedAt } : {}),
+                ...(resolvedSecret !== undefined ? { v2EpochSecretB64: resolvedSecret } : {}),
+                v2State: {
+                  ...state,
+                  auditLog: [],
+                  deletedMessageIds: [],
+                  messageEdits: {},
+                  invites: state.invites.filter((inv) => !inv.revokedAt),
+                  epochHistory: trimEpochHistoryForBudget(state.epochHistory, state.epoch, 1),
+                },
+              },
+            }
+          } else {
+            // Stage C (true emergency overflow only): strip `v2State` while guaranteeing all
+            // credentials & routing fields remain intact so synced devices can send immediately
+            // and re-hydrate full `v2State` from relays.
+            const { v2State: _dropped, ...rest } = rec.summary
+            void _dropped
+            const guaranteedChannels =
+              rest.channels.length > 0
+                ? rest.channels
+                : state.channels.map((c) => ({
+                    id: c.id,
+                    name: c.name,
+                    ...(c.topic !== undefined ? { topic: c.topic } : {}),
+                  }))
+            out[id] = {
+              ...rec,
+              summary: {
+                ...rest,
+                encrypted: true,
+                protocolVersion: 2,
+                founderPubkey: rest.founderPubkey || state.founderPubkey,
+                relays: rest.relays.length > 0 ? rest.relays : state.relays,
+                channels: guaranteedChannels,
+                ...(guaranteedEpoch !== undefined ? { v2Epoch: guaranteedEpoch } : {}),
+                ...(guaranteedStartedAt !== undefined ? { v2EpochStartedAt: guaranteedStartedAt } : {}),
+                ...(resolvedSecret !== undefined ? { v2EpochSecretB64: resolvedSecret } : {}),
               },
             }
           }
@@ -2306,20 +2437,14 @@ export function fitCheckpointStateWithinBudget(
       return out
     }
 
-    const trimmedV2Base: DeviceSyncCrdtState = {
-      ...base,
-      servers: compactV2Servers(false),
-    }
-    if (utf8ByteLength(JSON.stringify(trimmedV2Base)) <= maxBytes) {
-      return trimmedV2Base
-    }
-
-    const lightV2Base: DeviceSyncCrdtState = {
-      ...base,
-      servers: compactV2Servers(true),
-    }
-    if (utf8ByteLength(JSON.stringify(lightV2Base)) <= maxBytes) {
-      return lightV2Base
+    for (const stage of ['stageA', 'stageB', 'stageC'] as const) {
+      const compactedBase: DeviceSyncCrdtState = {
+        ...base,
+        servers: compactV2Servers(stage),
+      }
+      if (utf8ByteLength(JSON.stringify(compactedBase)) <= maxBytes) {
+        return compactedBase
+      }
     }
 
     return base
@@ -2656,7 +2781,10 @@ export function sanitizeRemoteCrdtState(raw: unknown): DeviceSyncCrdtState | nul
           typeof s.id === 'string' &&
           s.id === id &&
           s.kind === 'virtual' &&
-          (s.encrypted === true || s.protocolVersion === 2 || Boolean(s.v2State)) &&
+          (s.encrypted === true ||
+            s.protocolVersion === 2 ||
+            Boolean(s.v2State) ||
+            isValidB64Key32(s.v2EpochSecretB64)) &&
           typeof s.name === 'string' &&
           Array.isArray(s.channels)
         ) {

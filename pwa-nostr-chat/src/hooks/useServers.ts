@@ -54,7 +54,7 @@ import {
   mineNip13NonceTag,
   verifyEventCached,
 } from '../lib/bitchatProtocol.ts'
-import { CORE_DM_RELAYS } from '../lib/geoRelays.ts'
+import { CORE_DM_RELAYS, isBlockedRelayUrl, normalizeRelayUrl } from '../lib/geoRelays.ts'
 import { mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
 import { formatBitchatChannelHash } from '../lib/bitchatChannel.ts'
 import {
@@ -172,11 +172,37 @@ type V2ServerSummary = ServerSummary & {
 const EMPTY_NIP29_GROUPS: Nip29GroupMeta[] = []
 const EMPTY_NIP29_PRESETS: ServersEngine['nip29Presets'] = []
 
+function resolveGroupRelays(relays?: readonly string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushValid = (raw: string) => {
+    const normalized = normalizeRelayUrl(raw)
+    if (!normalized || seen.has(normalized) || isBlockedRelayUrl(normalized)) return
+    seen.add(normalized)
+    out.push(normalized)
+  }
+  if (relays) {
+    for (const r of relays) {
+      if (typeof r === 'string') pushValid(r)
+    }
+  }
+  for (const r of CORE_DM_RELAYS) {
+    pushValid(r)
+  }
+  return out
+}
+
 function isSupportedEncryptedGroup(s: ServerSummary | null | undefined): s is ServerSummary {
   return Boolean(
     s &&
       s.kind === 'virtual' &&
       (s.encrypted === true || s.protocolVersion === 2 || Boolean(s.v2State))
+  )
+}
+
+function isV2GroupSummary(s: ServerSummary | null | undefined): boolean {
+  return Boolean(
+    s && s.kind === 'virtual' && (s.protocolVersion === 2 || Boolean(s.v2State))
   )
 }
 
@@ -325,7 +351,7 @@ function summaryFromV2State(
     picture: state.picture,
     accentColor: state.accentColor,
     founderPubkey: founderPk,
-    relays: state.relays.length > 0 ? state.relays : [...CORE_DM_RELAYS],
+    relays: resolveGroupRelays(state.relays),
     channels: mergedChannels,
     moderators: modPubkeys,
     bannedPubkeys: [...state.bannedPubkeys],
@@ -649,6 +675,203 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     []
   )
 
+  const hydrateV2ServerFromRelays = useCallback(
+    async (
+      target: ServerSummary,
+      relays: readonly string[],
+      timeoutMs = 3500
+    ): Promise<V2ServerSummary | null> => {
+      if (!pool || target.kind !== 'virtual') return null
+      const founderPk = (target.founderPubkey ?? '').trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(founderPk)) return null
+
+      const master = identityManager.getMasterKeyMaterial()
+      const masterPk = master.pubkey.toLowerCase()
+      const wipeGen = identityManager.getWipeGeneration()
+      const stateTag = getV2StateTag(target.id, founderPk)
+      const targetRelays = resolveGroupRelays(relays)
+
+      await pool.waitForChatRelay(targetRelays, {
+        forceWake: true,
+        timeoutMs: Math.min(timeoutMs, 3000),
+      })
+      if (identityManager.getWipeGeneration() !== wipeGen) return null
+
+      const fetchedEvents = await new Promise<NostrEvent[]>((resolve) => {
+        const collected = new Map<string, NostrEvent>()
+        let done = false
+        let eoseGraceTimer: number | null = null
+        let unsubFn: (() => void) | null = null
+        const finish = () => {
+          if (done) return
+          done = true
+          window.clearTimeout(timer)
+          if (eoseGraceTimer !== null) window.clearTimeout(eoseGraceTimer)
+          unsubFn?.()
+          resolve(Array.from(collected.values()))
+        }
+        const timer = window.setTimeout(finish, timeoutMs)
+        unsubFn = pool.subscribe(
+          `agnostr-v2-heal-${++serverSubSeqRef.current}`,
+          targetRelays,
+          [{ kinds: [KIND_GROUP_V2_EPOCH], '#t': [stateTag], limit: 25 }],
+          {
+            onEvent: (ev) => {
+              if (ev.kind === KIND_GROUP_V2_EPOCH && verifyEventCached(ev)) {
+                collected.set(ev.id, ev)
+              }
+            },
+            onEose: () => {
+              if (collected.size > 0 && eoseGraceTimer === null) {
+                eoseGraceTimer = window.setTimeout(finish, 250)
+              }
+            },
+          }
+        )
+      })
+
+      if (identityManager.getWipeGeneration() !== wipeGen || fetchedEvents.length === 0) {
+        return null
+      }
+
+      const parsedBundles = fetchedEvents
+        .map((ev) => parseV2EpochBundleEvent(ev, target.id, { skipVerify: true }))
+        .filter((b): b is NonNullable<typeof b> => b !== null)
+        .sort(
+          (a, b) =>
+            b.envelope.epoch - a.envelope.epoch ||
+            b.envelope.rev - a.envelope.rev ||
+            b.event.created_at - a.event.created_at
+        )
+
+      if (parsedBundles.length === 0) return null
+
+      let shardEvents: NostrEvent[] = []
+      const shardEpochs = Array.from(
+        new Set(
+          parsedBundles
+            .filter((b) => (b.envelope.shardCount ?? 0) > 0)
+            .map((b) => b.envelope.epoch)
+        )
+      )
+      if (shardEpochs.length > 0) {
+        const shardTags = shardEpochs.map((ep) => getV2ShardTag(target.id, founderPk, ep))
+        shardEvents = await new Promise<NostrEvent[]>((resolve) => {
+          const collected = new Map<string, NostrEvent>()
+          let done = false
+          let unsubFn: (() => void) | null = null
+          const finish = () => {
+            if (done) return
+            done = true
+            window.clearTimeout(timer)
+            unsubFn?.()
+            resolve(Array.from(collected.values()))
+          }
+          const timer = window.setTimeout(finish, 2500)
+          unsubFn = pool.subscribe(
+            `agnostr-v2-heal-sh-${++serverSubSeqRef.current}`,
+            targetRelays,
+            [{ kinds: [KIND_GROUP_V2_SHARD], '#t': shardTags, limit: 80 }],
+            {
+              onEvent: (ev) => {
+                if (ev.kind === KIND_GROUP_V2_SHARD && verifyEventCached(ev)) {
+                  collected.set(ev.id, ev)
+                }
+              },
+              onEose: finish,
+            }
+          )
+        })
+      }
+
+      for (const parsed of parsedBundles) {
+        const resolved = await resolveEpochBundlePayload({
+          parsedBundle: parsed,
+          shardEvents: shardEvents.length > 0 ? shardEvents : undefined,
+        })
+        if (!resolved) continue
+        let epochSecretBytes: Uint8Array | null = null
+        if (master.secretKey) {
+          epochSecretBytes = await unlockEpochForMember({
+            groupId: target.id,
+            epoch: parsed.envelope.epoch,
+            ephPk: parsed.envelope.ephPk,
+            slots: resolved.slots,
+            memberSecretKey: master.secretKey,
+          })
+        }
+        if (!epochSecretBytes && target.v2PendingInviteSecret) {
+          epochSecretBytes = await unlockEpochForInvite({
+            groupId: target.id,
+            epoch: parsed.envelope.epoch,
+            slots: resolved.slots,
+            inviteId: target.v2PendingInviteSecret.inviteId,
+            inviteSecretB64: target.v2PendingInviteSecret.secretB64,
+          })
+        }
+        if (!epochSecretBytes) continue
+
+        const nextState = await decryptStateV2(
+          epochSecretBytes,
+          target.id,
+          parsed.envelope.epoch,
+          parsed.envelope.rev,
+          resolved.stateCiphertext
+        )
+        if (!nextState) continue
+        if (nextState.id !== target.id || nextState.founderPubkey.toLowerCase() !== founderPk) {
+          continue
+        }
+        if (identityManager.getWipeGeneration() !== wipeGen) return null
+
+        const secretB64 = base64UrlEncodeV2(epochSecretBytes)
+        recordExtraEpochSecret(target.id, {
+          epoch: nextState.epoch,
+          secretB64,
+          startedAt: nextState.epochStartedAt,
+        })
+        for (const ep of nextState.epochHistory) {
+          recordExtraEpochSecret(target.id, ep)
+        }
+
+        const latestLive = joinedServersRef.current.find((s) => s.id === target.id) ?? target
+        const mergedState: SecureGroupStateV2 = isV2Server(latestLive)
+          ? {
+              ...nextState,
+              epochHistory: mergeEpochHistories(nextState.epochHistory, latestLive.v2State.epochHistory),
+            }
+          : nextState
+        const healedSummary = summaryFromV2State(latestLive, mergedState, parsed.event.id, masterPk)
+        v2CanonicalMetaRef.current.set(target.id, {
+          eventId: parsed.event.id,
+          createdAt: parsed.event.created_at,
+          authorPubkey: parsed.authorPubkey,
+          epoch: mergedState.epoch,
+          rev: mergedState.rev,
+        })
+        v2LastIssuedSecRef.current.set(
+          target.id,
+          Math.max(v2LastIssuedSecRef.current.get(target.id) ?? 0, parsed.event.created_at)
+        )
+        const nextListImmediate = joinedServersRef.current.map((s) =>
+          s.id === target.id ? healedSummary : s
+        )
+        joinedServersRef.current = nextListImmediate
+        saveJoinedServers(nextListImmediate)
+        setJoinedServers((prev) => {
+          const nextList = prev.map((s) => (s.id === target.id ? healedSummary : s))
+          joinedServersRef.current = nextList
+          saveJoinedServers(nextList)
+          return nextList
+        })
+        syncActiveChannelMessagesWithV2State(target.id, mergedState)
+        return healedSummary
+      }
+      return null
+    },
+    [pool, identityManager, recordExtraEpochSecret, syncActiveChannelMessagesWithV2State]
+  )
+
   const getEffectiveEpochHistory = useCallback((server: V2ServerSummary): GroupEpochSecretEntry[] => {
     const base = server.v2State.epochHistory
     const extras = extraEpochSecretsRef.current.get(server.id) ?? []
@@ -773,7 +996,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
           nowSec,
         })
-        const targetRelays = nextState.relays.length > 0 ? nextState.relays : [...CORE_DM_RELAYS]
+        const targetRelays = resolveGroupRelays(nextState.relays)
         const signedShards: NostrEvent[] = []
         for (const shardTmpl of pkg.shardTemplates) {
           signedShards.push(await identityManager.signEventWithMaterial(shardTmpl, master))
@@ -1291,11 +1514,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const activeServerRelays = useMemo(() => {
     const set = new Set<string>()
     if (activeServer && activeServer.kind === 'virtual') {
-      for (const u of activeServer.relays) set.add(u)
+      for (const u of resolveGroupRelays(activeServer.relays)) set.add(u)
     }
     for (const s of joinedServers) {
       if (s.kind !== 'virtual') continue
-      for (const u of s.relays) set.add(u)
+      for (const u of resolveGroupRelays(s.relays)) set.add(u)
     }
     return Array.from(set).slice(0, 14)
   }, [activeServer, joinedServers])
@@ -1310,7 +1533,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     let cancelled = false
 
     if (activeServer.kind === 'virtual' && activeServer.protocolVersion !== 2) {
-      const targetRelays = activeServer.relays.length > 0 ? activeServer.relays : [...CORE_DM_RELAYS]
+      const targetRelays = resolveGroupRelays(activeServer.relays)
       const filter = activeServer.founderPubkey
         ? { kinds: [KIND_VIRTUAL_MANIFEST], authors: [activeServer.founderPubkey], '#d': [manifestDTag(activeServer.id)], limit: 5 }
         : { kinds: [KIND_VIRTUAL_MANIFEST], '#d': [manifestDTag(activeServer.id)], limit: 5 }
@@ -1374,15 +1597,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pool, activeServerKey])
 
-  // Global E2EE Group Protocol v2 (`ag2`) Epoch Bundle sync, legacy v1 -> v2 auto-upgrade watch,
-  // and background Join Enrollment listener
+  // Global E2EE Group Protocol v2 (`ag2`) Epoch Bundle sync, compacted v2 self-healing,
+  // legacy v1 -> v2 auto-upgrade watch, and background Join Enrollment listener
   const v2WatchKey = useMemo(
     () =>
       joinedServers
-        .filter((s) => isV2Server(s) || isLegacyV1EncryptedServer(s))
+        .filter((s) => isV2GroupSummary(s) || isLegacyV1EncryptedServer(s))
         .map((s) =>
-          isV2Server(s)
-            ? `v2:${s.id}:${s.founderPubkey}:${s.v2Epoch ?? 1}:${s.relays.join(',')}`
+          isV2GroupSummary(s)
+            ? `v2:${s.id}:${s.founderPubkey.trim().toLowerCase()}:${s.v2Epoch ?? s.v2State?.epoch ?? 1}:${s.v2State ? 'full' : 'partial'}:${s.relays.join(',')}`
             : `v1:${s.id}:${s.founderPubkey.trim().toLowerCase()}:${s.relays.join(',')}`
         )
         .sort()
@@ -1392,7 +1615,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
   useEffect(() => {
     if (!pool || !v2WatchKey) return
-    const v2Servers = joinedServersRef.current.filter((s): s is V2ServerSummary => isV2Server(s))
+    const v2Servers = joinedServersRef.current.filter((s) => isV2GroupSummary(s))
     const legacyV1EncryptedServers = joinedServersRef.current.filter((s) =>
       isLegacyV1EncryptedServer(s)
     )
@@ -1413,24 +1636,28 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const myPk = myMaster.pubkey.toLowerCase()
 
     for (const srv of v2Servers) {
-      for (const r of srv.relays.length > 0 ? srv.relays : CORE_DM_RELAYS) relaySet.add(r)
-      const sTag = getV2StateTag(srv.id, srv.founderPubkey)
+      const founderPk = (srv.founderPubkey ?? '').trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(founderPk)) continue
+      for (const r of resolveGroupRelays(srv.relays)) relaySet.add(r)
+      const sTag = getV2StateTag(srv.id, founderPk)
       stateTagToServerId.set(sTag, srv.id)
       stateTags.push(sTag)
-      const curEp = srv.v2Epoch ?? srv.v2State.epoch
-      shardTags.push(getV2ShardTag(srv.id, srv.founderPubkey, curEp))
-      shardTags.push(getV2ShardTag(srv.id, srv.founderPubkey, curEp + 1))
+      const curEp = srv.v2Epoch ?? srv.v2State?.epoch ?? 1
+      shardTags.push(getV2ShardTag(srv.id, founderPk, curEp))
+      shardTags.push(getV2ShardTag(srv.id, founderPk, curEp + 1))
 
-      const perms = getMemberPermissions(srv.v2State, myPk)
-      if (perms.invite || perms.manageRoles || perms.kickBan) {
-        const jTag = getV2JoinTag(srv.id, srv.founderPubkey)
-        joinTagToServerId.set(jTag, srv.id)
-        joinTags.push(jTag)
+      if (isV2Server(srv)) {
+        const perms = getMemberPermissions(srv.v2State, myPk)
+        if (perms.invite || perms.manageRoles || perms.kickBan) {
+          const jTag = getV2JoinTag(srv.id, founderPk)
+          joinTagToServerId.set(jTag, srv.id)
+          joinTags.push(jTag)
+        }
       }
     }
 
     for (const srv of legacyV1EncryptedServers) {
-      for (const r of srv.relays.length > 0 ? srv.relays : CORE_DM_RELAYS) relaySet.add(r)
+      for (const r of resolveGroupRelays(srv.relays)) relaySet.add(r)
       const founderPk = srv.founderPubkey.trim().toLowerCase()
       const sTag = getV2StateTag(srv.id, founderPk)
       stateTagToServerId.set(sTag, srv.id)
@@ -1440,7 +1667,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     }
 
     const relays = Array.from(relaySet).slice(0, 12)
-    if (relays.length === 0) return
+    if (relays.length === 0 || stateTags.length === 0) return
 
     const shardsByGroup = new Map<string, NostrEvent[]>()
     const pendingShardBundles = new Map<string, NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>[]>()
@@ -1454,8 +1681,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const liveSrv = joinedServersRef.current.find((s) => s.id === parsed.groupId)
       if (!liveSrv) return
       const existingV2Srv: V2ServerSummary | null = isV2Server(liveSrv) ? liveSrv : null
-      const isLegacyV1 = !existingV2Srv && isLegacyV1EncryptedServer(liveSrv)
-      if (!existingV2Srv && !isLegacyV1) return
+      const isPartialV2 = !existingV2Srv && isV2GroupSummary(liveSrv)
+      const isLegacyV1 = !existingV2Srv && !isPartialV2 && isLegacyV1EncryptedServer(liveSrv)
+      if (!existingV2Srv && !isPartialV2 && !isLegacyV1) return
 
       // For legacy v1 encrypted servers, only trust Epoch bundles signed by the recorded founder
       if (isLegacyV1) {
@@ -1490,13 +1718,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           memberSecretKey: master.secretKey,
         })
       }
-      if (!epochSecretBytes && existingV2Srv?.v2PendingInviteSecret) {
+      if (!epochSecretBytes && (existingV2Srv || isPartialV2) && liveSrv.v2PendingInviteSecret) {
         epochSecretBytes = await unlockEpochForInvite({
           groupId: liveSrv.id,
           epoch: parsed.envelope.epoch,
           slots: resolved.slots,
-          inviteId: existingV2Srv.v2PendingInviteSecret.inviteId,
-          inviteSecretB64: existingV2Srv.v2PendingInviteSecret.secretB64,
+          inviteId: liveSrv.v2PendingInviteSecret.inviteId,
+          inviteSecretB64: liveSrv.v2PendingInviteSecret.secretB64,
         })
       }
 
@@ -1543,6 +1771,50 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       // Re-fetch latest live state before validation & merge
       const latestSrv = joinedServersRef.current.find((s) => s.id === parsed.groupId)
       if (!latestSrv) return
+
+      // Self-heal a synced/compacted v2 group that temporarily lacked full v2State
+      if (!isV2Server(latestSrv) && isV2GroupSummary(latestSrv)) {
+        const expectedFounder = (latestSrv.founderPubkey ?? '').trim().toLowerCase()
+        const minEpoch = latestSrv.v2Epoch ?? 1
+        if (
+          nextState.id !== latestSrv.id ||
+          (expectedFounder && nextState.founderPubkey.toLowerCase() !== expectedFounder) ||
+          nextState.epoch < minEpoch
+        ) {
+          return
+        }
+        for (const ep of nextState.epochHistory) {
+          recordExtraEpochSecret(latestSrv.id, ep)
+        }
+        const incomingMeta: EpochCandidateMeta = {
+          eventId: parsed.event.id,
+          createdAt: parsed.event.created_at,
+          authorPubkey: parsed.authorPubkey,
+          epoch: nextState.epoch,
+          rev: nextState.rev,
+        }
+        v2CanonicalMetaRef.current.set(latestSrv.id, incomingMeta)
+        v2LastIssuedSecRef.current.set(
+          latestSrv.id,
+          Math.max(v2LastIssuedSecRef.current.get(latestSrv.id) ?? 0, parsed.event.created_at)
+        )
+        const healedSummary = summaryFromV2State(latestSrv, nextState, parsed.event.id, masterPk)
+        const nextListImmediate = joinedServersRef.current.map((s) =>
+          s.id === latestSrv.id && !isV2Server(s) ? healedSummary : s
+        )
+        joinedServersRef.current = nextListImmediate
+        saveJoinedServers(nextListImmediate)
+        setJoinedServers((prev) => {
+          const nextList = prev.map((s) =>
+            s.id === latestSrv.id && !isV2Server(s) ? healedSummary : s
+          )
+          joinedServersRef.current = nextList
+          saveJoinedServers(nextList)
+          return nextList
+        })
+        syncActiveChannelMessagesWithV2State(latestSrv.id, nextState)
+        return
+      }
 
       // Auto-promote legacy v1 encrypted virtual server when founder publishes a valid v2 Epoch 1+ bundle
       if (!isV2Server(latestSrv)) {
@@ -1859,7 +2131,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const activeBannedKey = (activeServer?.bannedPubkeys ?? []).join(',')
   const activeV2HistoryKey = isV2Server(activeServer)
     ? `${activeServer.v2State.epoch}:${activeServer.v2State.epochHistory.map((e) => e.epoch).join(',')}`
-    : ''
+    : activeServer && isV2GroupSummary(activeServer)
+      ? `partial:${activeServer.v2Epoch ?? 0}:${activeServer.v2EpochSecretB64 ? '1' : '0'}`
+      : ''
 
   useEffect(() => {
     let cancelled = false
@@ -1909,6 +2183,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const isVirtual = serverSnapshot.kind === 'virtual'
     if (!isVirtual) return
     const isV2 = isV2Server(serverSnapshot)
+    if (!isV2 && isV2GroupSummary(serverSnapshot)) {
+      // Wait for global v2 epoch subscription to self-heal full v2State instead of subscribing to bogus v1 tags
+      return
+    }
     const v2ChanTags: string[] = []
     if (isV2) {
       const history = getEffectiveEpochHistory(serverSnapshot)
@@ -1924,8 +2202,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     }
     const v2ChanTagSet = new Set(v2ChanTags)
     const chanTag = !isV2 ? getVirtualChannelTag(serverSnapshot, chanId) : ''
-    const targetRelays =
-      serverSnapshot.relays.length > 0 ? serverSnapshot.relays : [...CORE_DM_RELAYS]
+    const targetRelays = resolveGroupRelays(serverSnapshot.relays)
 
     if (targetRelays.length === 0) return
     if (isV2 && v2ChanTags.length === 0) return
@@ -2406,10 +2683,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const virtualRelaySet = new Set<string>()
     for (const srv of currentServers) {
       if (srv.kind !== 'virtual') continue
-      const srvRelays = srv.relays.length > 0 ? srv.relays : [...CORE_DM_RELAYS]
+      const srvRelays = resolveGroupRelays(srv.relays)
       for (const r of srvRelays) virtualRelaySet.add(r)
       for (const ch of srv.channels) {
-        if (isV2Server(srv)) {
+        if (isV2GroupSummary(srv)) {
           const epSecret = srv.v2EpochSecretB64
           if (!epSecret) continue
           try {
@@ -2437,7 +2714,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const unsubVirtual = pool.subscribe(
         `agnostr-srv-bg-v-${++serverSubSeqRef.current}`,
-        Array.from(virtualRelaySet).slice(0, 8),
+        Array.from(virtualRelaySet).slice(0, 12),
         [{ kinds: [KIND_VIRTUAL_CHAT], '#t': virtualTags, since }],
         {
           onEose: () => {
@@ -2875,7 +3152,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         channels: server.channels.map((c) => ({ id: c.id, name: c.name, topic: c.topic })),
         moderators: server.moderators,
         bannedPubkeys: server.bannedPubkeys,
-        relays: server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS],
+        relays: resolveGroupRelays(server.relays),
         rev: server.rev,
         createdAt: Math.floor(server.joinedAt / 1000),
         updatedAt: nowSec,
@@ -2950,7 +3227,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
           nowSec,
         })
-        const targetRelays = genesisState.relays
+        const targetRelays = resolveGroupRelays(genesisState.relays)
         const signedShards: NostrEvent[] = []
         for (const shardTmpl of pkg.shardTemplates) {
           signedShards.push(await identityManager.signEventWithMaterial(shardTmpl, master))
@@ -3085,7 +3362,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         return encodeV2InviteLink(
           server.id,
           server.founderPubkey,
-          server.relays,
+          resolveGroupRelays(server.relays),
           latest,
           server.name
         )
@@ -3110,9 +3387,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           return null
         }
 
-        const relays = Array.from(
-          new Set([...(invite.v2Relays ?? invite.relays ?? []), ...CORE_DM_RELAYS])
-        ).slice(0, 10)
+        const relays = resolveGroupRelays(invite.v2Relays ?? invite.relays).slice(0, 10)
         const stateTag = getV2StateTag(invite.id, founderPk)
 
         const fetchedEvents = await new Promise<NostrEvent[]>((resolve) => {
@@ -3302,7 +3577,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           accentColor: state.accentColor,
           encrypted: true,
           founderPubkey: founderPk,
-          relays: state.relays.length > 0 ? state.relays : relays,
+          relays: resolveGroupRelays(state.relays.length > 0 ? state.relays : relays),
           channels: state.channels,
           moderators: [],
           bannedPubkeys: state.bannedPubkeys,
@@ -3350,7 +3625,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               nowSec,
             })
             const signedJoin = await identityManager.signEventWithMaterial(joinTmpl, master)
-            await pool.publish(server.relays, signedJoin, 4500)
+            await pool.publish(resolveGroupRelays(server.relays), signedJoin, 6500)
           } catch {
             // Joiner still has instant full read/write access via invite lockbox until retry
           }
@@ -3489,6 +3764,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       powEnabled: boolean
       powTargetBits: number
       lightningAddr: string | null
+      attempt?: number
     }): Promise<boolean> {
       const {
         server,
@@ -3510,9 +3786,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (!pool) return false
       if (identityManager.getWipeGeneration() !== wipeGen) return false
 
+      const attemptNum = params.attempt ?? 1
       const chanId = channel.id
-      if (server.kind !== 'virtual') return false
-      const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
+      let liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? server
+      if (liveServer.kind !== 'virtual') return false
+      let targetRelays = resolveGroupRelays(liveServer.relays)
       if (targetRelays.length === 0) return false
 
       const queueRetry = async (attempt: () => Promise<boolean>) => {
@@ -3542,21 +3820,49 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             m.id === tempId ? { ...m, deliveryStatus: 'sending' } : m
           ), { allowBackgroundPersist: true })
         }
-        if (!await pool.waitForChatRelay(targetRelays) && tempId) throw new Error('No connected group relay accepted the message.')
+        const relayReady = await pool.waitForChatRelay(targetRelays, {
+          forceWake: attemptNum > 1,
+          timeoutMs: 4500,
+        })
+        if (!relayReady && tempId) {
+          throw new Error('No connected group relay accepted the message.')
+        }
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
 
-        const liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? server
-        const isV2 = isV2Server(liveServer)
-        const v2EpochUsed = isV2 ? (liveServer.v2Epoch ?? liveServer.v2State.epoch) : undefined
-        const v2SecretUsed = isV2
+        liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? liveServer
+        targetRelays = resolveGroupRelays(liveServer.relays)
+        const isV2Group = isV2GroupSummary(liveServer)
+        let v2EpochUsed = isV2Group ? (liveServer.v2Epoch ?? liveServer.v2State?.epoch) : undefined
+        let v2SecretUsed = isV2Group
           ? (liveServer.v2EpochSecretB64 ??
-              liveServer.v2State.epochHistory.find((e) => e.epoch === v2EpochUsed)?.secretB64)
+              liveServer.v2State?.epochHistory.find((e) => e.epoch === v2EpochUsed)?.secretB64 ??
+              extraEpochSecretsRef.current.get(liveServer.id)?.find((e) => e.epoch === v2EpochUsed)?.secretB64)
           : undefined
-        if (isV2 && !v2SecretUsed) {
-          throw new Error('Missing v2 group epoch encryption key.')
+
+        // If a synced/compacted v2 group lacks its epoch secret or epoch metadata, attempt a quick
+        // on-demand KIND_GROUP_V2_EPOCH fetch to unlock & hydrate v2State before failing.
+        if (isV2Group && (!v2EpochUsed || !v2SecretUsed)) {
+          const healed = await hydrateV2ServerFromRelays(liveServer, targetRelays, 3500)
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          if (healed) {
+            liveServer = healed
+            targetRelays = resolveGroupRelays(healed.relays)
+            v2EpochUsed = healed.v2Epoch ?? healed.v2State.epoch
+            v2SecretUsed =
+              healed.v2EpochSecretB64 ??
+              healed.v2State.epochHistory.find((e) => e.epoch === v2EpochUsed)?.secretB64 ??
+              extraEpochSecretsRef.current.get(healed.id)?.find((e) => e.epoch === v2EpochUsed)?.secretB64
+          }
         }
 
-        const tmpl = isV2
+        if (isV2Group && (!v2EpochUsed || !v2SecretUsed)) {
+          throw new Error('Missing group encryption key — sync from your other device or re-join via invite.')
+        }
+        if (!isV2Group && liveServer.encrypted && !liveServer.encryptionKeyB64) {
+          throw new Error('Missing group encryption key — sync from your other device or re-join via invite.')
+        }
+
+        const tmpl = isV2Group
           ? await buildV2ChatTemplate({
               groupId: liveServer.id,
               epoch: v2EpochUsed!,
@@ -3609,7 +3915,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           createdAt: signedCreatedAt,
           tags: signed.tags,
           isOwn: true,
-          encrypted: server.encrypted,
+          encrypted: true,
           powBits: 0,
           replyTo:
             replyTarget && !replyTarget.isSystem
@@ -3631,10 +3937,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               }
             : undefined,
           deliveryStatus: 'sending',
-          ...(isV2
+          ...(isV2Group
             ? {
                 epoch: v2EpochUsed,
-                roleBadge: getV2RoleBadge(liveServer.v2State, signedPk),
+                roleBadge: isV2Server(liveServer)
+                  ? getV2RoleBadge(liveServer.v2State, signedPk)
+                  : undefined,
               }
             : {}),
         }
@@ -3658,9 +3966,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           discarded = true
           removeUnconfirmedServerMessage(server.id, chanId, signed.id)
         }
+        let wireAttempt = 0
         return await publishChatWire({
           rowId: signed.id,
-          publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
+          publish: async (ack) => {
+            wireAttempt += 1
+            const latest = joinedServersRef.current.find((s) => s.id === server.id) ?? liveServer
+            const freshRelays = resolveGroupRelays(latest.relays)
+            if (wireAttempt > 1) {
+              pool.ensureRelaysAlive(freshRelays, { staleMs: 5_000 })
+              await pool.waitForChatRelay(freshRelays, { forceWake: true, timeoutMs: 4500 })
+            }
+            return await pool.publish(freshRelays, signed, 6500, ack)
+          },
           isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
           queueRetry,
           update: (deliveryStatus, relayCount) => updateServerChannelMessages(
@@ -3767,7 +4085,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               })
             }
           }
-          if (isV2 && v2EpochUsed !== undefined) {
+          if (isV2Group && v2EpochUsed !== undefined) {
             const countKey = `${server.id}:${v2EpochUsed}`
             v2EpochMsgCountRef.current.set(
               countKey,
@@ -3780,7 +4098,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       } catch (err) {
         if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
           if (tempId && activeMsgId === tempId) {
-            chatRetries.hold(tempId, () => queueRetry(() => publishDirect(params)), undefined, onDiscardTemp)
+            chatRetries.hold(
+              tempId,
+              () => queueRetry(() => publishDirect({ ...params, attempt: attemptNum + 1 })),
+              undefined,
+              onDiscardTemp
+            )
           }
           if (activeMsgId || tempId) {
             updateServerChannelMessages(
@@ -3816,7 +4139,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         return false
       }
     },
-    [pool, identityManager, updateServerChannelMessages, removeUnconfirmedServerMessage, adjustInFlightSend, maybeAutoRotateV2, pushToast]
+    [
+      pool,
+      identityManager,
+      hydrateV2ServerFromRelays,
+      updateServerChannelMessages,
+      removeUnconfirmedServerMessage,
+      adjustInFlightSend,
+      maybeAutoRotateV2,
+      pushToast,
+    ]
   )
 
   const sendMessage = useCallback(
@@ -3846,14 +4178,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const chanId = channel.id
       const targetKey = makeServerChanKey(server.id, chanId)
-      const isVirtual = server.kind === 'virtual'
-      const targetRelays = isVirtual
-        ? server.relays.length > 0
-          ? server.relays
-          : [...CORE_DM_RELAYS]
-        : server.relayUrl
-          ? [server.relayUrl]
-          : []
+      if (server.kind !== 'virtual') return false
+      const targetRelays = resolveGroupRelays(server.relays)
       if (targetRelays.length === 0) return false
 
       // Synchronously capture channel, reply target, signer metadata & append optimistic message
@@ -3978,14 +4304,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
       }
       const chanId = channel.id
-      const isVirtual = server.kind === 'virtual'
-      const targetRelays = isVirtual
-        ? server.relays.length > 0
-          ? server.relays
-          : [...CORE_DM_RELAYS]
-        : server.relayUrl
-          ? [server.relayUrl]
-          : []
+      const targetRelays = server.kind === 'virtual' ? resolveGroupRelays(server.relays) : []
       if (targetRelays.length === 0) {
         revokeVoicePreviewUrl(recorded)
         return false
@@ -4531,13 +4850,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (!server || !chanId) return
 
       const isVirtual = server.kind === 'virtual'
-      const targetRelays = isVirtual
-        ? server.relays.length > 0
-          ? server.relays
-          : [...CORE_DM_RELAYS]
-        : server.relayUrl
-          ? [server.relayUrl]
-          : []
+      const targetRelays = isVirtual ? resolveGroupRelays(server.relays) : []
       if (targetRelays.length === 0) return
 
       let tmpl
@@ -4683,8 +4996,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           nowSec,
         })
         const signed = await identityManager.signEvent(tmpl)
-        const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
-        await pool.publish(targetRelays, signed, 4500)
+        const targetRelays = resolveGroupRelays(server.relays)
+        await pool.publish(targetRelays, signed, 6500)
 
         updateServerChannelMessages(
           server.id,
@@ -4756,8 +5069,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             nowSec,
           })
           const signed = await identityManager.signEvent(tmpl)
-          const targetRelays = server.relays.length > 0 ? server.relays : [...CORE_DM_RELAYS]
-          await pool.publish(targetRelays, signed, 4500)
+          const targetRelays = resolveGroupRelays(server.relays)
+          await pool.publish(targetRelays, signed, 6500)
 
           updateServerChannelMessages(
             server.id,
@@ -5623,7 +5936,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const link = encodeV2InviteLink(
         target.id,
         target.founderPubkey,
-        target.relays,
+        resolveGroupRelays(target.relays),
         record,
         target.name
       )
@@ -5828,7 +6141,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
           nowSec,
         })
-        const targetRelays = upgradedState.relays.length > 0 ? upgradedState.relays : [...CORE_DM_RELAYS]
+        const targetRelays = resolveGroupRelays(upgradedState.relays)
         const signedShards: NostrEvent[] = []
         for (const shardTmpl of pkg.shardTemplates) {
           signedShards.push(await identityManager.signEventWithMaterial(shardTmpl, master))

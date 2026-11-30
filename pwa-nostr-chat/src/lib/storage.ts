@@ -759,8 +759,9 @@ function sanitizeStoredServerSummary(
   )
 
   const cleanV2State = rawV2State !== undefined ? sanitizeSecureGroupStateV2(rawV2State) : null
+  const hasValidTopLevelV2Secret = isValidB64Key32(rawV2EpochSecretB64)
   const protocolVersion: 1 | 2 | undefined =
-    cleanV2State !== null || rawProtocolVersion === 2
+    cleanV2State !== null || rawProtocolVersion === 2 || hasValidTopLevelV2Secret
       ? 2
       : rawProtocolVersion === 1
         ? 1
@@ -784,7 +785,7 @@ function sanitizeStoredServerSummary(
       (entry) => entry.epoch === cleanV2State.epoch
     )?.secretB64
     const v2EpochSecretB64 =
-      stateEpochSecret ?? (isValidB64Key32(rawV2EpochSecretB64) ? rawV2EpochSecretB64 : undefined)
+      stateEpochSecret ?? (hasValidTopLevelV2Secret ? rawV2EpochSecretB64 : undefined)
     const v2ActiveEpochEventId =
       typeof rawV2ActiveEpochEventId === 'string' && rawV2ActiveEpochEventId.trim().length > 0
         ? rawV2ActiveEpochEventId.trim().slice(0, 128)
@@ -804,6 +805,7 @@ function sanitizeStoredServerSummary(
     v2Fields = {
       encrypted: true,
       protocolVersion: 2,
+      ...(cleanV2State && !base.founderPubkey ? { founderPubkey: cleanV2State.founderPubkey } : {}),
       ...(v2Epoch !== undefined ? { v2Epoch } : {}),
       ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
       ...(v2EpochSecretB64 !== undefined ? { v2EpochSecretB64 } : {}),
@@ -815,12 +817,16 @@ function sanitizeStoredServerSummary(
     v2Fields = { protocolVersion: 1 }
   }
 
+  const baseRelays = Array.isArray(base.relays) ? base.relays : []
+  const relays =
+    baseRelays.length > 0 ? baseRelays : cleanV2State ? cleanV2State.relays : []
+
   return {
     ...base,
     channels,
     moderators: Array.isArray(base.moderators) ? base.moderators : [],
     bannedPubkeys: Array.isArray(base.bannedPubkeys) ? base.bannedPubkeys : [],
-    relays: Array.isArray(base.relays) ? base.relays : [],
+    relays,
     unreadCount: 0,
     mentionCount: 0,
     ...v2Fields,
@@ -886,7 +892,12 @@ export function loadJoinedServers(): ServerSummary[] {
         s &&
         typeof s.id === 'string' &&
         s.kind === 'virtual' &&
-        Boolean(s.encrypted || s.protocolVersion === 2 || s.v2State) &&
+        Boolean(
+          s.encrypted ||
+            s.protocolVersion === 2 ||
+            s.v2State ||
+            isValidB64Key32(s.v2EpochSecretB64)
+        ) &&
         typeof s.name === 'string'
     )
     .map((s) => sanitizeStoredServerSummary(s, true))
@@ -899,7 +910,12 @@ export function saveJoinedServers(servers: ServerSummary[]): void {
       (s) =>
         s &&
         s.kind === 'virtual' &&
-        Boolean(s.encrypted || s.protocolVersion === 2 || s.v2State)
+        Boolean(
+          s.encrypted ||
+            s.protocolVersion === 2 ||
+            s.v2State ||
+            isValidB64Key32(s.v2EpochSecretB64)
+        )
     )
     .slice(0, 40)
     .map((s) => sanitizeStoredServerSummary(s, false))
@@ -1899,7 +1915,13 @@ export function loadDeviceSyncState(): PersistedDeviceSyncState | null {
                 typeof entry.summary === 'object' &&
                 typeof entry.summary.id === 'string' &&
                 entry.summary.id === id &&
-                (entry.summary.kind === 'virtual' || entry.summary.kind === 'nip29') &&
+                entry.summary.kind === 'virtual' &&
+                Boolean(
+                  entry.summary.encrypted ||
+                    entry.summary.protocolVersion === 2 ||
+                    entry.summary.v2State ||
+                    isValidB64Key32(entry.summary.v2EpochSecretB64)
+                ) &&
                 typeof entry.summary.name === 'string'
               ) {
                 summary = sanitizeStoredServerSummary(entry.summary, false)

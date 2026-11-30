@@ -99,6 +99,17 @@ export function normalizeRelayUrl(raw: string): string | null {
   }
 }
 
+export function isBlockedRelayUrl(rawUrl: string): boolean {
+  const normalized = normalizeRelayUrl(rawUrl)
+  if (!normalized) return true
+  try {
+    const host = new URL(normalized).hostname.toLowerCase()
+    return BLOCKED_RELAY_HOSTS.has(host)
+  } catch {
+    return true
+  }
+}
+
 export function parseGeoRelayCsv(csvText: string): GeoRelayEntry[] {
   if (!csvText || csvText.length > 512 * 1024) return []
   const lines = csvText.split(/\r?\n/)
