@@ -4,6 +4,7 @@ import type {
   GeoMessage,
   ImageAttachment,
   LocationNote,
+  ReactionSummary,
   ReplyReference,
   VoiceMemoAttachment,
 } from '../types/protocol.ts'
@@ -1237,6 +1238,200 @@ export function parseReactionEvent(
     ...(isRemoval ? { isRemoval: true } : {}),
     ...(normalized.customEmojiUrl ? { customEmojiUrl: normalized.customEmojiUrl } : {}),
   }
+}
+
+export interface ParsedInlineReaction {
+  targetPrefix: string
+  emoji: string
+  customEmojiUrl?: string
+}
+
+const INLINE_REACTION_PREFIX = '[react:'
+const INLINE_TARGET_PREFIX_RE = /^[0-9a-z_-]{4,64}$/i
+
+/**
+ * Parses a standalone Bitchat inline reaction control payload (`[react:<targetIdPrefix>:<emoji>]`).
+ * Returns null if the message contains any extra prose or invalid prefix/emoji.
+ */
+export function parseInlineReactionControl(
+  rawContent: string,
+  tags?: string[][]
+): ParsedInlineReaction | null {
+  const trimmed = (rawContent ?? '').trim()
+  if (!trimmed.startsWith(INLINE_REACTION_PREFIX) || !trimmed.endsWith(']')) {
+    return null
+  }
+  const inner = trimmed.slice(INLINE_REACTION_PREFIX.length, -1)
+  const colonIdx = inner.indexOf(':')
+  if (colonIdx <= 0) return null
+  const rawPrefix = inner.slice(0, colonIdx).trim()
+  const rawEmoji = inner.slice(colonIdx + 1).trim()
+  if (!INLINE_TARGET_PREFIX_RE.test(rawPrefix)) return null
+  if (!rawEmoji || rawEmoji.includes('[') || rawEmoji.includes(']')) return null
+  const normalized = normalizeReactionContent(rawEmoji, tags ?? [])
+  if (!normalized) return null
+  return {
+    targetPrefix: rawPrefix.toLowerCase(),
+    emoji: normalized.emoji,
+    ...(normalized.customEmojiUrl ? { customEmojiUrl: normalized.customEmojiUrl } : {}),
+  }
+}
+
+/**
+ * Applies toggle semantics for `(emoji, pubkey)` onto a message's reaction list:
+ * adds `pubkey` if absent, removes `pubkey` if present (dropping the pill when empty).
+ */
+export function toggleReactionOnList(
+  reactions: readonly ReactionSummary[],
+  opts: {
+    emoji: string
+    pubkey: string
+    ownPubkeys: ReadonlySet<string>
+    customEmojiUrl?: string
+  }
+): ReactionSummary[] {
+  const pk = opts.pubkey.trim().toLowerCase()
+  if (!pk) return reactions as ReactionSummary[]
+  const idx = reactions.findIndex((r) => r.emoji === opts.emoji)
+  if (idx !== -1) {
+    const rec = reactions[idx]
+    const hasActor = rec.pubkeys.some((p) => p.toLowerCase() === pk)
+    if (hasActor) {
+      const pubkeys = rec.pubkeys.filter((p) => p.toLowerCase() !== pk)
+      if (pubkeys.length === 0) {
+        return reactions.filter((_, i) => i !== idx)
+      }
+      const copy = [...reactions]
+      copy[idx] = {
+        ...rec,
+        count: pubkeys.length,
+        pubkeys,
+        reactedByMe: pubkeys.some((p) => opts.ownPubkeys.has(p.toLowerCase())),
+      }
+      return copy
+    }
+    const pubkeys = [...rec.pubkeys, pk]
+    const customEmojiUrl = rec.customEmojiUrl ?? opts.customEmojiUrl
+    const copy = [...reactions]
+    copy[idx] = {
+      emoji: rec.emoji,
+      count: pubkeys.length,
+      pubkeys,
+      reactedByMe: rec.reactedByMe || opts.ownPubkeys.has(pk),
+      ...(customEmojiUrl ? { customEmojiUrl } : {}),
+    }
+    return copy
+  }
+  if (reactions.length >= 64) return reactions as ReactionSummary[]
+  return [
+    ...reactions,
+    {
+      emoji: opts.emoji,
+      count: 1,
+      pubkeys: [pk],
+      reactedByMe: opts.ownPubkeys.has(pk),
+      ...(opts.customEmojiUrl ? { customEmojiUrl: opts.customEmojiUrl } : {}),
+    },
+  ]
+}
+
+/**
+ * Pure helper to fold standalone `[react:<idPrefix>:<emoji>]` control rows into their
+ * matching target messages' reaction lists (toggle semantics) and strip all standalone
+ * control rows from the returned timeline.
+ */
+export function foldInlineReactionsInMessages<
+  T extends {
+    id: string
+    wireId?: string
+    pubkey?: string
+    senderPubkey?: string
+    content: string
+    isSystem?: boolean
+    createdAt: number
+    tags?: string[][]
+    reactions?: ReactionSummary[]
+    voiceMemo?: unknown
+    imageAttachment?: unknown
+    torrentAttachment?: unknown
+  },
+>(messages: readonly T[], ownPubkeys: Set<string>): T[] {
+  const normal: T[] = []
+  const controls: Array<{
+    id: string
+    createdAt: number
+    pubkey: string
+    parsed: ParsedInlineReaction
+  }> = []
+  const seenControlIds = new Set<string>()
+
+  for (const m of messages) {
+    if (!m.isSystem && !m.voiceMemo && !m.imageAttachment && !m.torrentAttachment) {
+      const parsed = parseInlineReactionControl(m.content, m.tags)
+      if (parsed) {
+        const ctrlId = (m.id || '').toLowerCase()
+        if (!ctrlId || !seenControlIds.has(ctrlId)) {
+          if (ctrlId) seenControlIds.add(ctrlId)
+          const actorPk = (m.pubkey ?? m.senderPubkey ?? '').trim().toLowerCase()
+          if (actorPk) {
+            controls.push({
+              id: m.id,
+              createdAt: m.createdAt,
+              pubkey: actorPk,
+              parsed,
+            })
+          }
+        }
+        continue
+      }
+    }
+    normal.push(m)
+  }
+
+  if (controls.length === 0) {
+    return normal.length === messages.length ? (messages as T[]) : normal
+  }
+
+  controls.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+
+  const result = normal.slice()
+  const findTargetIndex = (prefix: string): number => {
+    let prefixIdx = -1
+    for (let i = 0; i < result.length; i += 1) {
+      const item = result[i]
+      if (item.isSystem) continue
+      const idLower = (item.id || '').toLowerCase()
+      const wireLower = (item.wireId || '').toLowerCase()
+      if (idLower === prefix || (wireLower && wireLower === prefix)) {
+        return i
+      }
+      if (
+        prefixIdx === -1 &&
+        (idLower.startsWith(prefix) || (wireLower && wireLower.startsWith(prefix)))
+      ) {
+        prefixIdx = i
+      }
+    }
+    return prefixIdx
+  }
+
+  for (const ctrl of controls) {
+    const targetIdx = findTargetIndex(ctrl.parsed.targetPrefix)
+    if (targetIdx === -1) continue
+    const target = result[targetIdx]
+    const nextReactions = toggleReactionOnList(target.reactions ?? [], {
+      emoji: ctrl.parsed.emoji,
+      pubkey: ctrl.pubkey,
+      ownPubkeys,
+      customEmojiUrl: ctrl.parsed.customEmojiUrl,
+    })
+    result[targetIdx] = {
+      ...target,
+      reactions: nextReactions,
+    }
+  }
+
+  return result
 }
 
 export function parseLocationNoteEvent(

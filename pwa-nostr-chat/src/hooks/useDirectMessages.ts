@@ -23,7 +23,13 @@ import type {
   VoiceMemoAttachment,
 } from '../types/protocol.ts'
 import type { TorrentAttachment } from '../types/torrent.ts'
-import { KIND_GIFT_WRAP, verifyEventCached } from '../lib/bitchatProtocol.ts'
+import {
+  foldInlineReactionsInMessages,
+  KIND_GIFT_WRAP,
+  parseInlineReactionControl,
+  toggleReactionOnList,
+  verifyEventCached,
+} from '../lib/bitchatProtocol.ts'
 import { isAutoAnonNickname } from '../lib/deviceSync.ts'
 import { CORE_DM_RELAYS, isBlockedRelayUrl, normalizeRelayUrl } from '../lib/geoRelays.ts'
 import {
@@ -302,6 +308,100 @@ function applyIncomingDmReaction(
   return result
 }
 
+const MAX_SEEN_DM_INLINE_REACTION_IDS = 5000
+const MAX_PENDING_DM_INLINE_PER_PEER = 200
+
+interface PendingDmInlineReaction {
+  id: string
+  peer: string
+  targetPrefix: string
+  sender: string
+  emoji: string
+  customEmojiUrl?: string
+  createdAt: number
+}
+
+function findDmMessageIndexByPrefix(messages: readonly DmMessage[], targetPrefix: string): number {
+  let prefixIdx = -1
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]
+    const idLower = (m.id || '').toLowerCase()
+    const wireLower = (m.wireId || '').toLowerCase()
+    if (idLower === targetPrefix || (wireLower && wireLower === targetPrefix)) {
+      return i
+    }
+    if (
+      prefixIdx === -1 &&
+      (idLower.startsWith(targetPrefix) || (wireLower && wireLower.startsWith(targetPrefix)))
+    ) {
+      prefixIdx = i
+    }
+  }
+  return prefixIdx
+}
+
+function applyDmInlineReactionToggle(
+  threads: DmThread[],
+  reaction: PendingDmInlineReaction,
+  ownPubkeys: ReadonlySet<string>
+): { threads: DmThread[]; found: boolean } {
+  const peerLower = reaction.peer.toLowerCase()
+  const threadIdx = threads.findIndex((t) => t.peerPubkey.toLowerCase() === peerLower)
+  if (threadIdx === -1) return { threads, found: false }
+  const thread = threads[threadIdx]
+  const msgIdx = findDmMessageIndexByPrefix(thread.messages, reaction.targetPrefix)
+  if (msgIdx === -1) return { threads, found: false }
+  const target = thread.messages[msgIdx]
+  const nextReactions = toggleReactionOnList(target.reactions ?? [], {
+    emoji: reaction.emoji,
+    pubkey: reaction.sender,
+    ownPubkeys,
+    customEmojiUrl: reaction.customEmojiUrl,
+  })
+  if (nextReactions === target.reactions) return { threads, found: true }
+  const messages = thread.messages.slice()
+  messages[msgIdx] = { ...target, reactions: nextReactions }
+  const nextThreads = threads.slice()
+  nextThreads[threadIdx] = { ...thread, messages }
+  return { threads: nextThreads, found: true }
+}
+
+function scrubThreadsInlineReactions(
+  rawThreads: DmThread[],
+  ownPubkeys: Set<string>
+): { threads: DmThread[]; changed: boolean; foldedControlIds: string[] } {
+  let changed = false
+  const foldedControlIds: string[] = []
+  const nextThreads = rawThreads.map((t) => {
+    for (const m of t.messages) {
+      if (
+        !m.voiceMemo &&
+        !m.imageAttachment &&
+        !m.torrentAttachment &&
+        parseInlineReactionControl(m.content)
+      ) {
+        if (m.id) foldedControlIds.push(m.id.toLowerCase())
+        if (m.wireId) foldedControlIds.push(m.wireId.toLowerCase())
+      }
+    }
+    const folded = foldInlineReactionsInMessages(t.messages, ownPubkeys)
+    if (folded === t.messages) return t
+    changed = true
+    const tail = folded[folded.length - 1]
+    return {
+      ...t,
+      messages: folded,
+      lastMessageAt: tail ? tail.createdAt : t.lastMessageAt,
+      lastPreview: tail ? formatDmPreview(tail) : '',
+    }
+  })
+  return {
+    threads: changed ? nextThreads : rawThreads,
+    changed,
+    foldedControlIds,
+  }
+}
+
 export interface UseDirectMessagesOptions {
   pool: RelayPool | null
   identityManager: IdentityManager
@@ -345,9 +445,20 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     [getOwnerPubkey]
   )
 
-  const [threads, setThreads] = useState<DmThread[]>(() =>
-    loadDmThreads(identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase())
-  )
+  const [initialDmHydration] = useState<{
+    threads: DmThread[]
+    foldedControlIds: string[]
+  }>(() => {
+    const owner = identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase()
+    const ownSet = new Set<string>(ownPubkeys ?? [])
+    ownSet.add(owner)
+    const scrubbed = scrubThreadsInlineReactions(loadDmThreads(owner), ownSet)
+    if (scrubbed.changed && !isProfileVaultSwapPending()) {
+      saveDmThreads(scrubbed.threads, owner)
+    }
+    return { threads: scrubbed.threads, foldedControlIds: scrubbed.foldedControlIds }
+  })
+  const [threads, setThreads] = useState<DmThread[]>(initialDmHydration.threads)
   const [dmClearedAt, setDmClearedAt] = useState<Record<string, number>>(() => loadDmClearedAt())
   const [dmReadAt, setDmReadAt] = useState<Record<string, number>>(() => loadDmReadAt())
   const lastOwnerPubkeyRef = useRef<string>(
@@ -372,6 +483,47 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
   // Existing parents update directly, without a separate render/effect round trip.
   const reactionActionTsRef = useRef(new Map<string, DmReactionActionRecord>())
   const pendingReactions = useRef(new Map<string, IncomingDmReactionUpdate>())
+  const seenInlineReactionIdsRef = useRef(new Set<string>(initialDmHydration.foldedControlIds))
+  const pendingInlineReactionsRef = useRef(new Map<string, PendingDmInlineReaction[]>())
+
+  const rememberSeenInlineReactionId = useCallback((rawId: string): boolean => {
+    const id = rawId.trim().toLowerCase()
+    if (!id) return false
+    const seen = seenInlineReactionIdsRef.current
+    if (seen.has(id)) return false
+    if (seen.size >= MAX_SEEN_DM_INLINE_REACTION_IDS) {
+      const oldest = seen.values().next().value
+      if (oldest !== undefined) seen.delete(oldest)
+    }
+    seen.add(id)
+    return true
+  }, [])
+
+  const acceptIncomingInlineReaction = useCallback(
+    (reaction: PendingDmInlineReaction) => {
+      if (!rememberSeenInlineReactionId(reaction.id)) return
+      const peerLower = reaction.peer.toLowerCase()
+      const existingThread = threadsRef.current.find(
+        (t) => t.peerPubkey.toLowerCase() === peerLower
+      )
+      if (
+        existingThread &&
+        findDmMessageIndexByPrefix(existingThread.messages, reaction.targetPrefix) !== -1
+      ) {
+        setThreads((prev) => applyDmInlineReactionToggle(prev, reaction, ownPubkeysRef.current).threads)
+        return
+      }
+      const list = pendingInlineReactionsRef.current.get(peerLower) ?? []
+      if (!list.some((p) => p.id === reaction.id)) {
+        pendingInlineReactionsRef.current.set(
+          peerLower,
+          [...list, reaction].slice(-MAX_PENDING_DM_INLINE_PER_PEER)
+        )
+      }
+    },
+    [rememberSeenInlineReactionId]
+  )
+
   const acceptIncomingReaction = useCallback((reaction: IncomingDmReactionUpdate) => {
     const actionKey = `${reaction.target}\0${reaction.emoji}\0${reaction.sender}`
     if (
@@ -405,14 +557,41 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       pendingReactions.current.delete(key)
       if (!blockedRef.current.has(reaction.sender)) matched.push(reaction)
     }
-    if (matched.length) {
+    const matchedInline: PendingDmInlineReaction[] = []
+    for (const [peerLower, list] of pendingInlineReactionsRef.current) {
+      const thread = threads.find((t) => t.peerPubkey.toLowerCase() === peerLower)
+      if (!thread) continue
+      const remaining: PendingDmInlineReaction[] = []
+      for (const item of list) {
+        if (findDmMessageIndexByPrefix(thread.messages, item.targetPrefix) !== -1) {
+          if (!blockedRef.current.has(item.sender.toLowerCase())) {
+            matchedInline.push(item)
+          }
+        } else {
+          remaining.push(item)
+        }
+      }
+      if (remaining.length > 0) {
+        pendingInlineReactionsRef.current.set(peerLower, remaining)
+      } else {
+        pendingInlineReactionsRef.current.delete(peerLower)
+      }
+    }
+    if (matched.length || matchedInline.length) {
       matched.sort(
         (a, b) =>
           a.createdAt - b.createdAt ||
           (a.isRemoval ? 1 : 0) - (b.isRemoval ? 1 : 0) ||
           a.eventId.localeCompare(b.eventId)
       )
-      setThreads((prev) => matched.reduce(applyIncomingDmReaction, prev))
+      matchedInline.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      setThreads((prev) => {
+        let next = matched.reduce(applyIncomingDmReaction, prev)
+        for (const item of matchedInline) {
+          next = applyDmInlineReactionToggle(next, item, ownPubkeysRef.current).threads
+        }
+        return next
+      })
     }
   }, [threads])
 
@@ -437,6 +616,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     for (const [key, rec] of reactionActionTsRef.current) {
       if (rec.peer.toLowerCase() === peerLower) reactionActionTsRef.current.delete(key)
     }
+    pendingInlineReactionsRef.current.delete(peerLower)
     updateOptimisticReactions()
   }, [updateOptimisticReactions])
 
@@ -602,11 +782,24 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
       dmSendQueueRef.current.clearAll()
       processedWrapIdsRef.current.clear()
+      reactionActionTsRef.current.clear()
       pendingReactions.current.clear()
+      seenInlineReactionIdsRef.current.clear()
+      pendingInlineReactionsRef.current.clear()
       outgoingReactions.current.clear()
       updateOptimisticReactions()
 
-      const nextThreads = loadDmThreads(nextOwner)
+      const ownSet = new Set<string>(ownPubkeysRef.current)
+      ownSet.add(nextOwner)
+      const scrubbed = scrubThreadsInlineReactions(loadDmThreads(nextOwner), ownSet)
+      for (const ctrlId of scrubbed.foldedControlIds) {
+        seenInlineReactionIdsRef.current.add(ctrlId)
+        processedWrapIdsRef.current.add(ctrlId)
+      }
+      if (scrubbed.changed && !isProfileVaultSwapPending()) {
+        saveDmThreads(scrubbed.threads, nextOwner)
+      }
+      const nextThreads = scrubbed.threads
       threadsRef.current = nextThreads
       setThreads(nextThreads)
 
@@ -840,6 +1033,20 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             }
             if (!decrypted.content.trim()) return
 
+            const inlineReaction = parseInlineReactionControl(decrypted.content)
+            if (inlineReaction) {
+              acceptIncomingInlineReaction({
+                id: (decrypted.id || evId).toLowerCase(),
+                peer: senderPk,
+                targetPrefix: inlineReaction.targetPrefix,
+                sender: senderPk,
+                emoji: inlineReaction.emoji,
+                customEmojiUrl: inlineReaction.customEmojiUrl,
+                createdAt: decrypted.createdAt,
+              })
+              return
+            }
+
             const decodedVoice = decodeDmVoicePayload(decrypted.content)
             const decodedImage = decodedVoice ? null : decodeDmImagePayload(decrypted.content)
             const decodedTorrent =
@@ -997,6 +1204,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     presenceTracker,
     identityVersion,
     acceptIncomingReaction,
+    acceptIncomingInlineReaction,
     markWrapIdSeen,
   ])
 
@@ -2187,6 +2395,14 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           continue
         }
         if (isStuckMediaPlaceholder(raw) || isEphemeralPendingMessage(raw)) continue
+        if (
+          !raw.voiceMemo &&
+          !raw.imageAttachment &&
+          !raw.torrentAttachment &&
+          parseInlineReactionControl(raw.content)
+        ) {
+          continue
+        }
         if (cutoffSec > 0 && raw.createdAt <= cutoffSec) continue
         const senderPk = (raw.senderPubkey || '').toLowerCase()
         if (!/^[0-9a-f]{64}$/.test(senderPk)) continue
@@ -2338,6 +2554,8 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     processedWrapIdsRef.current.clear()
     reactionActionTsRef.current.clear()
     pendingReactions.current.clear()
+    seenInlineReactionIdsRef.current.clear()
+    pendingInlineReactionsRef.current.clear()
     outgoingReactions.current.clear()
     updateOptimisticReactions()
     dmClearedAtRef.current = {}

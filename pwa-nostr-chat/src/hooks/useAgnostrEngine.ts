@@ -60,12 +60,14 @@ import {
   buildNamedBitchatChatTemplate,
   buildPresenceTemplate,
   buildReactionTemplate,
+  clampTimestamp,
   clearProtocolCaches,
   createSystemMessage,
   doesContentMentionUser,
   extractGeohashTag,
   extractMentions,
   extractTopicChannelTag,
+  foldInlineReactionsInMessages,
   getTagValue,
   hasTagPair,
   isAgnostrClientTag,
@@ -78,9 +80,11 @@ import {
   mineNip13NonceTag,
   parseClientTag,
   parseGeohashChatEvent,
+  parseInlineReactionControl,
   parseLocationNoteEvent,
   parseNamedBitchatChatEvent,
   parseReactionEvent,
+  toggleReactionOnList,
   verifyEventCached,
   type ParsedReaction,
 } from '../lib/bitchatProtocol.ts'
@@ -239,6 +243,9 @@ function extractLatestVisiblePreview(
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const m = items[i]
     if (!m || m.isSystem || m.isBlockedPlaceholder) continue
+    if (!m.imageAttachment && !m.voiceMemo && !m.torrentAttachment && parseInlineReactionControl(m.content, m.tags)) {
+      continue
+    }
     const pk = (m.pubkey || '').toLowerCase()
     if (!pk || blocked.has(pk)) continue
     if (strict && !m.isOwn && !own.has(pk) && !trusted.has(pk)) continue
@@ -360,6 +367,47 @@ function applyReactionToMessage(
       },
     ],
   }
+}
+
+const MAX_SEEN_INLINE_REACTION_IDS = 5000
+const MAX_PENDING_INLINE_PER_CHANNEL = 200
+
+interface PendingInlineReaction {
+  id: string
+  targetPrefix: string
+  pubkey: string
+  emoji: string
+  customEmojiUrl?: string
+  createdAt: number
+}
+
+function findTargetIndexByPrefix(messages: readonly GeoMessage[], targetPrefix: string): number {
+  let prefixIdx = -1
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]
+    if (m.isSystem || m.isBlockedPlaceholder) continue
+    const idLower = m.id.toLowerCase()
+    if (idLower === targetPrefix) return i
+    if (prefixIdx === -1 && idLower.startsWith(targetPrefix)) {
+      prefixIdx = i
+    }
+  }
+  return prefixIdx
+}
+
+function applyReactionToggleToMessage(
+  msg: GeoMessage,
+  reaction: { emoji: string; pubkey: string; customEmojiUrl?: string },
+  ownPubkeys: Set<string>
+): GeoMessage {
+  const nextReactions = toggleReactionOnList(msg.reactions, {
+    emoji: reaction.emoji,
+    pubkey: reaction.pubkey,
+    ownPubkeys,
+    customEmojiUrl: reaction.customEmojiUrl,
+  })
+  if (nextReactions === msg.reactions) return msg
+  return { ...msg, reactions: nextReactions }
 }
 
 function isDirectReplyToOwnBitchatMessage(
@@ -757,7 +805,9 @@ export function useAgnostrEngine(): AgnostrEngine {
     items: GeoMessage[]
   }>(() => ({
     channelKey: activeGeohash,
-    items: backfillReplyReferences(loadChannelMessages(activeGeohash)),
+    items: backfillReplyReferences(
+      foldInlineReactionsInMessages(loadChannelMessages(activeGeohash), ownPubkeys)
+    ),
   }))
   const [peersState, setPeersState] = useState<{ channelKey: string; items: PeerInfo[] }>({
     channelKey: activeGeohash,
@@ -796,14 +846,16 @@ export function useAgnostrEngine(): AgnostrEngine {
     const raw =
       channelMessagesState.channelKey === activeGeohash
         ? channelMessagesState.items
-        : backfillReplyReferences(loadChannelMessages(activeGeohash))
+        : backfillReplyReferences(
+            foldInlineReactionsInMessages(loadChannelMessages(activeGeohash), ownPubkeys)
+          )
     return raw.filter((m) => {
       if (m.isSystem) return true
       const pk = m.pubkey.toLowerCase()
       if (m.isBlockedPlaceholder) return blockedSet.has(pk)
       return !blockedSet.has(pk)
     })
-  }, [channelMessagesState, activeGeohash, blockedSet])
+  }, [channelMessagesState, activeGeohash, blockedSet, ownPubkeys])
 
   const peers = useMemo(
     () => (peersState.channelKey === activeGeohash ? peersState.items : []),
@@ -846,6 +898,21 @@ export function useAgnostrEngine(): AgnostrEngine {
   >({})
   const geoSeenIdsRef = useRef<Set<string>>(new Set())
   const reactionActionTsRef = useRef<Map<string, ReactionActionRecord>>(new Map())
+  const seenInlineReactionIdsRef = useRef<Set<string>>(new Set())
+  const pendingInlineReactionsRef = useRef<Map<string, PendingInlineReaction[]>>(new Map())
+
+  const rememberSeenInlineReactionId = useCallback((rawId: string): boolean => {
+    const id = rawId.trim().toLowerCase()
+    if (!id) return false
+    const seen = seenInlineReactionIdsRef.current
+    if (seen.has(id)) return false
+    if (seen.size >= MAX_SEEN_INLINE_REACTION_IDS) {
+      const oldest = seen.values().next().value
+      if (oldest !== undefined) seen.delete(oldest)
+    }
+    seen.add(id)
+    return true
+  }, [])
   const [initialGeoNotifMode] = useState<NotificationFilterMode>(
     () => loadNotificationSettings().geoMessages
   )
@@ -1545,6 +1612,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       const isTopic = isTopicChannel(gh)
       if (isTopic && ev.kind !== KIND_NAMED_BITCHAT_CHAT) return null
       if (!isTopic && ev.kind !== KIND_GEOHASH_CHAT) return null
+      if (parseInlineReactionControl(ev.content, ev.tags)) return null
       const pk = ev.pubkey.toLowerCase()
       if (blockedSetRef.current.has(pk)) return null
 
@@ -1972,16 +2040,32 @@ export function useAgnostrEngine(): AgnostrEngine {
     const gh = activeGeohash
     const isTopic = isTopicChannel(gh)
     const topicSlug = getTopicSlug(gh)
-    const stored = loadChannelMessages(gh).filter(
+    const rawStored = loadChannelMessages(gh).filter(
       (m) => !blockedSetRef.current.has(m.pubkey.toLowerCase())
     )
+    const foldedControlIds: string[] = []
+    for (const m of rawStored) {
+      if (
+        !m.isSystem &&
+        !m.voiceMemo &&
+        !m.imageAttachment &&
+        !m.torrentAttachment &&
+        parseInlineReactionControl(m.content, m.tags)
+      ) {
+        rememberSeenInlineReactionId(m.id)
+        foldedControlIds.push(m.id)
+      }
+    }
+    const stored = foldInlineReactionsInMessages(rawStored, ownPubkeysRef.current)
+    const scrubbedStoredInline = stored.length !== rawStored.length
     const profile = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
     archiveChannelMessages(profile, gh, stored)
-    const storedIds = new Set<string>(stored.map((m) => m.id))
+    const storedIds = new Set<string>([...stored.map((m) => m.id), ...foldedControlIds])
     const pulseMsgs: GeoMessage[] = []
     const blockedPulsePlaceholders: GeoMessage[] = []
     for (const rawEv of getPulseRoomEvents(gh)) {
       if (storedIds.has(rawEv.id)) continue
+      if (parseInlineReactionControl(rawEv.content, rawEv.tags)) continue
       const rawPk = rawEv.pubkey.toLowerCase()
       if (blockedSetRef.current.has(rawPk)) {
         if (!ownPubkeysRef.current.has(rawPk) && matchesBitchatChatEventForChannel(gh, rawEv)) {
@@ -2003,7 +2087,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         ? sortChannelMessagesWithPending([...stored, ...pulseMsgs], 'pending-bitchat-')
         : stored
     ).slice(-200)
-    if (pulseMsgs.length > 0) {
+    if (pulseMsgs.length > 0 || scrubbedStoredInline) {
       saveChannelMessages(gh, cached, profile)
     }
     const initialInMemory =
@@ -2015,15 +2099,21 @@ export function useAgnostrEngine(): AgnostrEngine {
         : cached
     setChannelMessagesState((prev) => {
       if (prev.channelKey === gh && prev.items.length > 0) {
+        const foldedPrev = foldInlineReactionsInMessages(prev.items, ownPubkeysRef.current)
+        const prevScrubbed = foldedPrev.length !== prev.items.length
         const allIncoming = [...pulseMsgs, ...blockedPulsePlaceholders]
-        if (allIncoming.length === 0) return prev
-        const existingIds = new Set(prev.items.map((m) => m.id))
+        if (allIncoming.length === 0) {
+          return prevScrubbed ? { channelKey: gh, items: foldedPrev } : prev
+        }
+        const existingIds = new Set(foldedPrev.map((m) => m.id))
         const extras = allIncoming.filter((m) => !existingIds.has(m.id))
-        if (extras.length === 0) return prev
+        if (extras.length === 0) {
+          return prevScrubbed ? { channelKey: gh, items: foldedPrev } : prev
+        }
         const combined = backfillReplyReferences(
-          sortChannelMessagesWithPending([...prev.items, ...extras], 'pending-bitchat-')
+          sortChannelMessagesWithPending([...foldedPrev, ...extras], 'pending-bitchat-')
         ).slice(-200)
-        if (pulseMsgs.some((m) => !existingIds.has(m.id))) {
+        if (pulseMsgs.some((m) => !existingIds.has(m.id)) || prevScrubbed) {
           saveChannelMessages(gh, combined, profile)
         }
         return { channelKey: gh, items: combined }
@@ -2053,7 +2143,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     if (!pool) return
 
     let isHistoryReplay = true
-    const seenIds = new Set<string>(initialInMemory.map((m) => m.id))
+    const seenIds = new Set<string>([...initialInMemory.map((m) => m.id), ...foldedControlIds])
     const pendingReactions = new Map<string, ParsedReaction[]>()
     const eoseFallback = window.setTimeout(() => {
       if (cancelled) return
@@ -2133,7 +2223,11 @@ export function useAgnostrEngine(): AgnostrEngine {
             nearbyRef.current.api()?.relayEvent(ev, gh)
           }
           if (blockedSetRef.current.has(pk)) {
-            if (!ownPubkeysRef.current.has(pk) && matchesBitchatChatEventForChannel(gh, ev)) {
+            if (
+              !ownPubkeysRef.current.has(pk) &&
+              matchesBitchatChatEventForChannel(gh, ev) &&
+              !parseInlineReactionControl(ev.content, ev.tags)
+            ) {
               const placeholder = buildBlockedGeoPlaceholder(gh, ev)
               updateChannelMessages(
                 gh,
@@ -2234,6 +2328,74 @@ export function useAgnostrEngine(): AgnostrEngine {
             ? ev.kind === KIND_NAMED_BITCHAT_CHAT
             : ev.kind === KIND_GEOHASH_CHAT
           if (isExpectedChatKind) {
+            const inlineReaction = parseInlineReactionControl(ev.content, ev.tags)
+            if (inlineReaction) {
+              const matchesChannel = isTopic
+                ? Boolean(topicSlug && extractTopicChannelTag(ev.tags) === topicSlug)
+                : extractGeohashTag(ev.tags) === gh
+              if (!matchesChannel) return
+              if (
+                !ownPubkeysRef.current.has(pk) &&
+                strictWhitelistRef.current &&
+                !trustedSetRef.current.has(pk)
+              ) {
+                return
+              }
+              const evClient = parseClientTag(ev.tags, ev.kind)
+              const isAgnostr = isAgnostrClientTag(ev.tags)
+              const createdAt = clampTimestamp(ev.created_at)
+              presenceTracker.recordActivity({
+                geohash: gh,
+                pubkey: pk,
+                seenAtSec: isHistoryReplay ? createdAt : Math.floor(Date.now() / 1000),
+                nickname: getTagValue(ev.tags, 'n'),
+                isTeleported: hasTagPair(ev.tags, 't', 'teleport'),
+                clientName: evClient,
+                isAgnostrClient: isAgnostr,
+              })
+              if (evClient || isAgnostr) {
+                applyObservedClientHint(pk, evClient, isAgnostr, gh)
+              }
+              refreshPeers(gh)
+              if (!rememberSeenInlineReactionId(ev.id)) return
+              updateChannelMessages(gh, (prev) => {
+                const targetIdx = findTargetIndexByPrefix(prev, inlineReaction.targetPrefix)
+                if (targetIdx === -1) {
+                  const list = pendingInlineReactionsRef.current.get(gh) ?? []
+                  if (!list.some((p) => p.id === ev.id)) {
+                    const nextList = [
+                      ...list,
+                      {
+                        id: ev.id,
+                        targetPrefix: inlineReaction.targetPrefix,
+                        pubkey: pk,
+                        emoji: inlineReaction.emoji,
+                        customEmojiUrl: inlineReaction.customEmojiUrl,
+                        createdAt,
+                      },
+                    ].slice(-MAX_PENDING_INLINE_PER_CHANNEL)
+                    pendingInlineReactionsRef.current.set(gh, nextList)
+                  }
+                  return null
+                }
+                const target = prev[targetIdx]
+                const updated = applyReactionToggleToMessage(
+                  target,
+                  {
+                    emoji: inlineReaction.emoji,
+                    pubkey: pk,
+                    customEmojiUrl: inlineReaction.customEmojiUrl,
+                  },
+                  ownPubkeysRef.current
+                )
+                if (updated === target) return null
+                const next = prev.slice()
+                next[targetIdx] = updated
+                return next
+              })
+              return
+            }
+
             const findParent = (id: string) =>
               messagesChannelRef.current === gh
                 ? messagesRef.current.find((m) => m.id === id)
@@ -2324,6 +2486,42 @@ export function useAgnostrEngine(): AgnostrEngine {
                 )
                 for (const qr of ordered) {
                   hydrated = applyReactionToMessage(hydrated, qr, ownPubkeysRef.current)
+                }
+              }
+
+              // Attach any buffered Bitchat inline reactions matching this message ID prefix
+              const pendingInlineForGh = pendingInlineReactionsRef.current.get(gh)
+              if (pendingInlineForGh && pendingInlineForGh.length > 0) {
+                const hydratedIdLower = hydrated.id.toLowerCase()
+                const matchedInline: PendingInlineReaction[] = []
+                const remainingInline: PendingInlineReaction[] = []
+                for (const item of pendingInlineForGh) {
+                  if (hydratedIdLower.startsWith(item.targetPrefix)) {
+                    matchedInline.push(item)
+                  } else {
+                    remainingInline.push(item)
+                  }
+                }
+                if (matchedInline.length > 0) {
+                  if (remainingInline.length > 0) {
+                    pendingInlineReactionsRef.current.set(gh, remainingInline)
+                  } else {
+                    pendingInlineReactionsRef.current.delete(gh)
+                  }
+                  matchedInline.sort(
+                    (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+                  )
+                  for (const item of matchedInline) {
+                    hydrated = applyReactionToggleToMessage(
+                      hydrated,
+                      {
+                        emoji: item.emoji,
+                        pubkey: item.pubkey,
+                        customEmojiUrl: item.customEmojiUrl,
+                      },
+                      ownPubkeysRef.current
+                    )
+                  }
                 }
               }
 
@@ -2460,6 +2658,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     presenceTracker,
     refreshPeers,
     applyObservedClientHint,
+    rememberSeenInlineReactionId,
     getPulseRoomEvents,
     matchesBitchatChatEventForChannel,
     buildBlockedGeoPlaceholder,
@@ -2672,12 +2871,6 @@ export function useAgnostrEngine(): AgnostrEngine {
           }
           if (!gh || !watchedSet.has(gh) || gh === activeGeohashRef.current) return
 
-          const previewText = formatBitchatPreviewText({
-            content: ev.content,
-            tags: ev.tags,
-          })
-          if (!previewText) return
-
           const geoPubkey = identityManager.getKeyMaterialForGeohash(gh).pubkey.toLowerCase()
           const masterPubkey = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
           const ownSet = new Set<string>(ownPubkeysRef.current)
@@ -2687,6 +2880,54 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (!isOwnSender && strictWhitelistRef.current && !trustedSetRef.current.has(pk)) {
             return
           }
+
+          const bgInlineReaction = parseInlineReactionControl(ev.content, ev.tags)
+          if (bgInlineReaction) {
+            if (rememberSeenInlineReactionId(ev.id)) {
+              const existingCached = loadChannelMessages(gh)
+              const targetIdx = findTargetIndexByPrefix(existingCached, bgInlineReaction.targetPrefix)
+              if (targetIdx !== -1) {
+                const target = existingCached[targetIdx]
+                const updated = applyReactionToggleToMessage(
+                  target,
+                  {
+                    emoji: bgInlineReaction.emoji,
+                    pubkey: pk,
+                    customEmojiUrl: bgInlineReaction.customEmojiUrl,
+                  },
+                  ownSet
+                )
+                if (updated !== target) {
+                  const nextCached = existingCached.slice()
+                  nextCached[targetIdx] = updated
+                  saveChannelMessages(gh, nextCached, masterPubkey)
+                }
+              } else {
+                const list = pendingInlineReactionsRef.current.get(gh) ?? []
+                if (!list.some((p) => p.id === ev.id)) {
+                  const nextList = [
+                    ...list,
+                    {
+                      id: ev.id,
+                      targetPrefix: bgInlineReaction.targetPrefix,
+                      pubkey: pk,
+                      emoji: bgInlineReaction.emoji,
+                      customEmojiUrl: bgInlineReaction.customEmojiUrl,
+                      createdAt: clampTimestamp(ev.created_at),
+                    },
+                  ].slice(-MAX_PENDING_INLINE_PER_CHANNEL)
+                  pendingInlineReactionsRef.current.set(gh, nextList)
+                }
+              }
+            }
+            return
+          }
+
+          const previewText = formatBitchatPreviewText({
+            content: ev.content,
+            tags: ev.tags,
+          })
+          if (!previewText) return
 
           const existingCached = loadChannelMessages(gh)
           const parsedPinned =
@@ -2825,6 +3066,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     identityManager,
     presenceTracker,
     incrementGeoUnread,
+    rememberSeenInlineReactionId,
     refreshTrustedPeerLabel,
     upsertChannelPreview,
     recordRoomMessage,
@@ -6857,6 +7099,8 @@ export function useAgnostrEngine(): AgnostrEngine {
     setPinnedChannels([])
     geoSeenIdsRef.current.clear()
     reactionActionTsRef.current.clear()
+    seenInlineReactionIdsRef.current.clear()
+    pendingInlineReactionsRef.current.clear()
     geoUnreadItemsRef.current = {}
     geoUnreadCountsRef.current = {}
     setGeoUnreadCounts({})
