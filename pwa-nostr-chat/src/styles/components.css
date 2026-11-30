@@ -2707,6 +2707,57 @@ img.ag-avatar-other-client,
   background-color: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
+.ag-msg-row.is-system.is-sys-join {
+  --sys-tone: #10b981;
+  box-shadow: inset 2px 0 0 var(--sys-tone);
+  background-color: color-mix(in srgb, var(--sys-tone) 7%, transparent);
+}
+
+.ag-msg-row.is-system.is-sys-leave {
+  --sys-tone: #94a3b8;
+  box-shadow: inset 2px 0 0 var(--sys-tone);
+  background-color: color-mix(in srgb, var(--sys-tone) 7%, transparent);
+}
+
+.ag-msg-row.is-system.is-sys-kick {
+  --sys-tone: var(--status-warn, #f59e0b);
+  box-shadow: inset 2px 0 0 var(--sys-tone);
+  background-color: color-mix(in srgb, var(--sys-tone) 8%, transparent);
+}
+
+.ag-msg-row.is-system.is-sys-ban {
+  --sys-tone: var(--status-danger, #ef4444);
+  box-shadow: inset 2px 0 0 var(--sys-tone);
+  background-color: color-mix(in srgb, var(--sys-tone) 8%, transparent);
+}
+
+.ag-msg-row.is-system.is-sys-join .ag-msg-sys-label,
+.ag-msg-row.is-system.is-sys-leave .ag-msg-sys-label,
+.ag-msg-row.is-system.is-sys-kick .ag-msg-sys-label,
+.ag-msg-row.is-system.is-sys-ban .ag-msg-sys-label {
+  color: var(--sys-tone);
+}
+
+[data-theme='daylight'] .ag-msg-row.is-system.is-sys-join {
+  --sys-tone: #059669;
+  background-color: color-mix(in srgb, var(--sys-tone) 6%, #ffffff);
+}
+
+[data-theme='daylight'] .ag-msg-row.is-system.is-sys-leave {
+  --sys-tone: #64748b;
+  background-color: color-mix(in srgb, var(--sys-tone) 6%, #ffffff);
+}
+
+[data-theme='daylight'] .ag-msg-row.is-system.is-sys-kick {
+  --sys-tone: #d97706;
+  background-color: color-mix(in srgb, var(--sys-tone) 7%, #ffffff);
+}
+
+[data-theme='daylight'] .ag-msg-row.is-system.is-sys-ban {
+  --sys-tone: #dc2626;
+  background-color: color-mix(in srgb, var(--sys-tone) 7%, #ffffff);
+}
+
 .ag-msg-row.is-search-active {
   box-shadow: inset 2px 0 0 var(--accent);
   background-color: var(--accent-soft);
@@ -2775,6 +2826,19 @@ img.ag-avatar-other-client,
   margin-top: 6px;
   border-radius: var(--radius-full);
   background-color: var(--accent);
+}
+
+.ag-msg-sys-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: var(--radius-full);
+  color: var(--sys-tone, var(--accent));
+  background-color: color-mix(in srgb, var(--sys-tone, var(--accent)) 16%, transparent);
+  flex-shrink: 0;
 }
 
 /* Full-Width Right Content Column */

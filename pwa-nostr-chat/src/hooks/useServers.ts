@@ -107,6 +107,7 @@ import {
   buildV2EditMessageTemplate,
   buildV2EpochBundlePackage,
   buildV2JoinEnrollmentTemplate,
+  buildV2LeaveNoticeTemplate,
   buildV2ReactionTemplate,
   canActorManageRole,
   canActorManageTarget,
@@ -139,6 +140,7 @@ import {
   parseV2ChatEvent,
   parseV2EpochBundleEvent,
   parseV2JoinEnrollmentEvent,
+  parseV2LeaveNoticeEvent,
   parseV2MessageMutationEvent,
   parseV2ReactionEvent,
   resolveEpochBundlePayload,
@@ -260,6 +262,117 @@ async function collectFromRelays(
     })
     if (done) unsubFn()
   })
+}
+
+type GroupMembershipNoticeKind = 'join' | 'leave' | 'kick' | 'ban'
+
+const MAX_MEMBERSHIP_NOTICE_KEYS = 2000
+const MAX_EMITTED_AUDIT_IDS = 4000
+const MEMBERSHIP_NOTICE_DEDUPE_WINDOW_SEC = 10 * 60
+
+function extractCustomModerationReason(detail?: string): string | undefined {
+  const raw = (detail ?? '').trim()
+  if (!raw) return undefined
+  const parenMatch = /^(?:Kicked|Banned)\s*\((.+)\)\s*(?:&\s*rotated epoch key)?\.?$/i.exec(raw)
+  if (parenMatch) {
+    const inner = parenMatch[1].trim()
+    return inner ? inner.slice(0, 140) : undefined
+  }
+  if (/^(?:Kicked(?:\s+member)?|Banned(?:\s+member)?)\s*(?:&\s*rotated epoch key)?\.?$/i.test(raw)) {
+    return undefined
+  }
+  const stripped = raw.replace(/\s*&\s*rotated epoch key\.?$/i, '').trim()
+  return stripped ? stripped.slice(0, 140) : undefined
+}
+
+function hasExistingPersistedMembershipNotice(
+  messages: readonly ServerMessage[],
+  kind: GroupMembershipNoticeKind,
+  targetPk: string,
+  atSec: number,
+  auditId?: string
+): boolean {
+  const targetLower = targetPk.toLowerCase()
+  for (const m of messages) {
+    if (!m.isSystem || !Array.isArray(m.tags)) continue
+    const sysKind = m.tags.find((t) => t[0] === 'agnostr-sys')?.[1]
+    if (sysKind !== kind) continue
+    if (auditId) {
+      const existingAudit = m.tags.find((t) => t[0] === 'agnostr-sys-audit')?.[1]
+      if (existingAudit === auditId) return true
+    }
+    const existingTarget = m.tags.find((t) => t[0] === 'agnostr-sys-target')?.[1]?.toLowerCase()
+    const msgTarget = existingTarget || (m.pubkey || '').toLowerCase()
+    if (msgTarget === targetLower && Math.abs(m.createdAt - atSec) <= MEMBERSHIP_NOTICE_DEDUPE_WINDOW_SEC) {
+      return true
+    }
+  }
+  return false
+}
+
+const MAX_SEEN_V2_JOIN_EVENT_IDS = 4000
+
+function getMemberAuditTimestamps(
+  state: SecureGroupStateV2,
+  targetPk: string
+): { lastDepartureAt: number; lastJoinAt: number } {
+  const targetLower = targetPk.toLowerCase()
+  let lastDepartureAt = 0
+  let lastJoinAt = 0
+  for (const entry of state.auditLog) {
+    if (!entry.targetPubkey || entry.targetPubkey.toLowerCase() !== targetLower) continue
+    if (entry.action === 'leave' || entry.action === 'kick' || entry.action === 'ban') {
+      if (entry.at > lastDepartureAt) lastDepartureAt = entry.at
+    } else if (entry.action === 'join_invite' || entry.action === 'add_member') {
+      if (entry.at > lastJoinAt) lastJoinAt = entry.at
+    }
+  }
+  return { lastDepartureAt, lastJoinAt }
+}
+
+function isStaleV2JoinEnrollment(
+  state: SecureGroupStateV2,
+  parsedJoin: { joinerPubkey: string; joinedEpoch: number; at: number },
+  inv?: GroupInviteRecord
+): boolean {
+  const joinerPk = parsedJoin.joinerPubkey.toLowerCase()
+  const { lastDepartureAt, lastJoinAt } = getMemberAuditTimestamps(state, joinerPk)
+  if (
+    lastDepartureAt > 0 &&
+    (parsedJoin.at <= lastDepartureAt || parsedJoin.joinedEpoch < state.epoch)
+  ) {
+    return true
+  }
+  if (lastJoinAt > 0 && parsedJoin.at <= lastJoinAt) {
+    return true
+  }
+  if (
+    parsedJoin.joinedEpoch < state.epoch &&
+    inv &&
+    inv.usedBy.some((pk) => pk.toLowerCase() === joinerPk)
+  ) {
+    return true
+  }
+  return false
+}
+
+function isStaleV2LeaveNotice(
+  state: SecureGroupStateV2,
+  parsedLeave: { memberPubkey: string; epoch: number; leftAt: number }
+): boolean {
+  const leaverPk = parsedLeave.memberPubkey.toLowerCase()
+  const { lastDepartureAt } = getMemberAuditTimestamps(state, leaverPk)
+  if (lastDepartureAt > 0 && lastDepartureAt >= parsedLeave.leftAt) {
+    return true
+  }
+  const member = state.members.find((m) => m.pubkey.toLowerCase() === leaverPk)
+  if (!member && (parsedLeave.epoch < state.epoch || lastDepartureAt > 0)) {
+    return true
+  }
+  if (member && (member.joinedEpoch > parsedLeave.epoch || member.joinedAt > parsedLeave.leftAt + 5)) {
+    return true
+  }
+  return false
 }
 
 function isSupportedEncryptedGroup(s: ServerSummary | null | undefined): s is ServerSummary {
@@ -680,6 +793,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const v2CanonicalMetaRef = useRef<Map<string, EpochCandidateMeta>>(new Map())
   const v2LastIssuedSecRef = useRef<Map<string, number>>(new Map())
   const v2ReseededRef = useRef<Set<string>>(new Set())
+  const emittedMembershipNoticeRef = useRef<Map<string, number>>(new Map())
+  const emittedAuditIdsRef = useRef<Set<string>>(new Set())
+  const seenV2JoinEventIdsRef = useRef<Set<string>>(new Set())
+  const emitAuditMembershipNoticesRef = useRef<
+    | ((
+        server: ServerSummary,
+        prevState: SecureGroupStateV2 | null,
+        nextState: SecureGroupStateV2,
+        allowToast: boolean
+      ) => void)
+    | null
+  >(null)
   const v2JoinEnrollQueueRef = useRef<KeyedFifoQueue>(new KeyedFifoQueue())
 
   const recordExtraEpochSecret = useCallback((serverId: string, entry: GroupEpochSecretEntry) => {
@@ -1076,6 +1201,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           return nextList
         })
         syncActiveChannelMessagesWithV2State(serverId, nextState)
+        emitAuditMembershipNoticesRef.current?.(updatedSummary, target.v2State, nextState, false)
 
         if (opts?.successToast && !opts.silent) {
           pushToast(
@@ -1475,6 +1601,264 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     []
   )
 
+  const resolveGroupMemberHandle = useCallback(
+    (pk: string, v2State?: SecureGroupStateV2 | null, nicknameHint?: string): string => {
+      const cleanPk = pk.trim().toLowerCase()
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const stateNick = v2State?.members
+        .find((m) => m.pubkey.toLowerCase() === cleanPk)
+        ?.nicknameHint?.trim()
+      const nick =
+        nicknameHint?.trim() ||
+        stateNick ||
+        presenceTracker.getNickname(cleanPk)?.trim() ||
+        (cleanPk === myPk ? identityManager.getNickname().trim() : '')
+      return formatDisplayHandle(nick, cleanPk)
+    },
+    [identityManager, presenceTracker]
+  )
+
+  const emitGroupMembershipNotice = useCallback(
+    (opts: {
+      server: ServerSummary
+      kind: GroupMembershipNoticeKind
+      targetPubkey: string
+      actorPubkey?: string
+      action?: 'join_invite' | 'add_member' | 'leave' | 'kick' | 'ban'
+      reason?: string
+      nicknameHint?: string
+      actorNicknameHint?: string
+      v2StateOverride?: SecureGroupStateV2 | null
+      atSec?: number
+      auditId?: string
+      allowToast?: boolean
+    }): boolean => {
+      const targetPk = opts.targetPubkey.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(targetPk)) return false
+      const actorPk = opts.actorPubkey?.trim().toLowerCase()
+      const defaultChannel = opts.server.channels[0]
+      if (!defaultChannel) return false
+
+      const atSec =
+        typeof opts.atSec === 'number' && Number.isFinite(opts.atSec) && opts.atSec > 0
+          ? Math.trunc(opts.atSec)
+          : Math.floor(Date.now() / 1000)
+
+      const joinedSec = opts.server.joinedAt > 0 ? Math.floor(opts.server.joinedAt / 1000) : 0
+      if (joinedSec > 0 && atSec < joinedSec - 10) {
+        return false
+      }
+
+      if (opts.auditId && emittedAuditIdsRef.current.has(opts.auditId)) {
+        return false
+      }
+
+      const noticeKey = `${opts.server.id}:${opts.kind}:${targetPk}`
+      const prevEmittedAt = emittedMembershipNoticeRef.current.get(noticeKey)
+      if (
+        prevEmittedAt !== undefined &&
+        Math.abs(atSec - prevEmittedAt) <= MEMBERSHIP_NOTICE_DEDUPE_WINDOW_SEC
+      ) {
+        if (opts.auditId) {
+          emittedAuditIdsRef.current.add(opts.auditId)
+        }
+        return false
+      }
+
+      const recordDedup = () => {
+        const map = emittedMembershipNoticeRef.current
+        if (map.has(noticeKey)) {
+          map.delete(noticeKey)
+        } else if (map.size >= MAX_MEMBERSHIP_NOTICE_KEYS) {
+          const oldest = map.keys().next().value
+          if (oldest !== undefined) map.delete(oldest)
+        }
+        map.set(noticeKey, atSec)
+        if (opts.auditId) {
+          const set = emittedAuditIdsRef.current
+          if (set.size >= MAX_EMITTED_AUDIT_IDS) {
+            const oldest = set.values().next().value
+            if (oldest !== undefined) set.delete(oldest)
+          }
+          set.add(opts.auditId)
+        }
+      }
+
+      const persistedMsgs = loadServerChannelMessages(opts.server.id, defaultChannel.id)
+      if (
+        hasExistingPersistedMembershipNotice(
+          persistedMsgs,
+          opts.kind,
+          targetPk,
+          atSec,
+          opts.auditId
+        )
+      ) {
+        recordDedup()
+        return false
+      }
+
+      const state = opts.v2StateOverride ?? (isV2Server(opts.server) ? opts.server.v2State : null)
+      const targetHandle = resolveGroupMemberHandle(targetPk, state, opts.nicknameHint)
+      const actorHandle =
+        actorPk && /^[0-9a-f]{64}$/.test(actorPk)
+          ? resolveGroupMemberHandle(actorPk, state, opts.actorNicknameHint)
+          : ''
+      const customReason = extractCustomModerationReason(opts.reason)
+
+      let noticeText = ''
+      if (opts.kind === 'join') {
+        noticeText =
+          opts.action === 'add_member' && actorHandle
+            ? `${targetHandle} was added to the group by ${actorHandle}`
+            : `${targetHandle} joined the group`
+      } else if (opts.kind === 'leave') {
+        noticeText = `${targetHandle} left the group`
+      } else if (opts.kind === 'kick') {
+        const base = actorHandle
+          ? `${targetHandle} was kicked by ${actorHandle}`
+          : `${targetHandle} was kicked from the group`
+        noticeText = customReason ? `${base} — ${customReason}` : base
+      } else {
+        const base = actorHandle
+          ? `${targetHandle} was banned by ${actorHandle}`
+          : `${targetHandle} was banned from the group`
+        noticeText = customReason ? `${base} — ${customReason}` : base
+      }
+
+      const sysTags: string[][] = [
+        ['agnostr-sys', opts.kind],
+        ['agnostr-sys-target', targetPk],
+        ...(opts.auditId ? [['agnostr-sys-audit', opts.auditId]] : []),
+      ]
+      const sysMsg: ServerMessage = {
+        id: opts.auditId
+          ? `sys-mem-${opts.kind}-${opts.auditId}`
+          : `sys-mem-${opts.kind}-${targetPk.slice(0, 12)}-${atSec}`,
+        serverId: opts.server.id,
+        channelId: defaultChannel.id,
+        pubkey: targetPk,
+        nickname: 'System',
+        displayHandle: 'System',
+        content: noticeText,
+        createdAt: atSec,
+        tags: sysTags,
+        isOwn: false,
+        isSystem: true,
+        encrypted: Boolean(opts.server.encrypted),
+        powBits: 0,
+        reactions: [],
+        mentions: [],
+      }
+
+      recordDedup()
+      updateServerChannelMessages(
+        opts.server.id,
+        defaultChannel.id,
+        (prev) => {
+          if (
+            prev.some((m) => m.id === sysMsg.id) ||
+            hasExistingPersistedMembershipNotice(prev, opts.kind, targetPk, atSec, opts.auditId)
+          ) {
+            return null
+          }
+          return sortChannelMessagesWithPending([...prev, sysMsg], 'pending-srv-').slice(-250)
+        },
+        { allowBackgroundPersist: true }
+      )
+
+      const myPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+      const isViewingDefaultChannel =
+        activeViewRef.current.type === 'server' &&
+        activeViewRef.current.serverId === opts.server.id &&
+        activeViewRef.current.channelId === defaultChannel.id
+      if (
+        opts.allowToast !== false &&
+        targetPk !== myPk &&
+        actorPk !== myPk &&
+        !isViewingDefaultChannel
+      ) {
+        pushToast(
+          opts.kind === 'ban' || opts.kind === 'kick' ? 'warning' : 'info',
+          opts.server.name,
+          noticeText
+        )
+      }
+      return true
+    },
+    [identityManager, pushToast, resolveGroupMemberHandle, updateServerChannelMessages]
+  )
+
+  const emitAuditMembershipNotices = useCallback(
+    (
+      server: ServerSummary,
+      prevState: SecureGroupStateV2 | null,
+      nextState: SecureGroupStateV2,
+      allowToast: boolean
+    ) => {
+      const prevAuditIds = new Set((prevState?.auditLog ?? []).map((a) => a.id))
+      for (const entry of nextState.auditLog) {
+        if (!entry || prevAuditIds.has(entry.id) || !entry.targetPubkey) continue
+        if (entry.action === 'join_invite' || entry.action === 'add_member') {
+          emitGroupMembershipNotice({
+            server,
+            kind: 'join',
+            action: entry.action,
+            targetPubkey: entry.targetPubkey,
+            actorPubkey: entry.actorPubkey,
+            v2StateOverride: nextState,
+            atSec: entry.at,
+            auditId: entry.id,
+            allowToast,
+          })
+        } else if (entry.action === 'leave') {
+          emitGroupMembershipNotice({
+            server,
+            kind: 'leave',
+            action: 'leave',
+            targetPubkey: entry.targetPubkey,
+            actorPubkey: entry.actorPubkey,
+            v2StateOverride: prevState ?? nextState,
+            atSec: entry.at,
+            auditId: entry.id,
+            allowToast,
+          })
+        } else if (entry.action === 'kick') {
+          emitGroupMembershipNotice({
+            server,
+            kind: 'kick',
+            action: 'kick',
+            targetPubkey: entry.targetPubkey,
+            actorPubkey: entry.actorPubkey,
+            reason: entry.detail,
+            v2StateOverride: prevState ?? nextState,
+            atSec: entry.at,
+            auditId: entry.id,
+            allowToast,
+          })
+        } else if (entry.action === 'ban') {
+          emitGroupMembershipNotice({
+            server,
+            kind: 'ban',
+            action: 'ban',
+            targetPubkey: entry.targetPubkey,
+            actorPubkey: entry.actorPubkey,
+            reason: nextState.banReasons?.[entry.targetPubkey.toLowerCase()] ?? entry.detail,
+            v2StateOverride: prevState ?? nextState,
+            atSec: entry.at,
+            auditId: entry.id,
+            allowToast,
+          })
+        }
+      }
+    },
+    [emitGroupMembershipNotice]
+  )
+
+  useLayoutEffect(() => {
+    emitAuditMembershipNoticesRef.current = emitAuditMembershipNotices
+  }, [emitAuditMembershipNotices])
+
   const removeUnconfirmedServerMessage = useCallback(
     (serverId: string, chanId: string, messageId: string) => {
       const cleanId = messageId.trim()
@@ -1692,6 +2076,25 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             )
             if (!manifest) return
 
+            const prevSrv = joinedServersRef.current.find((s) => s.id === activeServer.id)
+            if (prevSrv && prevSrv.protocolVersion !== 2 && manifest.rev > prevSrv.rev) {
+              const prevBanSet = new Set(prevSrv.bannedPubkeys.map((p) => p.toLowerCase()))
+              for (const rawBan of manifest.bannedPubkeys) {
+                const banPk = rawBan.toLowerCase()
+                if (!prevBanSet.has(banPk)) {
+                  emitGroupMembershipNotice({
+                    server: prevSrv,
+                    kind: 'ban',
+                    action: 'ban',
+                    targetPubkey: banPk,
+                    actorPubkey: ev.pubkey.toLowerCase(),
+                    atSec: manifest.updatedAt,
+                    allowToast: true,
+                  })
+                }
+              }
+            }
+
             setJoinedServers((prev) =>
               prev.map((s) => {
                 if (s.id !== activeServer.id) return s
@@ -1789,9 +2192,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const joinTags: string[] = []
     const shardTags: string[] = []
 
-    const myMaster = identityManager.getMasterKeyMaterial()
-    const myPk = myMaster.pubkey.toLowerCase()
-
     for (const srv of v2Servers) {
       const founderPk = (srv.founderPubkey ?? '').trim().toLowerCase()
       if (!/^[0-9a-f]{64}$/.test(founderPk)) continue
@@ -1804,12 +2204,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       shardTags.push(getV2ShardTag(srv.id, founderPk, curEp + 1))
 
       if (isV2Server(srv)) {
-        const perms = getMemberPermissions(srv.v2State, myPk)
-        if (perms.invite || perms.manageRoles || perms.kickBan) {
-          const jTag = getV2JoinTag(srv.id, founderPk)
-          joinTagToServerId.set(jTag, srv.id)
-          joinTags.push(jTag)
-        }
+        const jTag = getV2JoinTag(srv.id, founderPk)
+        joinTagToServerId.set(jTag, srv.id)
+        joinTags.push(jTag)
       }
     }
 
@@ -1829,7 +2226,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const shardsByGroup = new Map<string, NostrEvent[]>()
     const pendingShardBundles = new Map<string, NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>[]>()
     const seenEpochEventIds = new Set<string>()
-    const seenJoinEventIds = new Set<string>()
 
     const processParsedBundle = async (
       parsed: NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>
@@ -2105,6 +2501,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       // Apply newly tombstoned deletions, bans, canonical mod edits, and live role badges
       syncActiveChannelMessagesWithV2State(latestSrv.id, mergedState)
+      emitAuditMembershipNotices(nextSummary, prevState, mergedState, true)
     }
 
     const epochFilters: Filter[] = [
@@ -2163,12 +2560,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         {
           onEvent: (ev) => {
             if (cancelled || ev.kind !== KIND_GROUP_V2_JOIN) return
-            if (seenJoinEventIds.has(ev.id)) return
-            seenJoinEventIds.add(ev.id)
+            if (seenV2JoinEventIdsRef.current.has(ev.id)) return
+            if (seenV2JoinEventIdsRef.current.size >= MAX_SEEN_V2_JOIN_EVENT_IDS) {
+              const oldest = seenV2JoinEventIdsRef.current.values().next().value
+              if (oldest !== undefined) seenV2JoinEventIdsRef.current.delete(oldest)
+            }
+            seenV2JoinEventIdsRef.current.add(ev.id)
             if (!verifyEventCached(ev)) return
             const matchedTag = ev.tags.find((t) => t[0] === 't' && joinTagToServerId.has(t[1]))?.[1]
             const targetServerId = matchedTag ? joinTagToServerId.get(matchedTag) : undefined
             if (!targetServerId) return
+            const dTag = getTagValue(ev.tags, 'd') ?? ''
 
             void v2JoinEnrollQueueRef.current.enqueue(
               `v2-enroll:${targetServerId}`,
@@ -2176,23 +2578,98 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
                 const liveSrv = joinedServersRef.current.find((s) => s.id === targetServerId)
                 if (!isV2Server(liveSrv)) return
+                const nowSec = Math.floor(Date.now() / 1000)
+                const myNowPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+
+                if (dTag.startsWith('ag2:leave:')) {
+                  const parsedLeave = await parseV2LeaveNoticeEvent({
+                    event: ev,
+                    groupId: liveSrv.id,
+                    epochSecretsByEpoch: getEffectiveEpochHistory(liveSrv),
+                    skipVerify: true,
+                  })
+                  if (!parsedLeave || cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+                  const leaverPk = parsedLeave.memberPubkey.toLowerCase()
+                  if (leaverPk === myNowPk) return
+                  const state = liveSrv.v2State
+                  if (isStaleV2LeaveNotice(state, parsedLeave)) return
+                  emitGroupMembershipNotice({
+                    server: liveSrv,
+                    kind: 'leave',
+                    action: 'leave',
+                    targetPubkey: leaverPk,
+                    nicknameHint: parsedLeave.nicknameHint,
+                    v2StateOverride: state,
+                    atSec: parsedLeave.leftAt,
+                    allowToast: true,
+                  })
+                  if (leaverPk === state.founderPubkey.toLowerCase()) return
+                  if (!state.members.some((m) => m.pubkey.toLowerCase() === leaverPk)) return
+                  const myPerms = getMemberPermissions(state, myNowPk, nowSec)
+                  if (
+                    (!myPerms.kickBan && !myPerms.manageRoles && !myPerms.invite) ||
+                    !canActorManageTarget(state, myNowPk, leaverPk)
+                  ) {
+                    return
+                  }
+                  await publishV2StateUpdate(
+                    liveSrv.id,
+                    (prev, actorPk, ts) => {
+                      if (leaverPk === prev.founderPubkey.toLowerCase()) return null
+                      if (!prev.members.some((m) => m.pubkey.toLowerCase() === leaverPk)) return null
+                      if (isStaleV2LeaveNotice(prev, parsedLeave)) return null
+                      const auditEntry: GroupAuditEntry = {
+                        id: generateShortIdV2(8),
+                        at: ts,
+                        actorPubkey: actorPk,
+                        action: 'leave',
+                        targetPubkey: leaverPk,
+                        detail: prev.rotationPolicy.autoRotateOnKick
+                          ? 'Left the group & rotated epoch key'
+                          : 'Left the group',
+                      }
+                      return {
+                        rotate: prev.rotationPolicy.autoRotateOnKick,
+                        nextState: {
+                          ...prev,
+                          members: prev.members.filter((m) => m.pubkey.toLowerCase() !== leaverPk),
+                          auditLog: [...prev.auditLog, auditEntry],
+                        },
+                      }
+                    },
+                    { silent: true }
+                  )
+                  return
+                }
+
                 const parsedJoin = await parseV2JoinEnrollmentEvent(ev, {
                   groupId: liveSrv.id,
                   epochHistory: getEffectiveEpochHistory(liveSrv),
                   skipVerify: true,
                 })
                 if (!parsedJoin || cancelled || identityManager.getWipeGeneration() !== wipeGen) return
-                const nowSec = Math.floor(Date.now() / 1000)
                 const state = liveSrv.v2State
                 const joinerPk = parsedJoin.joinerPubkey.toLowerCase()
                 if (state.bannedPubkeys.some((b) => b.toLowerCase() === joinerPk)) return
-                if (state.members.some((m) => m.pubkey.toLowerCase() === joinerPk)) return
                 const inv = state.invites.find((i) => i.id === parsedJoin.inviteId)
+                if (isStaleV2JoinEnrollment(state, parsedJoin, inv)) return
+
+                emitGroupMembershipNotice({
+                  server: liveSrv,
+                  kind: 'join',
+                  action: 'join_invite',
+                  targetPubkey: joinerPk,
+                  nicknameHint: parsedJoin.nicknameHint,
+                  v2StateOverride: state,
+                  atSec: parsedJoin.at,
+                  allowToast: true,
+                })
+
+                if (state.members.some((m) => m.pubkey.toLowerCase() === joinerPk)) return
                 if (!inv || inv.revokedAt) return
                 if (inv.expiresAt && inv.expiresAt <= nowSec) return
                 if (inv.maxUses && inv.usedBy.length >= inv.maxUses) return
 
-                const myNowPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
                 const myPerms = getMemberPermissions(state, myNowPk, nowSec)
                 if (!myPerms.invite && !myPerms.manageRoles) return
                 const myRank = getMemberEffectiveRole(state, myNowPk)?.rank ?? 0
@@ -2208,6 +2685,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                     if (!curInv || curInv.revokedAt) return null
                     if (curInv.expiresAt && curInv.expiresAt <= ts) return null
                     if (curInv.maxUses && curInv.usedBy.length >= curInv.maxUses) return null
+                    if (isStaleV2JoinEnrollment(prev, parsedJoin, curInv)) return null
 
                     const nextUsedBy = Array.from(new Set([...curInv.usedBy, joinerPk]))
                     const exhausted = Boolean(curInv.maxUses && nextUsedBy.length >= curInv.maxUses)
@@ -2269,6 +2747,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     identityManager,
     recordExtraEpochSecret,
     syncActiveChannelMessagesWithV2State,
+    emitGroupMembershipNotice,
+    emitAuditMembershipNotices,
     getEffectiveEpochHistory,
     publishV2StateUpdate,
     pushToast,
@@ -3762,6 +4242,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         // Publish encrypted signed Join Enrollment so any online/returning admin enrolls our pubkey into the member lockbox
         if (!alreadyMember) {
           try {
+            const joinNowSec = Math.max(nowSec, (state.updatedAt ?? 0) + 1)
             const joinTmpl = await buildV2JoinEnrollmentTemplate({
               groupId: state.id,
               founderPubkey: founderPk,
@@ -3769,7 +4250,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               epochSecretBytes: winner.epochSecretBytes,
               inviteId: invite.inviteId,
               nicknameHint: identityManager.getNickname(),
-              nowSec,
+              nowSec: joinNowSec,
             })
             const signedJoin = await identityManager.signEventWithMaterial(joinTmpl, master)
             const joinRelays = resolveGroupRelays(server.relays)
@@ -3883,6 +4364,52 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!target) return
 
+      // Best-effort encrypted voluntary leave notice for v2 groups (short timeout so offline leave never hangs)
+      if (pool && isV2GroupSummary(target)) {
+        try {
+          const founderPk = (target.founderPubkey ?? '').trim().toLowerCase()
+          const epoch = target.v2State?.epoch ?? target.v2Epoch ?? 1
+          const secretB64 =
+            target.v2State?.epochHistory.find((e) => e.epoch === epoch)?.secretB64 ??
+            target.v2EpochSecretB64
+          const epochSecretBytes = secretB64 ? base64UrlDecodeV2(secretB64) : null
+          if (epochSecretBytes && epochSecretBytes.length === 32 && /^[0-9a-f]{64}$/.test(founderPk)) {
+            const master = identityManager.getMasterKeyMaterial()
+            const myPkLower = master.pubkey.toLowerCase()
+            const myMemberJoinedAt =
+              target.v2State?.members.find((m) => m.pubkey.toLowerCase() === myPkLower)?.joinedAt ?? 0
+            const leaveNowSec = Math.max(
+              Math.floor(Date.now() / 1000),
+              myMemberJoinedAt,
+              target.v2State?.updatedAt ?? 0
+            )
+            const leaveTmpl = await buildV2LeaveNoticeTemplate({
+              groupId: target.id,
+              founderPubkey: founderPk,
+              epoch,
+              epochSecretBytes,
+              memberPubkey: master.pubkey,
+              nicknameHint: identityManager.getNickname(),
+              nowSec: leaveNowSec,
+            })
+            const signedLeave = await identityManager.signEventWithMaterial(leaveTmpl, master)
+            const leaveRelays = resolveGroupRelays(
+              target.v2State?.relays && target.v2State.relays.length > 0
+                ? target.v2State.relays
+                : target.relays
+            )
+            await Promise.race([
+              pool.publish(leaveRelays, signedLeave, 2500),
+              new Promise<void>((resolve) => {
+                window.setTimeout(resolve, 2500)
+              }),
+            ])
+          }
+        } catch {
+          // Best-effort: always allow local leave even if offline or signing fails
+        }
+      }
+
       for (const ch of target.channels) {
         clearServerChannelMessagesStorage(target.id, ch.id)
         serverUnreadItemsRef.current.delete(makeServerChanKey(target.id, ch.id))
@@ -3894,7 +4421,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       pushToast('info', `Left "${target.name}"`, 'Removed from your groups rail.')
     },
-    [activeView, setActiveView, activeGeohash, pushToast]
+    [pool, identityManager, activeView, setActiveView, activeGeohash, pushToast]
   )
 
   // Messaging (text + voice + image + reactions + delete)
@@ -5917,6 +6444,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         })
         try {
           const ok = await publishVirtualManifest(updated)
+          emitGroupMembershipNotice({
+            server: updated,
+            kind: 'kick',
+            action: 'kick',
+            targetPubkey: pk,
+            actorPubkey: myPk,
+            reason,
+            allowToast: false,
+          })
           if (ok) {
             pushToast('success', `Kicked #${pk.slice(-4)}`)
           } else {
@@ -5945,6 +6481,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       ownPubkeys,
       publishV2StateUpdate,
       publishVirtualManifest,
+      emitGroupMembershipNotice,
       pushToast,
     ]
   )
@@ -6515,13 +7052,31 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           }),
           `Banned #${pk.slice(-6)} from group`
         )
+        if (ok) {
+          emitGroupMembershipNotice({
+            server: target,
+            kind: 'ban',
+            action: 'ban',
+            targetPubkey: pk,
+            actorPubkey: identityManager.getMasterKeyMaterial().pubkey.toLowerCase(),
+            reason,
+            allowToast: false,
+          })
+        }
         recomputeServerUnreads()
         return ok
       }
 
       return false
     },
-    [mutateVirtualServer, publishV2StateUpdate, recomputeServerUnreads, pushToast]
+    [
+      identityManager,
+      mutateVirtualServer,
+      publishV2StateUpdate,
+      emitGroupMembershipNotice,
+      recomputeServerUnreads,
+      pushToast,
+    ]
   )
 
   const unbanMember = useCallback(
@@ -6777,6 +7332,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     v2CanonicalMetaRef.current.clear()
     v2LastIssuedSecRef.current.clear()
     v2ReseededRef.current.clear()
+    emittedMembershipNoticeRef.current.clear()
+    emittedAuditIdsRef.current.clear()
+    seenV2JoinEventIdsRef.current.clear()
     revokeAllOptimisticVoiceUrls()
     inFlightSendCountRef.current = 0
     setSending(false)

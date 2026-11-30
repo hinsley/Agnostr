@@ -9,6 +9,7 @@ import {
 } from 'nostr-tools'
 import type { ImageAttachment, ReplyReference, VoiceMemoAttachment } from '../types/protocol.ts'
 import type {
+  GroupAuditAction,
   GroupAuditEntry,
   GroupEpochSecretEntry,
   GroupInviteRecord,
@@ -1063,6 +1064,32 @@ export function sanitizeSecureGroupStateV2(raw: unknown): SecureGroupStateV2 | n
     }
   }
 
+  const VALID_AUDIT_ACTIONS = new Set<GroupAuditAction>([
+    'create',
+    'rotate_key',
+    'upgrade_v2',
+    'update_meta',
+    'add_channel',
+    'remove_channel',
+    'create_role',
+    'update_role',
+    'delete_role',
+    'assign_role',
+    'add_member',
+    'join_invite',
+    'leave',
+    'kick',
+    'ban',
+    'unban',
+    'mute',
+    'unmute',
+    'edit_message',
+    'delete_message',
+    'create_invite',
+    'revoke_invite',
+    'update_policy',
+  ])
+
   const auditLog: GroupAuditEntry[] = Array.isArray(r.auditLog)
     ? r.auditLog
         .filter(
@@ -1072,6 +1099,7 @@ export function sanitizeSecureGroupStateV2(raw: unknown): SecureGroupStateV2 | n
                 typeof a === 'object' &&
                 typeof a.id === 'string' &&
                 typeof a.action === 'string' &&
+                VALID_AUDIT_ACTIONS.has(a.action as GroupAuditAction) &&
                 normalizePubkey(a.actorPubkey)
             )
         )
@@ -1299,13 +1327,35 @@ export function validateStateTransition(
   const prevBanSet = new Set(prevState.bannedPubkeys.map((p) => p.toLowerCase()))
   const nextBanSet = new Set(nextState.bannedPubkeys.map((p) => p.toLowerCase()))
 
+  const prevAuditIds = new Set(prevState.auditLog.map((a) => a.id))
+  const newLeaveTargetPks = new Set(
+    nextState.auditLog
+      .filter((a) => !prevAuditIds.has(a.id) && a.action === 'leave' && a.targetPubkey)
+      .map((a) => a.targetPubkey!.toLowerCase())
+  )
+
   let mandatoryRotationTriggered = false
+  let leaveRotationAllowed = false
   let roleDowngraded = false
 
   for (const [pk, prevMember] of prevMemberMap) {
     const nextMember = nextMemberMap.get(pk)
     if (!nextMember) {
       if (pk === founder) return { ok: false, reason: 'Founder cannot be removed.' }
+      const isVoluntaryLeaveRemoval = newLeaveTargetPks.has(pk) && !nextBanSet.has(pk)
+      if (isVoluntaryLeaveRemoval) {
+        if (
+          (!actorPerms.kickBan && !actorPerms.manageRoles && !actorPerms.invite) ||
+          !canActorManageTarget(prevState, actor, pk)
+        ) {
+          return { ok: false, reason: `Actor lacks permission to process leave for ${pk.slice(0, 8)}.` }
+        }
+        leaveRotationAllowed = true
+        if (prevState.rotationPolicy.autoRotateOnKick) {
+          mandatoryRotationTriggered = true
+        }
+        continue
+      }
       if (!actorPerms.kickBan || !canActorManageTarget(prevState, actor, pk)) {
         return { ok: false, reason: `Actor lacks permission to remove member ${pk.slice(0, 8)}.` }
       }
@@ -1461,7 +1511,13 @@ export function validateStateTransition(
       reason: 'Epoch must advance (key rotation required) when removing/banning members or revoking invites.',
     }
   }
-  if (rotated && !mandatoryRotationTriggered && !roleDowngraded && !actorPerms.rotateKeys) {
+  if (
+    rotated &&
+    !mandatoryRotationTriggered &&
+    !roleDowngraded &&
+    !leaveRotationAllowed &&
+    !actorPerms.rotateKeys
+  ) {
     return { ok: false, reason: 'Actor lacks rotateKeys permission.' }
   }
 
@@ -2186,9 +2242,12 @@ export async function parseV2JoinEnrollmentEvent(
   if (!plainBytes) return null
 
   try {
-    const p = JSON.parse(utf8Decoder.decode(plainBytes)) as Partial<V2JoinEnrollmentPayload>
+    const p = JSON.parse(utf8Decoder.decode(plainBytes)) as Partial<V2JoinEnrollmentPayload> & {
+      type?: unknown
+    }
     if (
       p.v !== 2 ||
+      p.type === 'leave' ||
       p.groupId !== groupId ||
       p.joinedEpoch !== epoch ||
       typeof p.inviteId !== 'string' ||
@@ -2208,6 +2267,148 @@ export async function parseV2JoinEnrollmentEvent(
   } catch {
     return null
   }
+}
+
+export interface V2LeaveNoticePayload {
+  v: 2
+  type: 'leave'
+  groupId: string
+  epoch: number
+  nicknameHint?: string
+  leftAt: number
+}
+
+export interface ParsedV2LeaveNotice {
+  event: NostrEvent
+  groupId: string
+  memberPubkey: string
+  epoch: number
+  nicknameHint?: string
+  leftAt: number
+}
+
+export async function buildV2LeaveNoticeTemplate(opts: {
+  groupId: string
+  founderPubkey: string
+  epoch: number
+  epochSecretBytes: Uint8Array
+  memberPubkey: string
+  nicknameHint?: string
+  nowSec?: number
+}): Promise<EventTemplate> {
+  const nowSec = Math.trunc(opts.nowSec ?? Math.floor(Date.now() / 1000))
+  const cleanGroupId = opts.groupId.trim()
+  const cleanEpoch = Math.trunc(opts.epoch)
+  const cleanMemberPk = normalizePubkey(opts.memberPubkey)
+  if (!cleanGroupId || !cleanMemberPk || !Number.isInteger(cleanEpoch) || cleanEpoch < 1) {
+    throw new Error('Invalid parameters for v2 leave notice.')
+  }
+  const payload: V2LeaveNoticePayload = {
+    v: 2,
+    type: 'leave',
+    groupId: cleanGroupId,
+    epoch: cleanEpoch,
+    ...(opts.nicknameHint?.trim() ? { nicknameHint: opts.nicknameHint.trim().slice(0, 32) } : {}),
+    leftAt: nowSec,
+  }
+  const stateKey = deriveStateKey(opts.epochSecretBytes, cleanGroupId, cleanEpoch)
+  const aad = utf8Encoder.encode(`ag2:leave:${cleanGroupId}:${cleanMemberPk}:${cleanEpoch}`)
+  const combined = await aesGcmEncryptRaw(stateKey, utf8Encoder.encode(JSON.stringify(payload)), aad)
+  return {
+    kind: KIND_GROUP_V2_JOIN,
+    created_at: nowSec,
+    tags: [
+      ['d', `ag2:leave:${cleanGroupId}:${cleanMemberPk}`],
+      ['t', getV2JoinTag(cleanGroupId, opts.founderPubkey)],
+    ],
+    content: `${E2EE_V2_MSG_PREFIX}${base64UrlEncodeV2(combined)}`,
+  }
+}
+
+export async function parseV2LeaveNoticeEvent(opts: {
+  event: NostrEvent
+  groupId: string
+  epochSecretsByEpoch:
+    | ReadonlyMap<number, Uint8Array>
+    | Readonly<Record<number, Uint8Array | string>>
+    | readonly GroupEpochSecretEntry[]
+  skipVerify?: boolean
+}): Promise<ParsedV2LeaveNotice | null> {
+  const { event } = opts
+  if (!event || event.kind !== KIND_GROUP_V2_JOIN) return null
+  if (!event.content.startsWith(E2EE_V2_MSG_PREFIX)) return null
+  const d = getTagValue(event.tags, 'd')
+  if (!d || !d.startsWith('ag2:leave:')) return null
+  const parts = d.split(':')
+  if (parts.length !== 4) return null
+  const groupId = parts[2].trim()
+  const dMemberPk = normalizePubkey(parts[3])
+  const memberPubkey = normalizePubkey(event.pubkey)
+  if (!groupId || groupId !== opts.groupId.trim() || !dMemberPk || !memberPubkey || memberPubkey !== dMemberPk) {
+    return null
+  }
+  if (!opts.skipVerify && !verifyCleanNostrEvent(event)) return null
+
+  const combined = base64UrlDecodeV2(event.content.slice(E2EE_V2_MSG_PREFIX.length))
+  if (!combined) return null
+
+  const candidates: Array<{ epoch: number; secretBytes: Uint8Array }> = []
+  if (opts.epochSecretsByEpoch instanceof Map) {
+    for (const [ep, bytes] of opts.epochSecretsByEpoch.entries()) {
+      if (Number.isInteger(ep) && ep >= 1 && bytes instanceof Uint8Array && bytes.length === 32) {
+        candidates.push({ epoch: ep, secretBytes: bytes })
+      }
+    }
+  } else if (Array.isArray(opts.epochSecretsByEpoch)) {
+    for (const entry of opts.epochSecretsByEpoch) {
+      if (!entry || !Number.isInteger(entry.epoch) || entry.epoch < 1) continue
+      const decoded = base64UrlDecodeV2(entry.secretB64)
+      if (decoded && decoded.length === 32) {
+        candidates.push({ epoch: entry.epoch, secretBytes: decoded })
+      }
+    }
+  } else if (opts.epochSecretsByEpoch && typeof opts.epochSecretsByEpoch === 'object') {
+    for (const [rawEp, val] of Object.entries(opts.epochSecretsByEpoch)) {
+      const ep = Number.parseInt(rawEp, 10)
+      if (!Number.isInteger(ep) || ep < 1) continue
+      const bytes = val instanceof Uint8Array ? val : typeof val === 'string' ? base64UrlDecodeV2(val) : null
+      if (bytes && bytes.length === 32) {
+        candidates.push({ epoch: ep, secretBytes: bytes })
+      }
+    }
+  }
+  candidates.sort((a, b) => b.epoch - a.epoch)
+
+  for (const { epoch, secretBytes } of candidates) {
+    const stateKey = deriveStateKey(secretBytes, groupId, epoch)
+    const aad = utf8Encoder.encode(`ag2:leave:${groupId}:${memberPubkey}:${epoch}`)
+    const plainBytes = await aesGcmDecryptRaw(stateKey, combined, aad)
+    if (!plainBytes) continue
+    try {
+      const p = JSON.parse(utf8Decoder.decode(plainBytes)) as Partial<V2LeaveNoticePayload>
+      if (p.v !== 2 || p.type !== 'leave' || p.groupId !== groupId || p.epoch !== epoch) {
+        continue
+      }
+      const leftAt =
+        typeof p.leftAt === 'number' && Number.isFinite(p.leftAt)
+          ? Math.trunc(p.leftAt)
+          : event.created_at
+      return {
+        event,
+        groupId,
+        memberPubkey,
+        epoch,
+        nicknameHint:
+          typeof p.nicknameHint === 'string' && p.nicknameHint.trim()
+            ? p.nicknameHint.trim().slice(0, 32)
+            : undefined,
+        leftAt,
+      }
+    } catch {
+      continue
+    }
+  }
+  return null
 }
 
 /* --------------------------------------------------------------------------

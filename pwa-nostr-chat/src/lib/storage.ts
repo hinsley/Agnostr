@@ -999,6 +999,22 @@ export function loadServerChannelMessages(serverId: string, channelId: string): 
   return clean
 }
 
+const PERSISTED_MEMBERSHIP_SYS_KINDS = new Set(['join', 'leave', 'kick', 'ban'])
+
+function isPersistedMembershipSystemNotice(m: Pick<ServerMessage, 'isSystem' | 'tags'>): boolean {
+  return Boolean(
+    m.isSystem &&
+      Array.isArray(m.tags) &&
+      m.tags.some(
+        (t) =>
+          Array.isArray(t) &&
+          t[0] === 'agnostr-sys' &&
+          typeof t[1] === 'string' &&
+          PERSISTED_MEMBERSHIP_SYS_KINDS.has(t[1])
+      )
+  )
+}
+
 export function saveServerChannelMessages(
   serverId: string,
   channelId: string,
@@ -1008,7 +1024,7 @@ export function saveServerChannelMessages(
   const trimmed = messages
     .filter(
       (m) =>
-        !m.isSystem &&
+        (!m.isSystem || isPersistedMembershipSystemNotice(m)) &&
         !m.isBlockedPlaceholder &&
         m.serverId === serverId &&
         m.channelId === channelId &&
@@ -1042,8 +1058,8 @@ export function scrubBlockedPubkeyFromServerStorage(pubkey: string): number {
         (m) =>
           m &&
           !m.isBlockedPlaceholder &&
-          typeof m.pubkey === 'string' &&
-          m.pubkey.toLowerCase() !== pk
+          (isPersistedMembershipSystemNotice(m) ||
+            (typeof m.pubkey === 'string' && m.pubkey.toLowerCase() !== pk))
       )
       if (surviving.length !== parsed.length) {
         removed += parsed.length - surviving.length

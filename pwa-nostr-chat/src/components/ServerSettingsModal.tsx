@@ -132,6 +132,7 @@ const AUDIT_ACTION_LABELS: Record<GroupAuditAction, string> = {
   assign_role: 'Assigned Role',
   add_member: 'Added Member',
   join_invite: 'Joined via Invite',
+  leave: 'Member Left',
   kick: 'Kicked Member',
   ban: 'Banned Member',
   unban: 'Unbanned Member',

@@ -15,6 +15,7 @@ import {
   Languages,
   Link2,
   Loader2,
+  LogOut,
   Maximize2,
   MessageCircle,
   Pencil,
@@ -28,6 +29,7 @@ import {
   Trash2,
   User,
   UserMinus,
+  UserPlus,
   Video,
   VolumeX,
   Waves,
@@ -890,18 +892,56 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
 
     // System notice row (left-aligned with subtle accent rail)
     if (message.isSystem) {
+      const sysKindTag = message.tags?.find(
+        (t) => Array.isArray(t) && t[0] === 'agnostr-sys' && typeof t[1] === 'string'
+      )?.[1]
+      const membershipKind =
+        sysKindTag === 'join' ||
+        sysKindTag === 'leave' ||
+        sysKindTag === 'kick' ||
+        sysKindTag === 'ban'
+          ? sysKindTag
+          : null
+      const sysModifierClass = membershipKind ? `is-sys-${membershipKind}` : ''
+      const sysLabel =
+        membershipKind === 'join'
+          ? 'Joined'
+          : membershipKind === 'leave'
+            ? 'Left'
+            : membershipKind === 'kick'
+              ? 'Kicked'
+              : membershipKind === 'ban'
+                ? 'Banned'
+                : 'System'
+      const sysIcon =
+        membershipKind === 'join' ? (
+          <UserPlus size={13} />
+        ) : membershipKind === 'leave' ? (
+          <LogOut size={13} />
+        ) : membershipKind === 'kick' ? (
+          <UserMinus size={13} />
+        ) : membershipKind === 'ban' ? (
+          <Ban size={13} />
+        ) : null
+
       return (
         <div
           id={`msg-${message.id}`}
-          className={`ag-msg-row is-system ${isLive ? 'is-live' : ''} ${isSearchActive ? 'is-search-active' : ''}`}
+          className={`ag-msg-row is-system ${sysModifierClass} ${isLive ? 'is-live' : ''} ${isSearchActive ? 'is-search-active' : ''}`}
           role="note"
         >
           <div className="ag-msg-gutter">
-            <span className="ag-msg-sys-dot" aria-hidden="true" />
+            {sysIcon ? (
+              <span className="ag-msg-sys-icon" aria-hidden="true">
+                {sysIcon}
+              </span>
+            ) : (
+              <span className="ag-msg-sys-dot" aria-hidden="true" />
+            )}
           </div>
           <div className="ag-msg-content">
             <div className="ag-msg-head">
-              <span className="ag-msg-sys-label">System</span>
+              <span className="ag-msg-sys-label">{sysLabel}</span>
               <time
                 className="ag-msg-time tabular"
                 dateTime={new Date(message.createdAt * 1000).toISOString()}

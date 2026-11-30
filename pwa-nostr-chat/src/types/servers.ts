@@ -73,6 +73,7 @@ export type GroupAuditAction =
   | 'assign_role'
   | 'add_member'
   | 'join_invite'
+  | 'leave'
   | 'kick'
   | 'ban'
   | 'unban'
