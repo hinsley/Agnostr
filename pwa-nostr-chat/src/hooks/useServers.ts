@@ -192,6 +192,76 @@ function resolveGroupRelays(relays?: readonly string[]): string[] {
   return out
 }
 
+async function collectFromRelays(
+  pool: RelayPool,
+  subId: string,
+  relays: readonly string[],
+  filters: Filter[],
+  opts: {
+    maxWaitMs: number
+    graceAfterEventMs?: number
+    resetGraceOnEvent?: boolean
+    acceptEvent?: (ev: NostrEvent) => boolean
+  }
+): Promise<NostrEvent[]> {
+  const uniqueRelays = Array.from(
+    new Set(relays.map((r) => normalizeRelayUrl(r)).filter((r): r is string => Boolean(r)))
+  )
+  if (uniqueRelays.length === 0) return []
+  await pool.waitForChatRelay(uniqueRelays, {
+    forceWake: true,
+    timeoutMs: Math.min(opts.maxWaitMs, 4500),
+  })
+  return await new Promise<NostrEvent[]>((resolve) => {
+    const collected = new Map<string, NostrEvent>()
+    const eoseRelays = new Set<string>()
+    let done = false
+    let graceTimer: number | null = null
+    let unsubFn: (() => void) | null = null
+    const graceMs = opts.graceAfterEventMs ?? 650
+
+    const finish = () => {
+      if (done) return
+      done = true
+      window.clearTimeout(maxTimer)
+      if (graceTimer !== null) window.clearTimeout(graceTimer)
+      unsubFn?.()
+      resolve(Array.from(collected.values()))
+    }
+
+    const scheduleGrace = () => {
+      if (done) return
+      if (graceTimer !== null) {
+        if (!opts.resetGraceOnEvent) return
+        window.clearTimeout(graceTimer)
+      }
+      graceTimer = window.setTimeout(finish, graceMs)
+    }
+
+    const maxTimer = window.setTimeout(finish, opts.maxWaitMs)
+    unsubFn = pool.subscribe(subId, uniqueRelays, filters, {
+      onEvent: (ev) => {
+        if (done) return
+        if (!verifyEventCached(ev)) return
+        if (opts.acceptEvent && !opts.acceptEvent(ev)) return
+        collected.set(ev.id, ev)
+        scheduleGrace()
+      },
+      onEose: (relayUrl) => {
+        if (done) return
+        const norm = normalizeRelayUrl(relayUrl) || relayUrl
+        eoseRelays.add(norm)
+        if (eoseRelays.size >= uniqueRelays.length) {
+          finish()
+        } else if (collected.size > 0) {
+          scheduleGrace()
+        }
+      },
+    })
+    if (done) unsubFn()
+  })
+}
+
 function isSupportedEncryptedGroup(s: ServerSummary | null | undefined): s is ServerSummary {
   return Boolean(
     s &&
@@ -609,6 +679,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const v2AutoRotateInFlightRef = useRef<Set<string>>(new Set())
   const v2CanonicalMetaRef = useRef<Map<string, EpochCandidateMeta>>(new Map())
   const v2LastIssuedSecRef = useRef<Map<string, number>>(new Map())
+  const v2ReseededRef = useRef<Set<string>>(new Set())
   const v2JoinEnrollQueueRef = useRef<KeyedFifoQueue>(new KeyedFifoQueue())
 
   const recordExtraEpochSecret = useCallback((serverId: string, entry: GroupEpochSecretEntry) => {
@@ -679,7 +750,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     async (
       target: ServerSummary,
       relays: readonly string[],
-      timeoutMs = 3500
+      timeoutMs = 6000
     ): Promise<V2ServerSummary | null> => {
       if (!pool || target.kind !== 'virtual') return null
       const founderPk = (target.founderPubkey ?? '').trim().toLowerCase()
@@ -691,44 +762,22 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const stateTag = getV2StateTag(target.id, founderPk)
       const targetRelays = resolveGroupRelays(relays)
 
-      await pool.waitForChatRelay(targetRelays, {
-        forceWake: true,
-        timeoutMs: Math.min(timeoutMs, 3000),
-      })
-      if (identityManager.getWipeGeneration() !== wipeGen) return null
-
-      const fetchedEvents = await new Promise<NostrEvent[]>((resolve) => {
-        const collected = new Map<string, NostrEvent>()
-        let done = false
-        let eoseGraceTimer: number | null = null
-        let unsubFn: (() => void) | null = null
-        const finish = () => {
-          if (done) return
-          done = true
-          window.clearTimeout(timer)
-          if (eoseGraceTimer !== null) window.clearTimeout(eoseGraceTimer)
-          unsubFn?.()
-          resolve(Array.from(collected.values()))
+      const fetchedEvents = await collectFromRelays(
+        pool,
+        `agnostr-v2-heal-${++serverSubSeqRef.current}`,
+        targetRelays,
+        [
+          { kinds: [KIND_GROUP_V2_EPOCH], '#t': [stateTag], limit: 25 },
+          { kinds: [KIND_GROUP_V2_EPOCH], authors: [founderPk], limit: 20 },
+        ],
+        {
+          maxWaitMs: timeoutMs,
+          graceAfterEventMs: 650,
+          acceptEvent: (ev) =>
+            ev.kind === KIND_GROUP_V2_EPOCH &&
+            parseV2EpochBundleEvent(ev, target.id, { skipVerify: true }) !== null,
         }
-        const timer = window.setTimeout(finish, timeoutMs)
-        unsubFn = pool.subscribe(
-          `agnostr-v2-heal-${++serverSubSeqRef.current}`,
-          targetRelays,
-          [{ kinds: [KIND_GROUP_V2_EPOCH], '#t': [stateTag], limit: 25 }],
-          {
-            onEvent: (ev) => {
-              if (ev.kind === KIND_GROUP_V2_EPOCH && verifyEventCached(ev)) {
-                collected.set(ev.id, ev)
-              }
-            },
-            onEose: () => {
-              if (collected.size > 0 && eoseGraceTimer === null) {
-                eoseGraceTimer = window.setTimeout(finish, 250)
-              }
-            },
-          }
-        )
-      })
+      )
 
       if (identityManager.getWipeGeneration() !== wipeGen || fetchedEvents.length === 0) {
         return null
@@ -756,32 +805,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       )
       if (shardEpochs.length > 0) {
         const shardTags = shardEpochs.map((ep) => getV2ShardTag(target.id, founderPk, ep))
-        shardEvents = await new Promise<NostrEvent[]>((resolve) => {
-          const collected = new Map<string, NostrEvent>()
-          let done = false
-          let unsubFn: (() => void) | null = null
-          const finish = () => {
-            if (done) return
-            done = true
-            window.clearTimeout(timer)
-            unsubFn?.()
-            resolve(Array.from(collected.values()))
+        shardEvents = await collectFromRelays(
+          pool,
+          `agnostr-v2-heal-sh-${++serverSubSeqRef.current}`,
+          targetRelays,
+          [{ kinds: [KIND_GROUP_V2_SHARD], '#t': shardTags, limit: 80 }],
+          {
+            maxWaitMs: 4500,
+            graceAfterEventMs: 650,
+            resetGraceOnEvent: true,
+            acceptEvent: (ev) => ev.kind === KIND_GROUP_V2_SHARD,
           }
-          const timer = window.setTimeout(finish, 2500)
-          unsubFn = pool.subscribe(
-            `agnostr-v2-heal-sh-${++serverSubSeqRef.current}`,
-            targetRelays,
-            [{ kinds: [KIND_GROUP_V2_SHARD], '#t': shardTags, limit: 80 }],
-            {
-              onEvent: (ev) => {
-                if (ev.kind === KIND_GROUP_V2_SHARD && verifyEventCached(ev)) {
-                  collected.set(ev.id, ev)
-                }
-              },
-              onEose: finish,
-            }
-          )
-        })
+        )
       }
 
       for (const parsed of parsedBundles) {
@@ -897,7 +932,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         nowSec: number
       ) => { nextState: SecureGroupStateV2; rotate?: boolean } | null,
       opts?: { successToast?: string; silent?: boolean }
-    ): Promise<{ ok: boolean; state?: SecureGroupStateV2; eventId?: string }> => {
+    ): Promise<{ ok: boolean; publishedToRelay?: boolean; state?: SecureGroupStateV2; eventId?: string }> => {
       if (!pool) return { ok: false }
       const target = joinedServersRef.current.find((s) => s.id === serverId)
       if (!isV2Server(target)) return { ok: false }
@@ -1005,13 +1040,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
         let publishedToRelay = false
         try {
+          await pool.waitForChatRelay(targetRelays, { forceWake: true, timeoutMs: 4500 })
           for (const signedShard of signedShards) {
-            await pool.publish(targetRelays, signedShard, 4500)
+            await pool.publish(targetRelays, signedShard, 6500)
           }
-          const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
+          const pubRes = await pool.publish(targetRelays, signedEpoch, 6500)
           publishedToRelay = pubRes.acceptedRelays.length > 0
         } catch {
           publishedToRelay = false
+        }
+        if (publishedToRelay) {
+          v2ReseededRef.current.add(`${serverId}:${nextState.epoch}:${nextState.rev}`)
         }
 
         const updatedSummary = summaryFromV2State(target, nextState, signedEpoch.id, actorPk)
@@ -1047,7 +1086,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               : 'Saved locally; will sync when relays reconnect.'
           )
         }
-        return { ok: true, state: nextState, eventId: signedEpoch.id }
+        return { ok: true, publishedToRelay, state: nextState, eventId: signedEpoch.id }
       } catch (err) {
         if (!opts?.silent) {
           pushToast(
@@ -1067,6 +1106,105 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       syncActiveChannelMessagesWithV2State,
       pushToast,
     ]
+  )
+
+  const reseedV2GroupOnRelays = useCallback(
+    async (
+      serverId: string,
+      opts?: { force?: boolean; allowInteractiveSign?: boolean }
+    ): Promise<boolean> => {
+      if (!pool) return false
+      const srv = joinedServersRef.current.find((s) => s.id === serverId)
+      if (!isV2Server(srv)) return false
+
+      const master = identityManager.getMasterKeyMaterial()
+      if (!opts?.allowInteractiveSign && !master.secretKey) return false
+      const actorPk = master.pubkey.toLowerCase()
+      const founderPk = (srv.founderPubkey ?? '').trim().toLowerCase()
+      const perms = getMemberPermissions(srv.v2State, actorPk)
+      const canReseed =
+        actorPk === founderPk ||
+        perms.rotateKeys ||
+        perms.invite ||
+        perms.manageMetadata
+      if (!canReseed) return false
+
+      const reseedKey = `${srv.id}:${srv.v2State.epoch}:${srv.v2State.rev}`
+      if (!opts?.force && v2ReseededRef.current.has(reseedKey)) return true
+
+      const curSecretB64 =
+        srv.v2State.epochHistory.find((e) => e.epoch === srv.v2State.epoch)?.secretB64 ??
+        srv.v2EpochSecretB64
+      const epochSecretBytes = curSecretB64 ? base64UrlDecodeV2(curSecretB64) : null
+      if (!epochSecretBytes || epochSecretBytes.length !== 32) return false
+
+      v2ReseededRef.current.add(reseedKey)
+      const wipeGen = identityManager.getWipeGeneration()
+      try {
+        const prevCreatedAt = Math.max(
+          v2LastIssuedSecRef.current.get(serverId) ?? 0,
+          v2CanonicalMetaRef.current.get(serverId)?.createdAt ?? 0,
+          srv.v2State.updatedAt ?? 0
+        )
+        const nowSec = Math.max(Math.floor(Date.now() / 1000), prevCreatedAt + 1)
+        const uploadServers =
+          blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
+        const pkg = await buildV2EpochBundlePackage({
+          state: srv.v2State,
+          epochSecretBytes,
+          authorPubkey: actorPk,
+          blossomServers: uploadServers,
+          signBlossomAuth: (tmpl) => identityManager.signEventWithMaterial(tmpl, master),
+          nowSec,
+        })
+        if (identityManager.getWipeGeneration() !== wipeGen) {
+          v2ReseededRef.current.delete(reseedKey)
+          return false
+        }
+        const targetRelays = resolveGroupRelays(
+          srv.v2State.relays.length > 0 ? srv.v2State.relays : srv.relays
+        )
+        const signedShards: NostrEvent[] = []
+        for (const shardTmpl of pkg.shardTemplates) {
+          signedShards.push(await identityManager.signEventWithMaterial(shardTmpl, master))
+        }
+        const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
+        if (identityManager.getWipeGeneration() !== wipeGen) {
+          v2ReseededRef.current.delete(reseedKey)
+          return false
+        }
+        await pool.waitForChatRelay(targetRelays, {
+          forceWake: Boolean(opts?.force),
+          timeoutMs: 4500,
+        })
+        for (const signedShard of signedShards) {
+          await pool.publish(targetRelays, signedShard, 6500)
+        }
+        const pubRes = await pool.publish(targetRelays, signedEpoch, 6500)
+        if (pubRes.acceptedRelays.length === 0) {
+          v2ReseededRef.current.delete(reseedKey)
+          return false
+        }
+        v2LastIssuedSecRef.current.set(
+          serverId,
+          Math.max(v2LastIssuedSecRef.current.get(serverId) ?? 0, signedEpoch.created_at)
+        )
+        if (!v2CanonicalMetaRef.current.has(serverId)) {
+          v2CanonicalMetaRef.current.set(serverId, {
+            eventId: signedEpoch.id,
+            createdAt: signedEpoch.created_at,
+            authorPubkey: actorPk,
+            epoch: srv.v2State.epoch,
+            rev: srv.v2State.rev,
+          })
+        }
+        return true
+      } catch {
+        v2ReseededRef.current.delete(reseedKey)
+        return false
+      }
+    },
+    [pool, identityManager, blossomServers]
   )
 
   const maybeAutoRotateV2 = useCallback(
@@ -1612,6 +1750,25 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         .join('|'),
     [joinedServers]
   )
+
+  // Silently reseed existing v2 groups onto the current healthy relay set once per session
+  // (skipped in NIP-07 extension mode to avoid unsolicited signing prompts on startup)
+  useEffect(() => {
+    if (!pool || !v2WatchKey) return
+    const v2Servers = joinedServersRef.current.filter((s) => isV2Server(s))
+    if (v2Servers.length === 0) return
+    let cancelled = false
+    const run = async () => {
+      for (const srv of v2Servers) {
+        if (cancelled) return
+        await reseedV2GroupOnRelays(srv.id)
+      }
+    }
+    void run()
+    return () => {
+      cancelled = true
+    }
+  }, [pool, v2WatchKey, reseedV2GroupOnRelays])
 
   useEffect(() => {
     if (!pool || !v2WatchKey) return
@@ -3235,13 +3392,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const signedEpoch = await identityManager.signEventWithMaterial(pkg.epochTemplate, master)
         let ok = false
         try {
+          await pool.waitForChatRelay(targetRelays, { forceWake: true, timeoutMs: 4500 })
           for (const signedShard of signedShards) {
-            await pool.publish(targetRelays, signedShard, 4500)
+            await pool.publish(targetRelays, signedShard, 6500)
           }
-          const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
+          const pubRes = await pool.publish(targetRelays, signedEpoch, 6500)
           ok = pubRes.acceptedRelays.length > 0
         } catch {
           ok = false
+        }
+        if (ok) {
+          v2ReseededRef.current.add(`${serverId}:1:${genesisState.rev}`)
         }
 
         const server: ServerSummary = {
@@ -3358,6 +3519,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       )
       const latest = activeInvites[activeInvites.length - 1]
       if (!latest) return null
+      void reseedV2GroupOnRelays(serverId)
       try {
         return encodeV2InviteLink(
           server.id,
@@ -3372,7 +3534,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     }
     const myPk = identityManager.getMasterKeyMaterial().pubkey
     return encodeServerInvite(server, myPk)
-  }, [identityManager])
+  }, [identityManager, reseedV2GroupOnRelays])
 
   const joinFromInvite = useCallback(
     async (invite: ServerInvite): Promise<ServerSummary | null> => {
@@ -3390,31 +3552,22 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const relays = resolveGroupRelays(invite.v2Relays ?? invite.relays).slice(0, 10)
         const stateTag = getV2StateTag(invite.id, founderPk)
 
-        const fetchedEvents = await new Promise<NostrEvent[]>((resolve) => {
-          const collected = new Map<string, NostrEvent>()
-          let done = false
-          const finish = () => {
-            if (done) return
-            done = true
-            window.clearTimeout(timer)
-            unsub()
-            resolve(Array.from(collected.values()))
+        const fetchedEvents = await collectFromRelays(
+          pool,
+          `agnostr-v2-joinfetch-${++serverSubSeqRef.current}`,
+          relays,
+          [
+            { kinds: [KIND_GROUP_V2_EPOCH], '#t': [stateTag], limit: 30 },
+            { kinds: [KIND_GROUP_V2_EPOCH], authors: [founderPk], limit: 20 },
+          ],
+          {
+            maxWaitMs: 6000,
+            graceAfterEventMs: 650,
+            acceptEvent: (ev) =>
+              ev.kind === KIND_GROUP_V2_EPOCH &&
+              parseV2EpochBundleEvent(ev, invite.id, { skipVerify: true }) !== null,
           }
-          const timer = window.setTimeout(finish, 4500)
-          const unsub = pool.subscribe(
-            `agnostr-v2-joinfetch-${++serverSubSeqRef.current}`,
-            relays,
-            [{ kinds: [KIND_GROUP_V2_EPOCH], '#t': [stateTag], limit: 30 }],
-            {
-              onEvent: (ev) => {
-                if (ev.kind === KIND_GROUP_V2_EPOCH && verifyEventCached(ev)) {
-                  collected.set(ev.id, ev)
-                }
-              },
-              onEose: finish,
-            }
-          )
-        })
+        )
 
         const parsedBundles = fetchedEvents
           .map((ev) => parseV2EpochBundleEvent(ev, invite.id, { skipVerify: true }))
@@ -3440,31 +3593,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         let shardEvents: NostrEvent[] = []
         if (shardEpochs.length > 0) {
           const sTags = shardEpochs.map((ep) => getV2ShardTag(invite.id, founderPk, ep))
-          shardEvents = await new Promise<NostrEvent[]>((resolve) => {
-            const collected = new Map<string, NostrEvent>()
-            let done = false
-            const finish = () => {
-              if (done) return
-              done = true
-              window.clearTimeout(timer)
-              unsub()
-              resolve(Array.from(collected.values()))
+          shardEvents = await collectFromRelays(
+            pool,
+            `agnostr-v2-shardfetch-${++serverSubSeqRef.current}`,
+            relays,
+            [{ kinds: [KIND_GROUP_V2_SHARD], '#t': sTags, limit: 120 }],
+            {
+              maxWaitMs: 4500,
+              graceAfterEventMs: 650,
+              resetGraceOnEvent: true,
+              acceptEvent: (ev) => ev.kind === KIND_GROUP_V2_SHARD,
             }
-            const timer = window.setTimeout(finish, 3500)
-            const unsub = pool.subscribe(
-              `agnostr-v2-shardfetch-${++serverSubSeqRef.current}`,
-              relays,
-              [{ kinds: [KIND_GROUP_V2_SHARD], '#t': sTags, limit: 120 }],
-              {
-                onEvent: (ev) => {
-                  if (ev.kind === KIND_GROUP_V2_SHARD && verifyEventCached(ev)) {
-                    collected.set(ev.id, ev)
-                  }
-                },
-                onEose: finish,
-              }
-            )
-          })
+          )
         }
 
         const master = identityManager.getMasterKeyMaterial()
@@ -3604,9 +3744,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           })
         }
 
+        const nextListImmediate = [
+          server,
+          ...joinedServersRef.current.filter((s) => s.id !== server.id),
+        ]
+        joinedServersRef.current = nextListImmediate
+        saveJoinedServers(nextListImmediate)
         setJoinedServers((prev) => {
           const nextList = [server, ...prev.filter((s) => s.id !== server.id)]
           joinedServersRef.current = nextList
+          saveJoinedServers(nextList)
           return nextList
         })
         setActiveView({ type: 'server', serverId: server.id, channelId: server.lastActiveChannelId })
@@ -3625,7 +3772,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               nowSec,
             })
             const signedJoin = await identityManager.signEventWithMaterial(joinTmpl, master)
-            await pool.publish(resolveGroupRelays(server.relays), signedJoin, 6500)
+            const joinRelays = resolveGroupRelays(server.relays)
+            await pool.waitForChatRelay(joinRelays, { timeoutMs: 3000 })
+            await pool.publish(joinRelays, signedJoin, 6500)
           } catch {
             // Joiner still has instant full read/write access via invite lockbox until retry
           }
@@ -3716,6 +3865,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const server = joinedServersRef.current.find((s) => s.id === serverId)
       const link = buildInviteLink(serverId)
       if (!server || !link) return false
+      if (isV2Server(server)) {
+        void reseedV2GroupOnRelays(serverId)
+      }
       const msg = `You're invited to join group "${server.name}" on Agnostr:\n${link.url}`
       const ok = await sendDirectMessage(recipientPubkey, msg)
       if (ok) {
@@ -3723,7 +3875,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return ok
     },
-    [buildInviteLink, sendDirectMessage, pushToast]
+    [buildInviteLink, reseedV2GroupOnRelays, sendDirectMessage, pushToast]
   )
 
   const leaveServer = useCallback(
@@ -5933,6 +6085,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         { silent: true }
       )
       if (!res.ok) return null
+      if (res.publishedToRelay && res.state) {
+        v2ReseededRef.current.add(`${target.id}:${res.state.epoch}:${res.state.rev}`)
+      } else if (!res.publishedToRelay) {
+        pushToast(
+          'warning',
+          'Invite saved locally',
+          'No connected relay accepted the update yet; invite links may not work until relays reconnect.'
+        )
+      }
       const link = encodeV2InviteLink(
         target.id,
         target.founderPubkey,
@@ -5942,7 +6103,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       )
       return { record, ...link }
     },
-    [identityManager, publishV2StateUpdate]
+    [identityManager, publishV2StateUpdate, pushToast]
   )
 
   const revokeGroupInvite = useCallback(
@@ -6150,13 +6311,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
         let publishedToRelay = false
         try {
+          await pool.waitForChatRelay(targetRelays, { forceWake: true, timeoutMs: 4500 })
           for (const signedShard of signedShards) {
-            await pool.publish(targetRelays, signedShard, 4500)
+            await pool.publish(targetRelays, signedShard, 6500)
           }
-          const pubRes = await pool.publish(targetRelays, signedEpoch, 5000)
+          const pubRes = await pool.publish(targetRelays, signedEpoch, 6500)
           publishedToRelay = pubRes.acceptedRelays.length > 0
         } catch {
           publishedToRelay = false
+        }
+        if (publishedToRelay) {
+          v2ReseededRef.current.add(`${target.id}:1:${upgradedState.rev}`)
         }
 
         const upgradedSummary = summaryFromV2State(canonicalTarget, upgradedState, signedEpoch.id, masterPk)
@@ -6611,6 +6776,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     v2AutoRotateInFlightRef.current.clear()
     v2CanonicalMetaRef.current.clear()
     v2LastIssuedSecRef.current.clear()
+    v2ReseededRef.current.clear()
     revokeAllOptimisticVoiceUrls()
     inFlightSendCountRef.current = 0
     setSending(false)

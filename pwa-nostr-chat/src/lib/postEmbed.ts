@@ -1,0 +1,420 @@
+export interface PostLinkRef {
+  rawUrl: string
+  canonicalUrl: string
+  handle: string
+  statusId: string
+}
+
+export interface PostEmbedMedia {
+  type: 'image' | 'video' | 'gif'
+  url: string
+  thumbnailUrl?: string
+  width?: number
+  height?: number
+  alt?: string
+}
+
+export interface PostEmbedQuote {
+  authorName: string
+  authorHandle: string
+  text: string
+  url: string
+}
+
+export interface PostCardPreview {
+  id: string
+  url: string
+  authorName: string
+  authorHandle: string
+  authorAvatarUrl?: string
+  text: string
+  createdAt?: number
+  media: PostEmbedMedia[]
+  quote?: PostEmbedQuote
+  communityNote?: string
+  likes?: number
+  retweets?: number
+  replies?: number
+}
+
+const ALLOWED_POST_HOSTS = new Set([
+  'x.com',
+  'www.x.com',
+  'mobile.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'mobile.twitter.com',
+  'vxtwitter.com',
+  'www.vxtwitter.com',
+  'fxtwitter.com',
+  'www.fxtwitter.com',
+  'fixupx.com',
+  'www.fixupx.com',
+  'fixvx.com',
+  'www.fixvx.com',
+])
+
+const POST_URL_RE =
+  /https:\/\/(?:(?:www|mobile)\.)?(?:x\.com|twitter\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|fixvx\.com)\/(?:i\/web|[A-Za-z0-9_]{1,32})\/status\/([0-9]{1,22})[^\s<>"'`]*/gi
+
+const MAX_CACHE_ENTRIES = 200
+const POSITIVE_TTL_MS = 60 * 60 * 1000
+const NEGATIVE_TTL_MS = 60 * 1000
+const FETCH_TIMEOUT_MS = 7_000
+const MAX_MEDIA_ITEMS = 4
+const MAX_TEXT_CHARS = 1200
+
+interface CacheEntry {
+  value: PostCardPreview | null
+  expiresAt: number
+}
+
+const previewCache = new Map<string, CacheEntry>()
+const inFlightRequests = new Map<string, Promise<PostCardPreview | null>>()
+
+function isSafeHttpsUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2048) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'https:') return undefined
+  if (parsed.username || parsed.password || parsed.port) return undefined
+  if (!/^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*$/i.test(parsed.hostname)) return undefined
+  if (/\.(?:localhost|local|internal|test|invalid)$/i.test(parsed.hostname)) return undefined
+  return parsed.toString()
+}
+
+function toPositiveInt(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined
+  return Math.trunc(raw)
+}
+
+function toNonNegativeInt(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return undefined
+  return Math.trunc(raw)
+}
+
+function truncateText(raw: string, maxChars: number): string {
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  if (normalized.length <= maxChars) return normalized
+  return `${normalized.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+function canonicalPostUrl(handle: string, statusId: string): string {
+  const cleanHandle = handle.replace(/^@+/, '').trim()
+  if (!cleanHandle || cleanHandle.toLowerCase() === 'i') {
+    return `https://x.com/i/status/${encodeURIComponent(statusId)}`
+  }
+  return `https://x.com/${encodeURIComponent(cleanHandle)}/status/${encodeURIComponent(statusId)}`
+}
+
+/**
+ * Extracts up to `maxLinks` unique x.com / twitter.com status links from message text,
+ * skipping links inside fenced (```) or inline (`) code spans.
+ */
+export function extractPostEmbedLinks(content: string, maxLinks = 2): PostLinkRef[] {
+  if (!content || maxLinks <= 0 || !content.includes('/status/')) return []
+
+  const results: PostLinkRef[] = []
+  const seenStatusIds = new Set<string>()
+  const matcher = new RegExp(POST_URL_RE.source, POST_URL_RE.flags)
+
+  for (const match of content.matchAll(matcher)) {
+    const start = match.index ?? 0
+    const before = content.slice(0, start)
+    // Skip literal examples inside fenced or inline code spans
+    if (
+      (before.match(/```/g)?.length ?? 0) % 2 === 1 ||
+      (before.slice(before.lastIndexOf('\n') + 1).match(/`/g)?.length ?? 0) % 2 === 1
+    ) {
+      continue
+    }
+
+    const rawUrl = match[0].replace(/[),.!?;:\]>]+$/, '')
+    if (!rawUrl || rawUrl.length > 2048) continue
+
+    let parsed: URL
+    try {
+      parsed = new URL(rawUrl)
+    } catch {
+      continue
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+      continue
+    }
+    const host = parsed.hostname.toLowerCase()
+    if (!ALLOWED_POST_HOSTS.has(host)) continue
+
+    const segments = parsed.pathname.split('/').filter(Boolean)
+    let handle = ''
+    let statusId = ''
+    if (
+      segments.length >= 4 &&
+      segments[0].toLowerCase() === 'i' &&
+      segments[1].toLowerCase() === 'web' &&
+      segments[2].toLowerCase() === 'status' &&
+      /^[0-9]{1,22}$/.test(segments[3])
+    ) {
+      handle = 'i'
+      statusId = segments[3]
+    } else if (
+      segments.length >= 3 &&
+      segments[1].toLowerCase() === 'status' &&
+      /^[A-Za-z0-9_]{1,32}$/.test(segments[0]) &&
+      /^[0-9]{1,22}$/.test(segments[2])
+    ) {
+      handle = segments[0]
+      statusId = segments[2]
+    } else {
+      continue
+    }
+
+    if (seenStatusIds.has(statusId)) continue
+    seenStatusIds.add(statusId)
+
+    results.push({
+      rawUrl,
+      canonicalUrl: canonicalPostUrl(handle, statusId),
+      handle,
+      statusId,
+    })
+
+    if (results.length >= maxLinks) break
+  }
+
+  return results
+}
+
+function parseMediaList(data: Record<string, unknown>): PostEmbedMedia[] {
+  const out: PostEmbedMedia[] = []
+  const seenUrls = new Set<string>()
+
+  const extended = Array.isArray(data.media_extended) ? data.media_extended : []
+  for (const item of extended) {
+    if (out.length >= MAX_MEDIA_ITEMS) break
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const safeUrl = isSafeHttpsUrl(rec.url)
+    if (!safeUrl || seenUrls.has(safeUrl)) continue
+
+    const rawType = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
+    let type: PostEmbedMedia['type']
+    if (rawType === 'video') {
+      type = 'video'
+    } else if (rawType === 'gif' || rawType === 'animated_gif') {
+      type = 'gif'
+    } else if (rawType === 'image' || rawType === 'photo' || !rawType) {
+      type = 'image'
+    } else {
+      continue
+    }
+
+    const sizeObj =
+      rec.size && typeof rec.size === 'object' ? (rec.size as Record<string, unknown>) : null
+    const width = toPositiveInt(sizeObj?.width) ?? toPositiveInt(rec.width)
+    const height = toPositiveInt(sizeObj?.height) ?? toPositiveInt(rec.height)
+    const thumbnailUrl = isSafeHttpsUrl(rec.thumbnail_url ?? rec.thumbnailUrl)
+    const rawAlt =
+      typeof rec.altText === 'string'
+        ? rec.altText
+        : typeof rec.alt === 'string'
+          ? rec.alt
+          : undefined
+    const alt = rawAlt?.trim() ? truncateText(rawAlt, 240) : undefined
+
+    seenUrls.add(safeUrl)
+    out.push({
+      type,
+      url: safeUrl,
+      thumbnailUrl,
+      width,
+      height,
+      alt,
+    })
+  }
+
+  if (out.length === 0 && Array.isArray(data.mediaURLs)) {
+    for (const rawMediaUrl of data.mediaURLs) {
+      if (out.length >= MAX_MEDIA_ITEMS) break
+      const safeUrl = isSafeHttpsUrl(rawMediaUrl)
+      if (!safeUrl || seenUrls.has(safeUrl)) continue
+      seenUrls.add(safeUrl)
+      out.push({ type: 'image', url: safeUrl })
+    }
+  }
+
+  return out
+}
+
+function parseQuote(data: Record<string, unknown>): PostEmbedQuote | undefined {
+  const qrt = data.qrt
+  if (!qrt || typeof qrt !== 'object') return undefined
+  const q = qrt as Record<string, unknown>
+  const authorHandle =
+    typeof q.user_screen_name === 'string' ? q.user_screen_name.trim().replace(/^@+/, '') : ''
+  const authorName =
+    typeof q.user_name === 'string' && q.user_name.trim()
+      ? q.user_name.trim()
+      : authorHandle
+        ? `@${authorHandle}`
+        : ''
+  const text = typeof q.text === 'string' ? truncateText(q.text, 400) : ''
+  if (!authorName && !text) return undefined
+
+  const qId = typeof q.tweetID === 'string' ? q.tweetID.trim() : ''
+  const rawQUrl = isSafeHttpsUrl(q.tweetURL) ?? isSafeHttpsUrl(data.qrtURL)
+  const url =
+    authorHandle && /^[0-9]{1,22}$/.test(qId)
+      ? canonicalPostUrl(authorHandle, qId)
+      : rawQUrl ?? 'https://x.com'
+
+  return {
+    authorName: authorName || 'Quoted post',
+    authorHandle: authorHandle || 'unknown',
+    text,
+    url,
+  }
+}
+
+function parseCommunityNote(raw: unknown): string | undefined {
+  if (typeof raw === 'string' && raw.trim()) {
+    return truncateText(raw, 420)
+  }
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>
+    const candidate =
+      typeof rec.text === 'string'
+        ? rec.text
+        : typeof rec.summary === 'string'
+          ? rec.summary
+          : ''
+    if (candidate.trim()) return truncateText(candidate, 420)
+  }
+  return undefined
+}
+
+function parseVxResponse(raw: unknown, ref: PostLinkRef): PostCardPreview | null {
+  if (!raw || typeof raw !== 'object') return null
+  const data = raw as Record<string, unknown>
+
+  const authorHandle =
+    typeof data.user_screen_name === 'string' && data.user_screen_name.trim()
+      ? data.user_screen_name.trim().replace(/^@+/, '')
+      : ref.handle !== 'i'
+        ? ref.handle
+        : ''
+  const authorName =
+    typeof data.user_name === 'string' && data.user_name.trim()
+      ? data.user_name.trim()
+      : authorHandle
+  const text = typeof data.text === 'string' ? truncateText(data.text, MAX_TEXT_CHARS) : ''
+  const media = parseMediaList(data)
+
+  if (!authorName && !text && media.length === 0) return null
+
+  const id =
+    typeof data.tweetID === 'string' && /^[0-9]{1,22}$/.test(data.tweetID.trim())
+      ? data.tweetID.trim()
+      : ref.statusId
+
+  return {
+    id,
+    url: canonicalPostUrl(authorHandle || ref.handle, id),
+    authorName: authorName || 'Post',
+    authorHandle: authorHandle || 'post',
+    authorAvatarUrl: isSafeHttpsUrl(data.user_profile_image_url),
+    text,
+    createdAt: toPositiveInt(data.date_epoch),
+    media,
+    quote: parseQuote(data),
+    communityNote: parseCommunityNote(data.communityNote),
+    likes: toNonNegativeInt(data.likes),
+    retweets: toNonNegativeInt(data.retweets),
+    replies: toNonNegativeInt(data.replies),
+  }
+}
+
+function readCache(key: string): { hit: boolean; value: PostCardPreview | null } {
+  const entry = previewCache.get(key)
+  if (!entry) return { hit: false, value: null }
+  if (entry.expiresAt <= Date.now()) {
+    previewCache.delete(key)
+    return { hit: false, value: null }
+  }
+  // Refresh LRU recency
+  previewCache.delete(key)
+  previewCache.set(key, entry)
+  return { hit: true, value: entry.value }
+}
+
+function writeCache(key: string, value: PostCardPreview | null): void {
+  previewCache.delete(key)
+  if (previewCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = previewCache.keys().next().value
+    if (oldestKey !== undefined) {
+      previewCache.delete(oldestKey)
+    }
+  }
+  previewCache.set(key, {
+    value,
+    expiresAt: Date.now() + (value ? POSITIVE_TTL_MS : NEGATIVE_TTL_MS),
+  })
+}
+
+export function getCachedPostCardPreview(statusId: string): PostCardPreview | null | undefined {
+  const entry = previewCache.get(statusId)
+  if (!entry || entry.expiresAt <= Date.now()) return undefined
+  return entry.value
+}
+
+/**
+ * Fetches client-side post metadata from api.vxtwitter.com (CORS-enabled) with
+ * LRU caching, in-flight request deduplication, 7s timeout, and strict HTTPS validation.
+ * Fails silently (`null`) on any network/CORS/parse error.
+ */
+export function fetchPostCardPreview(ref: PostLinkRef): Promise<PostCardPreview | null> {
+  const cacheKey = ref.statusId
+  const cached = readCache(cacheKey)
+  if (cached.hit) return Promise.resolve(cached.value)
+
+  const pending = inFlightRequests.get(cacheKey)
+  if (pending) return pending
+
+  const job = (async (): Promise<PostCardPreview | null> => {
+    const controller = new AbortController()
+    const timer = globalThis.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+    try {
+      const endpoint = `https://api.vxtwitter.com/${encodeURIComponent(ref.handle)}/status/${encodeURIComponent(ref.statusId)}`
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        writeCache(cacheKey, null)
+        return null
+      }
+      const raw: unknown = await res.json()
+      const parsed = parseVxResponse(raw, ref)
+      writeCache(cacheKey, parsed)
+      return parsed
+    } catch {
+      writeCache(cacheKey, null)
+      return null
+    } finally {
+      globalThis.clearTimeout(timer)
+    }
+  })().finally(() => {
+    inFlightRequests.delete(cacheKey)
+  })
+
+  inFlightRequests.set(cacheKey, job)
+  return job
+}

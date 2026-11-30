@@ -25,6 +25,7 @@ import type {
 import type { TorrentAttachment } from '../types/torrent.ts'
 import { KIND_GIFT_WRAP, verifyEventCached } from '../lib/bitchatProtocol.ts'
 import { isAutoAnonNickname } from '../lib/deviceSync.ts'
+import { CORE_DM_RELAYS, isBlockedRelayUrl, normalizeRelayUrl } from '../lib/geoRelays.ts'
 import {
   createEncryptedDmEvent,
   decodeDmImagePayload,
@@ -276,6 +277,34 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
   useLayoutEffect(() => {
     dmRelaysRef.current = dmRelays
+  }, [dmRelays])
+
+  const resolveDmPublishRelays = useCallback((): string[] => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    const pushValid = (raw: string) => {
+      const normalized = normalizeRelayUrl(raw)
+      if (!normalized || seen.has(normalized) || isBlockedRelayUrl(normalized)) return
+      seen.add(normalized)
+      out.push(normalized)
+    }
+    for (const u of dmRelaysRef.current) pushValid(u)
+    for (const u of CORE_DM_RELAYS) pushValid(u)
+    return out
+  }, [])
+
+  const effectiveDmRelays = useMemo(() => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    const pushValid = (raw: string) => {
+      const normalized = normalizeRelayUrl(raw)
+      if (!normalized || seen.has(normalized) || isBlockedRelayUrl(normalized)) return
+      seen.add(normalized)
+      out.push(normalized)
+    }
+    for (const u of dmRelays) pushValid(u)
+    for (const u of CORE_DM_RELAYS) pushValid(u)
+    return out
   }, [dmRelays])
 
   useLayoutEffect(() => {
@@ -548,7 +577,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
   // Subscribe to kind 1059 gift wraps for master pubkey (+ derived geohash pubkey if enabled)
   useEffect(() => {
-    if (!pool || dmRelays.length === 0) return
+    if (!pool || effectiveDmRelays.length === 0) return
 
     const masterMat = identityManager.getMasterKeyMaterial()
     const geoMat = identityManager.getKeyMaterialForGeohash(activeGeohash)
@@ -569,7 +598,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     const since = Math.floor(Date.now() / 1000) - DM_LOOKBACK_SEC
     const unsub = pool.subscribe(
       `agnostr-dm-${++dmSubSeqRef.current}`,
-      dmRelays,
+      effectiveDmRelays,
       [{ kinds: [KIND_GIFT_WRAP], '#p': pTags, since, limit: 150 }],
       {
         onEvent: (ev) => {
@@ -786,7 +815,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     }
   }, [
     pool,
-    dmRelays,
+    effectiveDmRelays,
     activeGeohash,
     identityManager,
     presenceTracker,
@@ -884,7 +913,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         return false
       }
       const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
-      const targetRelays = [...dmRelaysRef.current]
       const wipeGen = identityManager.getWipeGeneration()
       const chosenProtocol: DmProtocol =
         protocolOverride ??
@@ -960,12 +988,22 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         discarded = true
         removeUnconfirmedDm(pk, localMsgId)
       }
+      let attemptNum = 0
       const attempt = async (): Promise<boolean> => {
+        attemptNum += 1
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         try {
           setThreads((prev) => prev.map((t) => t.peerPubkey.toLowerCase() === pk ? { ...t, messages: t.messages.map((m) =>
             m.id === localMsgId ? { ...m, deliveryStatus: 'sending' } : m) } : t))
-          if (!await pool.waitForChatRelay(targetRelays)) throw new Error('No connected DM relay accepted the message.')
+          const freshRelays = resolveDmPublishRelays()
+          if (
+            !(await pool.waitForChatRelay(freshRelays, {
+              forceWake: attemptNum > 1,
+              timeoutMs: 4500,
+            }))
+          ) {
+            throw new Error('No connected DM relay accepted the message.')
+          }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
             content,
@@ -978,9 +1016,18 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
+          let wireAttempt = 0
           return await publishChatWire({
             rowId: localMsgId,
-            publish: (ack) => pool.publish([...new Set([...targetRelays, ...dmRelaysRef.current])], event, undefined, ack),
+            publish: async (ack) => {
+              wireAttempt += 1
+              const publishRelays = resolveDmPublishRelays()
+              if (wireAttempt > 1) {
+                pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
+                await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
+              }
+              return await pool.publish(publishRelays, event, 6500, ack)
+            },
             isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
             update: (deliveryStatus) => setThreads((prev) => prev.map((t) => {
@@ -1027,7 +1074,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
       return await queueAttempt(attempt)
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
   )
 
   const sendDirectVoiceMemo = useCallback(
@@ -1064,7 +1111,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
       markPeerReadSync(pk)
       const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
-      const targetRelays = [...dmRelaysRef.current]
       const wipeGen = identityManager.getWipeGeneration()
       const chosenProtocol: DmProtocol =
         protocolOverride ??
@@ -1164,7 +1210,9 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         removeUnconfirmedDm(pk, localMsgId)
       }
 
+      let attemptNum = 0
       const attempt = async (): Promise<boolean> => {
+        attemptNum += 1
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
           releaseOptimisticOnce()
           return false
@@ -1224,7 +1272,13 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
           const voiceMemo = resolvedVoiceMemo
           const wireContent = encodeDmVoicePayload(voiceMemo, cleanCaption)
-          if (!(await pool.waitForChatRelay(targetRelays))) {
+          const freshRelays = resolveDmPublishRelays()
+          if (
+            !(await pool.waitForChatRelay(freshRelays, {
+              forceWake: attemptNum > 1,
+              timeoutMs: 4500,
+            }))
+          ) {
             throw new Error('No connected DM relay accepted the message.')
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
@@ -1239,10 +1293,18 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
+          let wireAttempt = 0
           return await publishChatWire({
             rowId: localMsgId,
-            publish: (ack) =>
-              pool.publish([...new Set([...targetRelays, ...dmRelaysRef.current])], event, undefined, ack),
+            publish: async (ack) => {
+              wireAttempt += 1
+              const publishRelays = resolveDmPublishRelays()
+              if (wireAttempt > 1) {
+                pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
+                await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
+              }
+              return await pool.publish(publishRelays, event, 6500, ack)
+            },
             isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
             update: (deliveryStatus) =>
@@ -1325,7 +1387,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
       return await queueAttempt(attempt)
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
   )
 
   const sendDirectImageAttachment = useCallback(
@@ -1349,7 +1411,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
       markPeerReadSync(pk)
       const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
-      const targetRelays = [...dmRelaysRef.current]
       const wipeGen = identityManager.getWipeGeneration()
       const chosenProtocol: DmProtocol =
         protocolOverride ??
@@ -1435,7 +1496,8 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               removeUnconfirmedDm(pk, localMsgId)
             }
             const wireContent = encodeDmImagePayload(imageAttachment, cleanCaption)
-            await pool.waitForChatRelay(targetRelays)
+            const freshRelays = resolveDmPublishRelays()
+            await pool.waitForChatRelay(freshRelays, { forceWake: false, timeoutMs: 4500 })
             if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
               content: wireContent,
@@ -1448,9 +1510,18 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             markWrapIdSeen(event.id, true)
             recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
+            let wireAttempt = 0
             return await publishChatWire({
               rowId: localMsgId,
-              publish: (ack) => pool.publish([...new Set([...targetRelays, ...dmRelaysRef.current])], event, undefined, ack),
+              publish: async (ack) => {
+                wireAttempt += 1
+                const publishRelays = resolveDmPublishRelays()
+                if (wireAttempt > 1) {
+                  pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
+                  await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
+                }
+                return await pool.publish(publishRelays, event, 6500, ack)
+              },
               isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
               queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
               update: (deliveryStatus) => setThreads((prev) => prev.map((t) => {
@@ -1498,7 +1569,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         () => false
       )
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
   )
 
   const sendTorrentMessage = useCallback(
@@ -1522,7 +1593,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       }
       markPeerReadSync(pk)
       const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
-      const targetRelays = [...dmRelaysRef.current]
       const wipeGen = identityManager.getWipeGeneration()
       const chosenProtocol: DmProtocol =
         protocolOverride ??
@@ -1608,7 +1678,8 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               removeUnconfirmedDm(pk, localMsgId)
             }
             const wireContent = encodeDmTorrentPayload(localTorrent, cleanCaption)
-            await pool.waitForChatRelay(targetRelays)
+            const freshRelays = resolveDmPublishRelays()
+            await pool.waitForChatRelay(freshRelays, { forceWake: false, timeoutMs: 4500 })
             if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
               content: wireContent,
@@ -1621,15 +1692,18 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
             markWrapIdSeen(event.id, true)
             recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
+            let wireAttempt = 0
             return await publishChatWire({
               rowId: localMsgId,
-              publish: (ack) =>
-                pool.publish(
-                  [...new Set([...targetRelays, ...dmRelaysRef.current])],
-                  event,
-                  undefined,
-                  ack
-                ),
+              publish: async (ack) => {
+                wireAttempt += 1
+                const publishRelays = resolveDmPublishRelays()
+                if (wireAttempt > 1) {
+                  pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
+                  await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
+                }
+                return await pool.publish(publishRelays, event, 6500, ack)
+              },
               isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
               queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
               update: (deliveryStatus) =>
@@ -1702,7 +1776,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         () => false
       )
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
   )
 
   const sendDmReaction = useCallback(async (peer: string, messageId: string, emoji: string) => {
@@ -1730,7 +1804,10 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       if (!isCurrent()) return
       markWrapIdSeen(event.id, true)
       recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
-      const result = await pool.publish([...dmRelaysRef.current], event)
+      const freshRelays = resolveDmPublishRelays()
+      await pool.waitForChatRelay(freshRelays, { timeoutMs: 4500 })
+      if (!isCurrent()) return
+      const result = await pool.publish(freshRelays, event, 6500)
       if (!isCurrent()) return
       if (!result.acceptedRelays.length) throw new Error('No DM relay accepted the encrypted reaction.')
       setThreads((prev) => applyDmReaction(prev, reaction))
@@ -1743,7 +1820,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         updateOptimisticReactions()
       }
     }
-  }, [pool, identityManager, activeGeohash, updateOptimisticReactions, markWrapIdSeen])
+  }, [pool, identityManager, activeGeohash, updateOptimisticReactions, markWrapIdSeen, resolveDmPublishRelays])
 
   const clearThread = useCallback((peerPubkey: string) => {
     const pk = peerPubkey.trim().toLowerCase()

@@ -56,6 +56,8 @@ import { requestUntrustedLinkOpen, tryOpenInternalAgoraLink } from './UntrustedL
 import { VoiceMemoPlayer } from './VoiceMemoPlayer'
 import { ImageAttachmentCard, type LightboxImagePayload } from './ImageAttachmentCard'
 import { TorrentAttachmentCard } from './TorrentAttachmentCard'
+import { PostEmbedCard } from './PostEmbedCard'
+import { extractPostEmbedLinks } from '../lib/postEmbed'
 import { parseInlineChatVoice } from '../lib/inlineChatVoice'
 import { parseInlineChatImage } from '../lib/inlineChatImage'
 
@@ -698,6 +700,23 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       return previews
     }, [message.isSystem, rawVisibleContent])
 
+    // Strict trust gate: extract client-side post card links ONLY for own messages & trusted peers
+    const postEmbedLinks = useMemo(
+      () =>
+        (message.isOwn || isSenderTrusted) &&
+        !message.isBlockedPlaceholder &&
+        !message.isSystem
+          ? extractPostEmbedLinks(rawVisibleContent)
+          : [],
+      [
+        message.isOwn,
+        isSenderTrusted,
+        message.isBlockedPlaceholder,
+        message.isSystem,
+        rawVisibleContent,
+      ]
+    )
+
     // Annotate external http(s) links inside message text when sender is untrusted
     useLayoutEffect(() => {
       const root = messageBodyRef.current
@@ -810,7 +829,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       const target = e.target as HTMLElement | null
       if (
         target?.closest(
-          'button, a, img, audio, input, .ag-voice-waveform, .ag-codeblock-copy, .ag-nostr-chip'
+          'button, a, img, audio, video, input, .ag-voice-waveform, .ag-codeblock-copy, .ag-nostr-chip, .ag-post-embed'
         )
       ) {
         return
@@ -1740,6 +1759,19 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 )}
               </div>
             )
+          )}
+
+          {/* Client-Side Post Card Previews (Trusted People & Own Messages Only) */}
+          {postEmbedLinks.length > 0 && !editing && (
+            <div className="ag-post-embed-list">
+              {postEmbedLinks.map((postLink) => (
+                <PostEmbedCard
+                  key={postLink.statusId}
+                  link={postLink}
+                  onOpenLightbox={onOpenLightbox}
+                />
+              ))}
+            </div>
           )}
 
           {/* Inline Cashu Ecash Token Claim Cards */}

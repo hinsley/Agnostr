@@ -13,14 +13,16 @@ export const BITCHAT_GEO_RELAYS_CSV_URL =
   'https://raw.githubusercontent.com/permissionlesstech/bitchat/refs/heads/main/relays/online_relays_gps.csv'
 
 /**
- * Live-verified core relays supporting kind 20000, 20001, 20007, 1059 (DMs), and 1 (/drop).
+ * Live-verified core relays supporting kind 30078 (+ #t), kind 1059 (DMs), kind 9 (Groups),
+ * kind 20000/20001/20007 (ephemeral), and kind 1 (/drop).
  */
 export const CORE_DM_RELAYS: readonly string[] = [
-  'wss://nos.lol',
-  'wss://relay.snort.social',
-  'wss://offchain.pub',
-  'wss://nostr.bitcoiner.social',
-  'wss://relay.damus.io',
+  'wss://relay.primal.net',
+  'wss://relay.nostr.net',
+  'wss://strfry.bonsai.com',
+  'wss://cdn.satellite.earth',
+  'wss://relay.angor.io',
+  'wss://relay.fundstr.me',
 ]
 
 /**
@@ -28,39 +30,37 @@ export const CORE_DM_RELAYS: readonly string[] = [
  */
 export const PULSE_RELAYS: readonly string[] = [
   'wss://bitchat.nostr1.com',
+  'wss://relay.primal.net',
+  'wss://relay.nostr.net',
   'wss://relay.fundstr.me',
-  'wss://offchain.pub',
-  'wss://nostr.bitcoiner.social',
+  'wss://strfry.bonsai.com',
+  'wss://cdn.satellite.earth',
   'wss://nostr-relay.zimage.com',
   'wss://relay.angor.io',
   'wss://nostr.mom',
   'wss://staging.yabu.me',
   'wss://nostr-01.yakihonne.com',
-  'wss://relay.snort.social',
-  'wss://nos.lol',
+  'wss://relay.sharegap.net',
 ]
 
 /**
- * Bundled fallback geo-relay directory (all live-verified for kind 20000 + 20001 echo).
+ * Bundled fallback geo-relay directory (live-verified core & regional relays).
  */
 export const BUNDLED_GEO_RELAYS: readonly GeoRelayEntry[] = [
   { url: 'wss://bitchat.nostr1.com', lat: 40.7057, lon: -74.0136, supportsDm: false },
-  { url: 'wss://relay.fundstr.me', lat: 42.3601, lon: -71.0589, supportsDm: false },
+  { url: 'wss://relay.primal.net', lat: 39.0438, lon: -77.4874, supportsDm: true },
+  { url: 'wss://relay.nostr.net', lat: 50.1109, lon: 8.6821, supportsDm: true },
+  { url: 'wss://relay.fundstr.me', lat: 42.3601, lon: -71.0589, supportsDm: true },
   { url: 'wss://relay.lightning.pub', lat: 39.0438, lon: -77.4874, supportsDm: false },
-  { url: 'wss://strfry.bonsai.com', lat: 39.0438, lon: -77.4874, supportsDm: false },
-  { url: 'wss://cdn.satellite.earth', lat: 40.8302, lon: -74.1299, supportsDm: false },
-  { url: 'wss://offchain.pub', lat: 39.1585, lon: -94.5728, supportsDm: true },
-  { url: 'wss://nostr.bitcoiner.social', lat: 47.6062, lon: -122.3321, supportsDm: true },
+  { url: 'wss://strfry.bonsai.com', lat: 39.0438, lon: -77.4874, supportsDm: true },
+  { url: 'wss://cdn.satellite.earth', lat: 40.8302, lon: -74.1299, supportsDm: true },
   { url: 'wss://nostr-relay.zimage.com', lat: 34.0549, lon: -118.243, supportsDm: false },
   { url: 'wss://articles.layer3.news', lat: 37.7749, lon: -122.4194, supportsDm: false },
-  { url: 'wss://relay.sharegap.net', lat: 43.6532, lon: -79.3832, supportsDm: false },
-  { url: 'wss://relay.angor.io', lat: 48.1046, lon: 11.6002, supportsDm: false },
+  { url: 'wss://relay.sharegap.net', lat: 43.6532, lon: -79.3832, supportsDm: true },
+  { url: 'wss://relay.angor.io', lat: 48.1046, lon: 11.6002, supportsDm: true },
   { url: 'wss://nostr.mom', lat: 52.52, lon: 13.405, supportsDm: false },
   { url: 'wss://staging.yabu.me', lat: 35.6092, lon: 139.73, supportsDm: false },
-  { url: 'wss://nostr-01.yakihonne.com', lat: 1.32123, lon: 103.695, supportsDm: false },
-  { url: 'wss://nos.lol', lat: 50.1109, lon: 8.6821, supportsDm: true },
-  { url: 'wss://relay.snort.social', lat: 40.7128, lon: -74.006, supportsDm: true },
-  { url: 'wss://relay.damus.io', lat: 43.6532, lon: -79.3832, supportsDm: true },
+  { url: 'wss://nostr-01.yakihonne.com', lat: 1.32123, lon: 103.695, supportsDm: true },
 ]
 
 /** Relays confirmed offline or rejecting ephemeral events */
