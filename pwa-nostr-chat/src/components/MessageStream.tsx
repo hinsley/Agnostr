@@ -45,7 +45,6 @@ import { isStuckMediaPlaceholder } from '../lib/storage'
 import { parseInlineChatVoice } from '../lib/inlineChatVoice'
 import { parseInlineChatImage } from '../lib/inlineChatImage'
 import { formatTorrentFallbackText, parseTorrentFromTags } from '../lib/torrentProtocol'
-import { getMemberEffectiveRole } from '../lib/secureGroupV2'
 import { getGroupSpecifier, hasUploadedGroupPicture } from '../utils/groupIcon'
 import { formatHandle } from '../utils/identicon'
 
@@ -611,31 +610,6 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     }
     return map
   }, [isServer, activeServer, engine.servers.messages])
-
-  // Live v2 role badge map keyed by lowercase pubkey (keeps all chat rows synced immediately on role change)
-  const v2RoleBadgeByPk = useMemo(() => {
-    if (!isServer || !activeServer || activeServer.protocolVersion !== 2 || !activeServer.v2State) {
-      return null
-    }
-    const state = activeServer.v2State
-    const map = new Map<string, { id: string; name: string; color: string } | undefined>()
-    const register = (rawPk: string) => {
-      const pk = rawPk.toLowerCase()
-      if (!pk || map.has(pk)) return
-      const role = getMemberEffectiveRole(state, pk)
-      map.set(
-        pk,
-        role && role.id !== 'member'
-          ? { id: role.id, name: role.name, color: role.color }
-          : undefined
-      )
-    }
-    register(state.founderPubkey)
-    for (const member of state.members) {
-      register(member.pubkey)
-    }
-    return map
-  }, [isServer, activeServer])
 
   const {
     assignMemberRole,
@@ -2717,10 +2691,6 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       : engine.servers.canDeleteMessage(serverMsg))
                 )
                 const msgAuthorPk = msg.pubkey.toLowerCase()
-                const liveRoleBadge =
-                  isServer && v2RoleBadgeByPk && v2RoleBadgeByPk.has(msgAuthorPk)
-                    ? v2RoleBadgeByPk.get(msgAuthorPk)
-                    : serverMsg?.roleBadge
                 const v2MemberModeration =
                   isServer && !msg.isOwn && !msg.isSystem && !msg.isBlockedPlaceholder
                     ? (v2ModerationLookup.byPubkey.get(msgAuthorPk) ??
@@ -2794,7 +2764,6 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                           : undefined
                       }
                       resolveReactorName={resolveReactorName}
-                      roleBadge={liveRoleBadge}
                       v2MemberModeration={v2MemberModeration}
                       editedAt={serverMsg?.editedAt}
                       editedByModerator={serverMsg?.editedByModerator}

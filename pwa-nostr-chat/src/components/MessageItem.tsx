@@ -258,7 +258,6 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     onDelete,
     canEdit = false,
     onEditMessage,
-    roleBadge,
     v2MemberModeration,
     editedAt,
     onRetrySend,
@@ -1524,15 +1523,6 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                   <span className="ag-msg-author-suffix mono">#{handle.suffix}</span>
                 )}
               </button>
-
-              {roleBadge && (
-                <span
-                  className="ag-msg-role-badge"
-                  style={{ '--role-color': roleBadge.color } as React.CSSProperties}
-                >
-                  {roleBadge.name}
-                </span>
-              )}
 
               {isSenderExplicitlyTrusted && !message.isOwn && (
                 <span

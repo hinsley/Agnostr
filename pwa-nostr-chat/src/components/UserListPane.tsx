@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   AtSign,
   Ban,
@@ -58,7 +58,6 @@ interface NormalizedUserItem {
   isFounder?: boolean
   roleId?: string
   roleBadge?: string
-  roleColor?: string
   roleRank?: number
   isMuted?: boolean
   mutedUntil?: number | null
@@ -69,16 +68,6 @@ interface UserListGroup {
   id: string
   label: string
   items: NormalizedUserItem[]
-}
-
-function formatRoleLabel(raw: string): string {
-  const clean = raw.trim()
-  if (!clean) return ''
-  const lower = clean.toLowerCase()
-  if (lower === 'moderator' || lower === 'mod') return 'Mod'
-  if (lower === 'admin' || lower === 'administrator') return 'Admin'
-  if (lower === 'founder' || lower === 'owner') return 'Founder'
-  return clean.charAt(0).toUpperCase() + clean.slice(1)
 }
 
 function comparePeerPriority(
@@ -173,18 +162,6 @@ export function UserListPane({
             m.isAdmin ||
             (Boolean(primaryRole) && primaryRole.toLowerCase() !== 'member')
 
-        const roleBadge = m.roleName
-          ? m.roleName
-          : m.isFounder
-            ? 'Founder'
-            : m.isAdmin
-              ? 'Admin'
-              : primaryRole && primaryRole.toLowerCase() !== 'member'
-                ? formatRoleLabel(primaryRole)
-                : m.isSelf
-                  ? 'You'
-                  : undefined
-
         const peerInfo: PeerInfo = known
           ? {
               ...known,
@@ -229,8 +206,6 @@ export function UserListPane({
           isTrusted,
           isFounder: m.isFounder,
           roleId: m.roleId,
-          roleBadge,
-          roleColor: m.roleColor,
           roleRank: m.roleRank,
           isMuted: m.isMuted,
           mutedUntil: m.mutedUntil,
@@ -781,17 +756,9 @@ export function UserListPane({
                               <ShieldCheck size={12} />
                             </span>
                           )}
-                          {item.roleBadge &&
-                            (item.roleColor ? (
-                              <span
-                                className="ag-member-role-pill"
-                                style={{ '--role-color': item.roleColor } as CSSProperties}
-                              >
-                                {item.roleBadge}
-                              </span>
-                            ) : (
-                              <span className="ag-users-role">{item.roleBadge}</span>
-                            ))}
+                          {activeView.type !== 'server' && item.roleBadge && (
+                            <span className="ag-users-role">{item.roleBadge}</span>
+                          )}
                           {item.isMuted && (
                             <span
                               className="ag-member-muted-pill"
