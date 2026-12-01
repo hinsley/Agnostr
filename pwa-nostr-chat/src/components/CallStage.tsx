@@ -147,6 +147,14 @@ function iceLedClass(state: PeerIceConnectionState): string {
   return 'ag-led-muted'
 }
 
+function formatIceStateLabel(state: PeerIceConnectionState): string {
+  if (state === 'new' || state === 'checking') return 'Connecting…'
+  if (state === 'connected' || state === 'completed') return 'Connected'
+  if (state === 'disconnected') return 'Reconnecting…'
+  if (state === 'failed') return 'Failed'
+  return 'Ended'
+}
+
 type AudioRouteKind = 'bluetooth' | 'headphones' | 'earpiece' | 'speaker'
 
 function classifyAudioRoute(label: string): AudioRouteKind {
@@ -751,10 +759,12 @@ function ParticipantTile({
           {!participant.isSelf && (
             <span
               className="ag-call-micro-pill mono"
-              title={`ICE: ${participant.iceState}${participant.rttMs !== null ? ` · ${Math.round(participant.rttMs)}ms` : ''}`}
+              title={`Connection: ${formatIceStateLabel(participant.iceState)}${participant.rttMs !== null ? ` · ${Math.round(participant.rttMs)}ms` : ''}`}
             >
               <span className={`ag-led ${iceLedClass(participant.iceState)}`} />
-              {participant.rttMs !== null ? `${Math.round(participant.rttMs)}ms` : participant.iceState}
+              {participant.rttMs !== null
+                ? `${Math.round(participant.rttMs)}ms`
+                : formatIceStateLabel(participant.iceState)}
             </span>
           )}
         </div>
@@ -3736,53 +3746,56 @@ export function CallStage({
             </div>
           )}
 
-          {/* Live Captions & Model Download Progress Overlay */}
-          {transcription.liveCaptionsEnabled && (
-            <div className="ag-call-cc-dock">
-              {transcription.modelStatus === 'downloading' && (
-                <div className="ag-call-cc-status mono" role="status">
-                  <Loader2 size={12} className="ag-spin" />
-                  <span className="truncate">
-                    Loading {transcription.activeModel.label} ·{' '}
-                    {Math.round(transcription.downloadProgress)}%
-                  </span>
-                </div>
-              )}
+          {/* Live Captions & Model Download Progress Overlay (popup captions hidden while transcript pane is open) */}
+          {transcription.liveCaptionsEnabled &&
+            (transcription.modelStatus === 'downloading' ||
+              (transcription.modelStatus === 'error' && Boolean(transcription.modelError)) ||
+              (!transcriptOpen && recentCaptions.length > 0)) && (
+              <div className="ag-call-cc-dock">
+                {transcription.modelStatus === 'downloading' && (
+                  <div className="ag-call-cc-status mono" role="status">
+                    <Loader2 size={12} className="ag-spin" />
+                    <span className="truncate">
+                      Loading {transcription.activeModel.label} ·{' '}
+                      {Math.round(transcription.downloadProgress)}%
+                    </span>
+                  </div>
+                )}
 
-              {transcription.modelStatus === 'error' && transcription.modelError && (
-                <div className="ag-call-cc-status error" role="alert">
-                  <AlertCircle size={12} />
-                  <span className="truncate">{transcription.modelError}</span>
-                </div>
-              )}
+                {transcription.modelStatus === 'error' && transcription.modelError && (
+                  <div className="ag-call-cc-status error" role="alert">
+                    <AlertCircle size={12} />
+                    <span className="truncate">{transcription.modelError}</span>
+                  </div>
+                )}
 
-              {recentCaptions.length > 0 && (
-                <div
-                  className="ag-call-cc-overlay"
-                  role="log"
-                  aria-live="polite"
-                  aria-label="Live call captions"
-                >
-                  {recentCaptions.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className={`ag-call-cc-line ${
-                        nowMs - entry.timestamp >= 12_000 ? 'fading' : ''
-                      }`}
-                    >
-                      <span
-                        className="ag-call-cc-speaker"
-                        style={{ color: pubkeyToColor(entry.pubkey) }}
+                {!transcriptOpen && recentCaptions.length > 0 && (
+                  <div
+                    className="ag-call-cc-overlay"
+                    role="log"
+                    aria-live="polite"
+                    aria-label="Live call captions"
+                  >
+                    {recentCaptions.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className={`ag-call-cc-line ${
+                          nowMs - entry.timestamp >= 12_000 ? 'fading' : ''
+                        }`}
                       >
-                        {entry.nickname ? `@${entry.nickname}` : entry.displayHandle}
-                      </span>
-                      <span className="ag-call-cc-text">{entry.text}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                        <span
+                          className="ag-call-cc-speaker"
+                          style={{ color: pubkeyToColor(entry.pubkey) }}
+                        >
+                          {entry.nickname ? `@${entry.nickname}` : entry.displayHandle}
+                        </span>
+                        <span className="ag-call-cc-text">{entry.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
         </div>
 
         {/* Speaker-Attributed Call Transcript Panel */}
