@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type TouchEvent as ReactTouchEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -827,11 +828,26 @@ function DmVideoFeed({
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const screenInFlightRef = useRef(false)
   const screenSeqRef = useRef(0)
+  const [trackVersion, setTrackVersion] = useState(0)
   const [screenStatus, setScreenStatus] = useState<'screening' | 'safe' | 'flagged'>('screening')
   const [flagDetail, setFlagDetail] = useState('')
 
-  const liveVideoTrack =
-    stream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null
+  // Re-evaluate live video tracks whenever the MediaStream mutates tracks in-place
+  useEffect(() => {
+    if (!stream) return
+    const bump = () => setTrackVersion((v) => v + 1)
+    stream.addEventListener('addtrack', bump)
+    stream.addEventListener('removetrack', bump)
+    return () => {
+      stream.removeEventListener('addtrack', bump)
+      stream.removeEventListener('removetrack', bump)
+    }
+  }, [stream])
+
+  const liveVideoTrack = useMemo(() => {
+    void trackVersion
+    return stream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null
+  }, [stream, trackVersion])
   const liveVideoTrackId = liveVideoTrack?.id ?? null
 
   useEffect(() => {
@@ -871,15 +887,15 @@ function DmVideoFeed({
         })
     }
 
-    if (stream && liveVideoTrackId) {
+    if (stream && liveVideoTrack && liveVideoTrackId) {
       const currentSrc = el.srcObject
       const alreadyAttached =
-        currentSrc instanceof MediaStream &&
+        currentSrc === stream &&
         currentSrc.getVideoTracks().some((t) => t.id === liveVideoTrackId && t.readyState === 'live')
       if (!alreadyAttached) {
         el.srcObject = stream
       }
-      if (!alreadyAttached || el.paused) {
+      if (!alreadyAttached || el.paused || el.readyState < 2) {
         attemptPlay()
       }
     } else if (el.srcObject) {
@@ -888,16 +904,42 @@ function DmVideoFeed({
     }
 
     const handleUnmute = () => {
-      if (el.paused) attemptPlay()
+      if (cancelled || !stream || !liveVideoTrackId) return
+      if (el.srcObject !== stream) {
+        el.srcObject = stream
+      }
+      if (el.paused || el.readyState < 2) {
+        attemptPlay()
+      }
     }
+
+    const handleVideoKick = () => {
+      if (cancelled || !el.srcObject) return
+      if (el.paused || el.readyState < 2) {
+        attemptPlay()
+      }
+    }
+
+    const handleTrackEnded = () => {
+      setTrackVersion((v) => v + 1)
+    }
+
     liveVideoTrack?.addEventListener('unmute', handleUnmute)
+    liveVideoTrack?.addEventListener('ended', handleTrackEnded)
+    el.addEventListener('loadedmetadata', handleVideoKick)
+    el.addEventListener('resize', handleVideoKick)
+    el.addEventListener('stalled', handleVideoKick)
 
     return () => {
       cancelled = true
       cleanupUnlock()
       liveVideoTrack?.removeEventListener('unmute', handleUnmute)
+      liveVideoTrack?.removeEventListener('ended', handleTrackEnded)
+      el.removeEventListener('loadedmetadata', handleVideoKick)
+      el.removeEventListener('resize', handleVideoKick)
+      el.removeEventListener('stalled', handleVideoKick)
     }
-  }, [stream, liveVideoTrackId, liveVideoTrack])
+  }, [stream, liveVideoTrackId, liveVideoTrack, trackVersion, contain])
 
   useEffect(() => {
     if (!screenVideo || !liveVideoTrackId || !contentFilter) {
@@ -1024,6 +1066,217 @@ function DmVideoFeed({
   )
 }
 
+type PipCornerHandle = 'nw' | 'ne' | 'sw' | 'se'
+
+const PIP_CORNER_HANDLES: readonly PipCornerHandle[] = ['nw', 'ne', 'sw', 'se']
+const MINI_PIP_WIDTH_STORAGE_KEY = 'agnostr.call.miniPipWidth.v1'
+const SELF_PIP_WIDTH_STORAGE_KEY = 'agnostr.call.selfPipWidth.v1'
+
+function readStoredPipWidth(storageKey: string): number | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (!raw) return null
+    const parsed = Number.parseFloat(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0) return null
+    return Math.round(parsed)
+  } catch {
+    return null
+  }
+}
+
+function writeStoredPipWidth(storageKey: string, width: number): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(storageKey, String(Math.round(width)))
+  } catch {
+    // ignore storage quota / private mode failures
+  }
+}
+
+function clampNumber(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val))
+}
+
+interface UseResizablePipOptions {
+  storageKey: string
+  defaultWidth: number
+  minWidth: number
+  maxWidth: number
+  aspectRatio: number
+}
+
+function useResizablePip({
+  storageKey,
+  defaultWidth,
+  minWidth,
+  maxWidth,
+  aspectRatio,
+}: UseResizablePipOptions) {
+  const [savedWidth, setSavedWidth] = useState<number | null>(() => readStoredPipWidth(storageKey))
+  const [resizing, setResizing] = useState(false)
+  const width = clampNumber(savedWidth ?? defaultWidth, minWidth, maxWidth)
+
+  const widthRef = useRef(width)
+  const boundsRef = useRef({ minWidth, maxWidth, aspectRatio, storageKey })
+  const dragRef = useRef<{
+    pointerId: number
+    corner: PipCornerHandle
+    startX: number
+    startY: number
+    startWidth: number
+  } | null>(null)
+  const pinchRef = useRef<{
+    startDist: number
+    startWidth: number
+  } | null>(null)
+  const suppressClickUntilRef = useRef(0)
+
+  useLayoutEffect(() => {
+    widthRef.current = width
+    boundsRef.current = { minWidth, maxWidth, aspectRatio, storageKey }
+  }, [width, minWidth, maxWidth, aspectRatio, storageKey])
+
+  useEffect(() => {
+    if (!resizing) return
+    const onPointerMove = (e: PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag || drag.pointerId !== e.pointerId) return
+      const { minWidth: minW, maxWidth: maxW, aspectRatio: ratio } = boundsRef.current
+      const dx = e.clientX - drag.startX
+      const dy = e.clientY - drag.startY
+      const signedX = drag.corner === 'nw' || drag.corner === 'sw' ? -dx : dx
+      const signedY = drag.corner === 'nw' || drag.corner === 'ne' ? -dy : dy
+      const yAsWidth = signedY / Math.max(0.25, ratio)
+      const deltaW = Math.abs(signedX) >= Math.abs(yAsWidth) ? signedX : yAsWidth
+      const nextWidth = clampNumber(Math.round(drag.startWidth + deltaW), minW, maxW)
+      widthRef.current = nextWidth
+      setSavedWidth(nextWidth)
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        suppressClickUntilRef.current = Date.now() + 360
+      }
+    }
+
+    const onPointerEnd = (e: PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag || drag.pointerId !== e.pointerId) return
+      dragRef.current = null
+      suppressClickUntilRef.current = Date.now() + 360
+      writeStoredPipWidth(boundsRef.current.storageKey, widthRef.current)
+      setResizing(false)
+    }
+
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerEnd)
+    window.addEventListener('pointercancel', onPointerEnd)
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerEnd)
+      window.removeEventListener('pointercancel', onPointerEnd)
+    }
+  }, [resizing])
+
+  const startCornerResize = useCallback(
+    (corner: PipCornerHandle, e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return
+      if (pinchRef.current) return
+      e.preventDefault()
+      e.stopPropagation()
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId)
+      } catch {
+        // ignore pointer capture failures on detached/synthetic pointers
+      }
+      dragRef.current = {
+        pointerId: e.pointerId,
+        corner,
+        startX: e.clientX,
+        startY: e.clientY,
+        startWidth: widthRef.current,
+      }
+      suppressClickUntilRef.current = Date.now() + 360
+      setResizing(true)
+    },
+    [],
+  )
+
+  const handleTouchStart = useCallback((e: ReactTouchEvent<HTMLElement>) => {
+    if (e.touches.length !== 2) return
+    const t0 = e.touches[0]
+    const t1 = e.touches[1]
+    const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+    if (dist < 8) return
+    e.stopPropagation()
+    dragRef.current = null
+    pinchRef.current = {
+      startDist: dist,
+      startWidth: widthRef.current,
+    }
+    suppressClickUntilRef.current = Date.now() + 450
+    setResizing(true)
+  }, [])
+
+  const handleTouchMove = useCallback((e: ReactTouchEvent<HTMLElement>) => {
+    const pinch = pinchRef.current
+    if (!pinch || e.touches.length !== 2) return
+    const t0 = e.touches[0]
+    const t1 = e.touches[1]
+    const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+    if (dist < 4) return
+    e.stopPropagation()
+    const { minWidth: minW, maxWidth: maxW } = boundsRef.current
+    const scale = dist / Math.max(8, pinch.startDist)
+    const nextWidth = clampNumber(Math.round(pinch.startWidth * scale), minW, maxW)
+    widthRef.current = nextWidth
+    setSavedWidth(nextWidth)
+    suppressClickUntilRef.current = Date.now() + 450
+  }, [])
+
+  const handleTouchEnd = useCallback((e: ReactTouchEvent<HTMLElement>) => {
+    if (!pinchRef.current || e.touches.length >= 2) return
+    pinchRef.current = null
+    suppressClickUntilRef.current = Date.now() + 450
+    writeStoredPipWidth(boundsRef.current.storageKey, widthRef.current)
+    setResizing(false)
+  }, [])
+
+  const shouldSuppressClick = useCallback(() => Date.now() < suppressClickUntilRef.current, [])
+
+  return {
+    width,
+    resizing,
+    startCornerResize,
+    shouldSuppressClick,
+    pinchProps: {
+      onTouchStart: handleTouchStart,
+      onTouchMove: handleTouchMove,
+      onTouchEnd: handleTouchEnd,
+      onTouchCancel: handleTouchEnd,
+    },
+  }
+}
+
+function PipResizeHandles({
+  onStartResize,
+}: {
+  onStartResize: (corner: PipCornerHandle, e: ReactPointerEvent<HTMLDivElement>) => void
+}) {
+  return (
+    <>
+      {PIP_CORNER_HANDLES.map((corner) => (
+        <div
+          key={corner}
+          role="presentation"
+          className={`ag-pip-resize-handle corner-${corner}`}
+          data-pip-resize-corner={corner}
+          onPointerDown={(e) => onStartResize(corner, e)}
+          onClick={(e) => e.stopPropagation()}
+        />
+      ))}
+    </>
+  )
+}
+
 export function CallStage({
   calls,
   engine,
@@ -1058,6 +1311,36 @@ export function CallStage({
   const [pipCollapsed, setPipCollapsed] = useState(false)
   const [dmPipCorner, setDmPipCorner] = useState<'br' | 'bl' | 'tr' | 'tl'>('br')
   const [dmCameraRear, setDmCameraRear] = useState(false)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  const isMobilePipViewport = viewportWidth <= 867
+  const miniPipResize = useResizablePip({
+    storageKey: MINI_PIP_WIDTH_STORAGE_KEY,
+    defaultWidth: isMobilePipViewport ? 156 : 224,
+    minWidth: isMobilePipViewport ? 156 : 180,
+    maxWidth: isMobilePipViewport
+      ? Math.max(156, Math.min(360, viewportWidth - 16))
+      : Math.max(180, Math.min(520, viewportWidth - 24)),
+    aspectRatio: 10 / 16,
+  })
+
+  const isCompactSelfPipViewport = viewportWidth <= 640
+  const selfPipResize = useResizablePip({
+    storageKey: SELF_PIP_WIDTH_STORAGE_KEY,
+    defaultWidth: isCompactSelfPipViewport ? 112 : 188,
+    minWidth: 88,
+    maxWidth: Math.max(88, Math.min(260, Math.floor(viewportWidth * 0.55))),
+    aspectRatio: isCompactSelfPipViewport ? 4 / 3 : 2 / 3,
+  })
   const [transcriptOpen, setTranscriptOpen] = useState(false)
   const [transcriptListNode, setTranscriptListNode] = useState<HTMLDivElement | null>(null)
   const [transcriptScrolledUp, setTranscriptScrolledUp] = useState(false)
@@ -1861,6 +2144,52 @@ export function CallStage({
     const dmRecentCaptions = transcription.liveCaptionsEnabled
       ? transcription.liveCaptions.slice(-3).filter((entry) => nowMs - entry.timestamp < 24_000)
       : []
+    const dmShowCaptions =
+      transcription.liveCaptionsEnabled &&
+      (dmRecentCaptions.length > 0 ||
+        transcription.modelStatus === 'downloading' ||
+        transcription.modelStatus === 'error')
+    const dmMiniCaptions = dmRecentCaptions.slice(-2)
+    const dmMiniCaptionsDock = dmShowCaptions ? (
+      <div
+        className="ag-call-mini-cc-dock"
+        role="log"
+        aria-live="polite"
+        aria-label="Live call captions"
+      >
+        {transcription.modelStatus === 'downloading' && (
+          <div className="ag-call-mini-cc-status mono" role="status">
+            <Loader2 size={11} className="ag-spin" />
+            <span className="truncate">
+              Loading {transcription.activeModel.label} ·{' '}
+              {Math.round(transcription.downloadProgress)}%
+            </span>
+          </div>
+        )}
+        {transcription.modelStatus === 'error' && transcription.modelError && (
+          <div className="ag-call-mini-cc-status error" role="alert">
+            <AlertCircle size={11} />
+            <span className="truncate">{transcription.modelError}</span>
+          </div>
+        )}
+        {dmMiniCaptions.map((entry) => (
+          <div
+            key={entry.id}
+            className={`ag-call-mini-cc-line ${
+              nowMs - entry.timestamp >= 12_000 ? 'fading' : ''
+            }`}
+          >
+            <span
+              className="ag-call-cc-speaker"
+              style={{ color: pubkeyToColor(entry.pubkey) }}
+            >
+              {entry.nickname ? `@${entry.nickname}` : entry.displayHandle}
+            </span>
+            <span className="ag-call-mini-cc-text">{entry.text}</span>
+          </div>
+        ))}
+      </div>
+    ) : null
     const screenRemoteVideo = Boolean(
       remotePeer && contentFilter.shouldScreenCallVideo(remotePeer.pubkey, false),
     )
@@ -1887,102 +2216,114 @@ export function CallStage({
             {typeof document !== 'undefined' &&
               createPortal(
                 <div
-                  className={`ag-call-mini-pip is-dm ${remoteSpeaking ? 'is-speaking' : ''} ${
-                    isAnyRecording ? 'is-recording' : ''
-                  }`}
+                  className="ag-call-mini-pip-stack"
                   data-floating-context={floatingContext}
-                  role="region"
-                  aria-label={`Active direct video call with ${dmPeerName}`}
+                  style={{ width: `${miniPipResize.width}px` }}
                 >
+                  {dmMiniCaptionsDock}
                   <div
-                    className="ag-call-mini-pip-stage"
-                    role="button"
-                    tabIndex={0}
-                    onClick={handleExpandDm}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        handleExpandDm()
-                      }
-                    }}
-                    title="Return to full-screen call"
+                    className={`ag-call-mini-pip is-dm ${remoteSpeaking ? 'is-speaking' : ''} ${
+                      isAnyRecording ? 'is-recording' : ''
+                    } ${miniPipResize.resizing ? 'is-resizing' : ''}`}
+                    data-floating-context={floatingContext}
+                    role="region"
+                    aria-label={`Active direct video call with ${dmPeerName}`}
                   >
-                    <DmVideoFeed
-                      stream={dmPipParticipant.stream}
-                      pubkey={dmPipParticipant.pubkey}
-                      mirrored={dmPipParticipant.isSelf && !dmPipParticipant.screenSharing}
-                      contain={dmPipParticipant.screenSharing}
-                      screenVideo={dmPipScreenVideo}
-                      contentFilter={dmPipScreenVideo ? contentFilter : undefined}
-                      className="ag-call-mini-pip-video"
-                    />
-                    <span className="ag-call-mini-pip-badge mono" aria-hidden="true">
-                      <span
-                        className={`ag-call-mini-dot ${
-                          isAnyRecording
-                            ? 'is-rec'
-                            : isRingingOrCalling
-                              ? 'is-warn'
-                              : 'is-live'
-                        }`}
-                      />
-                      <span>{isAnyRecording ? 'REC' : dmPipParticipant.isSelf ? 'YOU' : 'LIVE'}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="ag-call-mini-pip-collapse"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onPlaySound?.('click')
-                        setPipCollapsed(true)
+                    <PipResizeHandles onStartResize={miniPipResize.startCornerResize} />
+                    <div
+                      className="ag-call-mini-pip-stage"
+                      role="button"
+                      tabIndex={0}
+                      {...miniPipResize.pinchProps}
+                      onClick={() => {
+                        if (miniPipResize.shouldSuppressClick()) return
+                        handleExpandDm()
                       }}
-                      title="Collapse to audio pill"
-                      aria-label="Collapse video preview to audio pill"
-                    >
-                      <Minimize2 size={12} />
-                    </button>
-                  </div>
-
-                  <div className="ag-call-mini-pip-bar">
-                    <button
-                      type="button"
-                      className="ag-call-mini-pip-info"
-                      onClick={handleExpandDm}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          handleExpandDm()
+                        }
+                      }}
                       title="Return to full-screen call"
                     >
-                      <span className="ag-call-mini-title truncate">{dmPeerName}</span>
-                      <span className="ag-call-mini-meta mono">{dmStatusText}</span>
-                    </button>
-                    <div className="ag-call-mini-actions">
-                    {pinGameToCompactStage}
+                      <DmVideoFeed
+                        stream={dmPipParticipant.stream}
+                        pubkey={dmPipParticipant.pubkey}
+                        mirrored={dmPipParticipant.isSelf && !dmPipParticipant.screenSharing}
+                        contain={dmPipParticipant.screenSharing}
+                        screenVideo={dmPipScreenVideo}
+                        contentFilter={dmPipScreenVideo ? contentFilter : undefined}
+                        className="ag-call-mini-pip-video"
+                      />
+                      <span className="ag-call-mini-pip-badge mono" aria-hidden="true">
+                        <span
+                          className={`ag-call-mini-dot ${
+                            isAnyRecording
+                              ? 'is-rec'
+                              : isRingingOrCalling
+                                ? 'is-warn'
+                                : 'is-live'
+                          }`}
+                        />
+                        <span>{isAnyRecording ? 'REC' : dmPipParticipant.isSelf ? 'YOU' : 'LIVE'}</span>
+                      </span>
                       <button
                         type="button"
-                        className={`ag-call-mini-btn sm ${activeCall.localMuted ? 'is-muted' : ''}`}
-                        onClick={handleToggleMute}
-                        aria-pressed={activeCall.localMuted}
-                        aria-label={activeCall.localMuted ? 'Unmute microphone' : 'Mute microphone'}
-                        title={activeCall.localMuted ? 'Unmute' : 'Mute'}
+                        className="ag-call-mini-pip-collapse"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onPlaySound?.('click')
+                          setPipCollapsed(true)
+                        }}
+                        title="Collapse to audio pill"
+                        aria-label="Collapse video preview to audio pill"
                       >
-                        {activeCall.localMuted ? <MicOff size={13} /> : <Mic size={13} />}
+                        <Minimize2 size={12} />
                       </button>
+                    </div>
+
+                    <div className="ag-call-mini-pip-bar">
                       <button
                         type="button"
-                        className="ag-call-mini-btn sm"
+                        className="ag-call-mini-pip-info"
                         onClick={handleExpandDm}
-                        aria-label="Expand call"
-                        title="Expand call"
+                        title="Return to full-screen call"
                       >
-                        <Maximize2 size={13} />
+                        <span className="ag-call-mini-title truncate">{dmPeerName}</span>
+                        <span className="ag-call-mini-meta mono">{dmStatusText}</span>
                       </button>
-                      <button
-                        type="button"
-                        className="ag-call-mini-btn sm hangup"
-                        onClick={handleLeave}
-                        aria-label="End call"
-                        title="End call"
-                      >
-                        <PhoneOff size={13} />
-                      </button>
+                      <div className="ag-call-mini-actions">
+                        {pinGameToCompactStage}
+                        <button
+                          type="button"
+                          className={`ag-call-mini-btn sm ${activeCall.localMuted ? 'is-muted' : ''}`}
+                          onClick={handleToggleMute}
+                          aria-pressed={activeCall.localMuted}
+                          aria-label={activeCall.localMuted ? 'Unmute microphone' : 'Mute microphone'}
+                          title={activeCall.localMuted ? 'Unmute' : 'Mute'}
+                        >
+                          {activeCall.localMuted ? <MicOff size={13} /> : <Mic size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="ag-call-mini-btn sm"
+                          onClick={handleExpandDm}
+                          aria-label="Expand call"
+                          title="Expand call"
+                        >
+                          <Maximize2 size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="ag-call-mini-btn sm hangup"
+                          onClick={handleLeave}
+                          aria-label="End call"
+                          title="End call"
+                        >
+                          <PhoneOff size={13} />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>,
@@ -1992,118 +2333,132 @@ export function CallStage({
         )
       }
 
+      const dmMiniPillEl = (
+        <div
+          className={`ag-call-mini-pill ag-dm-call-pill ${remoteSpeaking ? 'is-speaking' : ''} ${
+            isAnyRecording ? 'is-recording' : ''
+          }`}
+          data-floating-context={floatingContext}
+          role="region"
+          aria-label={`Active direct call with ${dmPeerName}`}
+        >
+          <button
+            type="button"
+            className="ag-call-mini-main ag-dm-call-pill-main"
+            onClick={handleExpandDm}
+            title="Return to full-screen call"
+          >
+            <span
+              className={`ag-call-mini-dot ${
+                isAnyRecording
+                  ? 'is-rec'
+                  : isRingingOrCalling
+                    ? 'is-warn'
+                    : 'is-live'
+              }`}
+              aria-hidden="true"
+            />
+            <span
+              className={`ag-call-mini-avatar-wrap ag-dm-call-pill-avatar-wrap ${
+                remoteSpeaking ? 'speaking' : ''
+              }`}
+            >
+              <AvatarImg
+                pubkey={dmPeerPubkey}
+                pictureUrl={dmPeerAvatarUrl}
+                width={26}
+                height={26}
+                className="ag-call-mini-avatar ag-dm-call-pill-avatar"
+              />
+            </span>
+            <span className="ag-call-mini-copy ag-dm-call-pill-copy">
+              <span className="ag-call-mini-title-row">
+                <span className="ag-call-mini-title ag-dm-call-pill-name truncate">
+                  {dmPeerName}
+                </span>
+                {remoteSpeaking && (
+                  <Waves
+                    size={11}
+                    className="ag-call-mini-wave"
+                    aria-hidden="true"
+                  />
+                )}
+              </span>
+              <span className="ag-call-mini-meta ag-dm-call-pill-status mono">
+                {isAnyRecording && (
+                  <span className="ag-call-rec-pill-dot" aria-hidden="true" />
+                )}
+                <span>{dmStatusText}</span>
+              </span>
+            </span>
+          </button>
+
+          <div className="ag-call-mini-actions ag-dm-call-pill-actions">
+            {pinGameToCompactStage}
+            {dmHasLivePipVideo && !gameVideoDock && (
+              <button
+                type="button"
+                className="ag-call-mini-btn"
+                onClick={() => {
+                  onPlaySound?.('click')
+                  setPipCollapsed(false)
+                }}
+                aria-label="Show video preview"
+                title="Show video preview"
+              >
+                <Video size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`ag-call-mini-btn ag-dm-call-pill-btn ${
+                activeCall.localMuted ? 'is-muted muted' : ''
+              }`}
+              onClick={handleToggleMute}
+              aria-pressed={activeCall.localMuted}
+              aria-label={activeCall.localMuted ? 'Unmute microphone' : 'Mute microphone'}
+              title={activeCall.localMuted ? 'Unmute' : 'Mute'}
+            >
+              {activeCall.localMuted ? <MicOff size={14} /> : <Mic size={14} />}
+            </button>
+            <button
+              type="button"
+              className="ag-call-mini-btn ag-dm-call-pill-btn"
+              onClick={handleExpandDm}
+              aria-label="Expand call"
+              title="Expand call"
+            >
+              <Maximize2 size={13} />
+            </button>
+            <button
+              type="button"
+              className="ag-call-mini-btn ag-dm-call-pill-btn hangup"
+              onClick={handleLeave}
+              aria-label="End call"
+              title="End call"
+            >
+              <PhoneOff size={14} />
+            </button>
+          </div>
+        </div>
+      )
+
       return (
         <>
           {audioSinks}
           {typeof document !== 'undefined' &&
             createPortal(
-              <div
-                className={`ag-call-mini-pill ag-dm-call-pill ${remoteSpeaking ? 'is-speaking' : ''} ${
-                  isAnyRecording ? 'is-recording' : ''
-                }`}
-                data-floating-context={floatingContext}
-                role="region"
-                aria-label={`Active direct call with ${dmPeerName}`}
-              >
-                <button
-                  type="button"
-                  className="ag-call-mini-main ag-dm-call-pill-main"
-                  onClick={handleExpandDm}
-                  title="Return to full-screen call"
+              !gameVideoDock && dmMiniCaptionsDock ? (
+                <div
+                  className="ag-call-mini-pill-stack"
+                  data-floating-context={floatingContext}
                 >
-                  <span
-                    className={`ag-call-mini-dot ${
-                      isAnyRecording
-                        ? 'is-rec'
-                        : isRingingOrCalling
-                          ? 'is-warn'
-                          : 'is-live'
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span
-                    className={`ag-call-mini-avatar-wrap ag-dm-call-pill-avatar-wrap ${
-                      remoteSpeaking ? 'speaking' : ''
-                    }`}
-                  >
-                    <AvatarImg
-                      pubkey={dmPeerPubkey}
-                      pictureUrl={dmPeerAvatarUrl}
-                      width={26}
-                      height={26}
-                      className="ag-call-mini-avatar ag-dm-call-pill-avatar"
-                    />
-                  </span>
-                  <span className="ag-call-mini-copy ag-dm-call-pill-copy">
-                    <span className="ag-call-mini-title-row">
-                      <span className="ag-call-mini-title ag-dm-call-pill-name truncate">
-                        {dmPeerName}
-                      </span>
-                      {remoteSpeaking && (
-                        <Waves
-                          size={11}
-                          className="ag-call-mini-wave"
-                          aria-hidden="true"
-                        />
-                      )}
-                    </span>
-                    <span className="ag-call-mini-meta ag-dm-call-pill-status mono">
-                      {isAnyRecording && (
-                        <span className="ag-call-rec-pill-dot" aria-hidden="true" />
-                      )}
-                      <span>{dmStatusText}</span>
-                    </span>
-                  </span>
-                </button>
-
-                <div className="ag-call-mini-actions ag-dm-call-pill-actions">
-                  {pinGameToCompactStage}
-                  {dmHasLivePipVideo && !gameVideoDock && (
-                    <button
-                      type="button"
-                      className="ag-call-mini-btn"
-                      onClick={() => {
-                        onPlaySound?.('click')
-                        setPipCollapsed(false)
-                      }}
-                      aria-label="Show video preview"
-                      title="Show video preview"
-                    >
-                      <Video size={13} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={`ag-call-mini-btn ag-dm-call-pill-btn ${
-                      activeCall.localMuted ? 'is-muted muted' : ''
-                    }`}
-                    onClick={handleToggleMute}
-                    aria-pressed={activeCall.localMuted}
-                    aria-label={activeCall.localMuted ? 'Unmute microphone' : 'Mute microphone'}
-                    title={activeCall.localMuted ? 'Unmute' : 'Mute'}
-                  >
-                    {activeCall.localMuted ? <MicOff size={14} /> : <Mic size={14} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="ag-call-mini-btn ag-dm-call-pill-btn"
-                    onClick={handleExpandDm}
-                    aria-label="Expand call"
-                    title="Expand call"
-                  >
-                    <Maximize2 size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ag-call-mini-btn ag-dm-call-pill-btn hangup"
-                    onClick={handleLeave}
-                    aria-label="End call"
-                    title="End call"
-                  >
-                    <PhoneOff size={14} />
-                  </button>
+                  {dmMiniCaptionsDock}
+                  {dmMiniPillEl}
                 </div>
-              </div>,
+              ) : (
+                dmMiniPillEl
+              ),
               floatingDock ?? document.body,
             )}
         </>
@@ -2410,16 +2765,30 @@ export function CallStage({
                 </div>
               )}
 
-              {/* Floating Rounded Self-Camera Picture-in-Picture Preview */}
+              {/* Floating Rounded Self-Camera Picture-in-Picture Preview (Resizable) */}
               {isVideoStage && selfHasVideo && selfParticipant && (
-                <button
-                  type="button"
-                  className={`ag-dm-call-pip corner-${dmPipCorner}`}
-                  onClick={handleTapPip}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className={`ag-dm-call-pip corner-${dmPipCorner} ${
+                    selfPipResize.resizing ? 'is-resizing' : ''
+                  }`}
+                  style={{ width: `${selfPipResize.width}px` }}
+                  {...selfPipResize.pinchProps}
+                  onClick={() => {
+                    if (selfPipResize.shouldSuppressClick()) return
+                    handleTapPip()
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      handleTapPip()
+                    }
+                  }}
                   title={
                     hasSwitchCamera && !activeCall.localScreenSharing
-                      ? 'Tap to flip camera'
-                      : 'Tap to move preview corner'
+                      ? 'Tap to flip camera · Drag corners or pinch to resize'
+                      : 'Tap to move preview corner · Drag corners or pinch to resize'
                   }
                   aria-label={
                     hasSwitchCamera && !activeCall.localScreenSharing
@@ -2427,6 +2796,7 @@ export function CallStage({
                       : 'Move self video preview corner'
                   }
                 >
+                  <PipResizeHandles onStartResize={selfPipResize.startCornerResize} />
                   <DmVideoFeed
                     stream={selfParticipant.stream}
                     pubkey={selfParticipant.pubkey}
@@ -2439,14 +2809,12 @@ export function CallStage({
                       <MicOff size={11} />
                     </span>
                   )}
-                </button>
+                </div>
               )}
 
-              {/* Live Captions Overlay (above bottom circular dock) */}
-              {transcription.liveCaptionsEnabled &&
-                (dmRecentCaptions.length > 0 ||
-                  transcription.modelStatus === 'downloading' ||
-                  transcription.modelStatus === 'error') && (
+              {/* Bottom Stack: Anchors Live Captions directly above Action Dock (never dead center of video) */}
+              <div className="ag-dm-call-bottom-stack">
+                {dmShowCaptions && (
                   <div className="ag-dm-call-cc-dock">
                     {transcription.modelStatus === 'downloading' && (
                       <div className="ag-call-cc-status mono" role="status">
@@ -2491,12 +2859,12 @@ export function CallStage({
                   </div>
                 )}
 
-              {/* Bottom Floating Circular Phone-Style Action Dock */}
-              <div
-                className={`ag-dm-call-dock ${isVideoStage ? 'is-frosted' : ''}`}
-                role="toolbar"
-                aria-label="Direct call controls"
-              >
+                {/* Bottom Floating Circular Phone-Style Action Dock */}
+                <div
+                  className={`ag-dm-call-dock ${isVideoStage ? 'is-frosted' : ''}`}
+                  role="toolbar"
+                  aria-label="Direct call controls"
+                >
                 <div className="ag-dm-call-dock-item">
                   <button
                     type="button"
@@ -2608,6 +2976,7 @@ export function CallStage({
                   <span className="ag-dm-call-dock-label">End</span>
                 </div>
               </div>
+              </div>
             </section>,
             document.body,
           )}
@@ -2661,104 +3030,115 @@ export function CallStage({
           {typeof document !== 'undefined' &&
             createPortal(
               <div
-                className={`ag-call-mini-pip ${activeSpeaker ? 'is-speaking' : ''} ${
-                  isAnyRecording ? 'is-recording' : ''
-                }`}
+                className="ag-call-mini-pip-stack"
                 data-floating-context={floatingContext}
-                role="region"
-                aria-label={`Active video call: ${callTitleLabel}`}
+                style={{ width: `${miniPipResize.width}px` }}
               >
                 <div
-                  className="ag-call-mini-pip-stage"
-                  role="button"
-                  tabIndex={0}
-                  onClick={handleReturnToCall}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      handleReturnToCall()
-                    }
-                  }}
-                  title={`Return to ${callTitleLabel}`}
+                  className={`ag-call-mini-pip ${activeSpeaker ? 'is-speaking' : ''} ${
+                    isAnyRecording ? 'is-recording' : ''
+                  } ${miniPipResize.resizing ? 'is-resizing' : ''}`}
+                  data-floating-context={floatingContext}
+                  role="region"
+                  aria-label={`Active video call: ${callTitleLabel}`}
                 >
-                  <DmVideoFeed
-                    stream={pipVideoParticipant.stream}
-                    pubkey={pipVideoParticipant.pubkey}
-                    mirrored={pipVideoParticipant.isSelf && !pipVideoParticipant.screenSharing}
-                    contain={pipVideoParticipant.screenSharing}
-                    screenVideo={pipScreenVideo}
-                    contentFilter={pipScreenVideo ? contentFilter : undefined}
-                    className="ag-call-mini-pip-video"
-                  />
-                  <span className="ag-call-mini-pip-badge mono">
-                    <span className={`ag-call-mini-dot ${dotToneClass}`} aria-hidden="true" />
-                    <span className="truncate">
-                      {isAnyRecording
-                        ? 'REC'
-                        : pipVideoParticipant.isSelf
-                          ? 'YOU'
-                          : pipVideoParticipant.displayHandle}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="ag-call-mini-pip-collapse"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onPlaySound?.('click')
-                      setPipCollapsed(true)
+                  <PipResizeHandles onStartResize={miniPipResize.startCornerResize} />
+                  <div
+                    className="ag-call-mini-pip-stage"
+                    role="button"
+                    tabIndex={0}
+                    {...miniPipResize.pinchProps}
+                    onClick={() => {
+                      if (miniPipResize.shouldSuppressClick()) return
+                      handleReturnToCall()
                     }}
-                    title="Collapse to audio pill"
-                    aria-label="Collapse video preview to audio pill"
-                  >
-                    <Minimize2 size={12} />
-                  </button>
-                </div>
-
-                <div className="ag-call-mini-pip-bar">
-                  <button
-                    type="button"
-                    className="ag-call-mini-pip-info"
-                    onClick={handleReturnToCall}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        handleReturnToCall()
+                      }
+                    }}
                     title={`Return to ${callTitleLabel}`}
                   >
-                    <span className="ag-call-mini-title truncate">{callTitleLabel}</span>
-                    <span className="ag-call-mini-meta mono">
-                      {statusText} · {count}/{activeCall.maxParticipants}
+                    <DmVideoFeed
+                      stream={pipVideoParticipant.stream}
+                      pubkey={pipVideoParticipant.pubkey}
+                      mirrored={pipVideoParticipant.isSelf && !pipVideoParticipant.screenSharing}
+                      contain={pipVideoParticipant.screenSharing}
+                      screenVideo={pipScreenVideo}
+                      contentFilter={pipScreenVideo ? contentFilter : undefined}
+                      className="ag-call-mini-pip-video"
+                    />
+                    <span className="ag-call-mini-pip-badge mono">
+                      <span className={`ag-call-mini-dot ${dotToneClass}`} aria-hidden="true" />
+                      <span className="truncate">
+                        {isAnyRecording
+                          ? 'REC'
+                          : pipVideoParticipant.isSelf
+                            ? 'YOU'
+                            : pipVideoParticipant.displayHandle}
+                      </span>
                     </span>
-                  </button>
-                  <div className="ag-call-mini-actions">
                     <button
                       type="button"
-                      className={`ag-call-mini-btn sm ${activeCall.localMuted ? 'is-muted' : ''}`}
-                      onClick={handleToggleMute}
-                      title={activeCall.localMuted ? 'Unmute mic' : 'Mute mic'}
-                      aria-label={activeCall.localMuted ? 'Unmute mic' : 'Mute mic'}
-                      aria-pressed={activeCall.localMuted}
-                    >
-                      {activeCall.localMuted ? <MicOff size={13} /> : <Mic size={13} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="ag-call-mini-btn sm"
-                      onClick={() => {
+                      className="ag-call-mini-pip-collapse"
+                      onClick={(e) => {
+                        e.stopPropagation()
                         onPlaySound?.('click')
-                        onToggleExpand()
+                        setPipCollapsed(true)
                       }}
-                      title="Expand call stage"
-                      aria-label="Expand call stage"
+                      title="Collapse to audio pill"
+                      aria-label="Collapse video preview to audio pill"
                     >
-                      <Maximize2 size={13} />
+                      <Minimize2 size={12} />
                     </button>
+                  </div>
+
+                  <div className="ag-call-mini-pip-bar">
                     <button
                       type="button"
-                      className="ag-call-mini-btn sm hangup"
-                      onClick={handleLeave}
-                      title={isGroupCall ? 'Leave call' : 'Hang up'}
-                      aria-label={isGroupCall ? 'Leave call' : 'Hang up call'}
+                      className="ag-call-mini-pip-info"
+                      onClick={handleReturnToCall}
+                      title={`Return to ${callTitleLabel}`}
                     >
-                      <PhoneOff size={13} />
+                      <span className="ag-call-mini-title truncate">{callTitleLabel}</span>
+                      <span className="ag-call-mini-meta mono">
+                        {statusText} · {count}/{activeCall.maxParticipants}
+                      </span>
                     </button>
+                    <div className="ag-call-mini-actions">
+                      <button
+                        type="button"
+                        className={`ag-call-mini-btn sm ${activeCall.localMuted ? 'is-muted' : ''}`}
+                        onClick={handleToggleMute}
+                        title={activeCall.localMuted ? 'Unmute mic' : 'Mute mic'}
+                        aria-label={activeCall.localMuted ? 'Unmute mic' : 'Mute mic'}
+                        aria-pressed={activeCall.localMuted}
+                      >
+                        {activeCall.localMuted ? <MicOff size={13} /> : <Mic size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-call-mini-btn sm"
+                        onClick={() => {
+                          onPlaySound?.('click')
+                          onToggleExpand()
+                        }}
+                        title="Expand call stage"
+                        aria-label="Expand call stage"
+                      >
+                        <Maximize2 size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-call-mini-btn sm hangup"
+                        onClick={handleLeave}
+                        title={isGroupCall ? 'Leave call' : 'Hang up'}
+                        aria-label={isGroupCall ? 'Leave call' : 'Hang up call'}
+                      >
+                        <PhoneOff size={13} />
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>,

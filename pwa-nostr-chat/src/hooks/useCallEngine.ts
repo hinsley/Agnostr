@@ -34,7 +34,7 @@ import {
   getGeoCallRoomId,
   getGeoCallRoomTag,
   getRelaysForServerCall,
-  getServerCallRoomTag,
+  getServerCallRoomTags,
   KIND_CALL_SIGNAL,
   MAX_SIGNAL_AGE_SEC,
   parseDirectCallSignalEvent,
@@ -47,6 +47,7 @@ import {
   type RoomCallSignalPayload,
 } from '../lib/callSignaling.ts'
 import { normalizeGeohash } from '../lib/geohash.ts'
+import { isBlockedRelayUrl } from '../lib/geoRelays.ts'
 import {
   formatDisplayHandle,
   type IdentityManager,
@@ -224,7 +225,8 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
   const outgoingRingPokeTimerRef = useRef<number | null>(null)
   const incomingRingTimerRef = useRef<number | null>(null)
   const roomHeartbeatTimerRef = useRef<number | null>(null)
-  const lastRoomPongRef = useRef<number>(0)
+  const roomJoinRetryTimerRef = useRef<number | null>(null)
+  const lastRoomPongByPeerRef = useRef<Map<string, number>>(new Map())
   const lastGeoRoomPongRef = useRef<number>(0)
 
   const masterPubkey = useMemo(() => {
@@ -242,11 +244,14 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
   const callSignalingRelays = useMemo(() => {
     const set = new Set<string>(CALL_SIGNALING_RELAYS)
     for (const s of servers) {
-      for (const r of s.relays) {
-        if (r.startsWith('wss://')) set.add(r)
+      for (const raw of s.relays) {
+        const clean = raw.trim()
+        if (clean.startsWith('wss://') && !isBlockedRelayUrl(clean)) {
+          set.add(clean)
+        }
       }
     }
-    return Array.from(set)
+    return Array.from(set).slice(0, 12)
   }, [servers])
 
   const syncActiveCallFromMesh = useCallback(() => {
@@ -441,6 +446,10 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       window.clearInterval(roomHeartbeatTimerRef.current)
       roomHeartbeatTimerRef.current = null
     }
+    if (roomJoinRetryTimerRef.current !== null) {
+      window.clearTimeout(roomJoinRetryTimerRef.current)
+      roomJoinRetryTimerRef.current = null
+    }
   }, [])
 
   const publishDirectSignalWithMaterial = useCallback(
@@ -488,10 +497,11 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
     ): Promise<void> => {
       const currentPool = poolRef.current
       if (!currentPool) return
+      const liveServer = serversRef.current.find((s) => s.id === server.id) ?? server
       try {
-        const template = await buildRoomCallSignalTemplate({ server, roomId, payload })
+        const template = await buildRoomCallSignalTemplate({ server: liveServer, roomId, payload })
         const signed = await identityManager.signEvent(template)
-        await currentPool.publish(getRelaysForServerCall(server), signed, 2_000)
+        await currentPool.publish(getRelaysForServerCall(liveServer), signed, 2_000)
       } catch {
         // Ignore transient publish failure
       }
@@ -1530,15 +1540,16 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       }
       syncActiveCallFromMesh()
 
-      // Broadcast initial room-join + start 12s heartbeat
+      // Broadcast initial room-join + fast +1.5s follow-up + 6s heartbeat using live ServerSummary
       const sendPresence = (action: 'room-join' | 'room-ping') => {
         const m = meshRef.current
         if (!m || activeCallRef.current?.serverId !== server.id) return
+        const liveServer = serversRef.current.find((s) => s.id === server.id) ?? server
         const nick = identityManager.getNickname()
         const hasVid = m.getLocalCameraOn() || m.getLocalScreenSharing()
         const isRec = m.getLocalRecording()
         upsertRosterMember({
-          serverId: server.id,
+          serverId: liveServer.id,
           roomId,
           pubkey: selfPk,
           nickname: nick,
@@ -1548,10 +1559,10 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
           isRecording: isRec,
           lastSeenAt: Date.now(),
         })
-        void publishRoomSignal(server, roomId, {
+        void publishRoomSignal(liveServer, roomId, {
           v: 1,
           action,
-          serverId: server.id,
+          serverId: liveServer.id,
           roomId,
           nickname: nick,
           media: hasVid ? 'video' : 'audio',
@@ -1564,6 +1575,13 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       }
 
       sendPresence('room-join')
+      if (roomJoinRetryTimerRef.current !== null) {
+        window.clearTimeout(roomJoinRetryTimerRef.current)
+      }
+      roomJoinRetryTimerRef.current = window.setTimeout(() => {
+        roomJoinRetryTimerRef.current = null
+        sendPresence('room-join')
+      }, 1_500)
       roomHeartbeatTimerRef.current = window.setInterval(() => {
         sendPresence('room-ping')
       }, ROOM_HEARTBEAT_INTERVAL_MS)
@@ -2160,30 +2178,45 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
   const serverRoomTagsKey = useMemo(
     () =>
       servers
-        .map((s) => `${s.id}:${s.encrypted ? '1' : '0'}:${getServerCallRoomTag(s, DEFAULT_SERVER_VOICE_ROOM_ID)}`)
+        .map((s) => {
+          const tags = getServerCallRoomTags(s, DEFAULT_SERVER_VOICE_ROOM_ID).join(',')
+          const relays = getRelaysForServerCall(s).join(',')
+          return `${s.id}:${s.encrypted ? '1' : '0'}:${s.v2Epoch ?? 0}:${tags}:${relays}`
+        })
         .sort()
         .join('|'),
     [servers]
   )
 
   useEffect(() => {
-    if (!pool || servers.length === 0) return
+    if (!pool || !serverRoomTagsKey) return
+    const currentServers = serversRef.current
+    if (currentServers.length === 0) return
 
-    const tagToServer = new Map<string, ServerSummary>()
-    const roomTags: string[] = []
-    for (const srv of servers) {
-      const tag = getServerCallRoomTag(srv, DEFAULT_SERVER_VOICE_ROOM_ID)
-      tagToServer.set(tag, srv)
-      roomTags.push(tag)
+    const tagToServerId = new Map<string, string>()
+    const roomTagSet = new Set<string>()
+    const subRelaySet = new Set<string>(callSignalingRelays)
+    for (const srv of currentServers) {
+      const tags = getServerCallRoomTags(srv, DEFAULT_SERVER_VOICE_ROOM_ID)
+      for (const tag of tags) {
+        tagToServerId.set(tag, srv.id)
+        roomTagSet.add(tag)
+      }
+      for (const relay of getRelaysForServerCall(srv)) {
+        subRelaySet.add(relay)
+      }
     }
-    if (roomTags.length === 0) return
+    const roomTags = Array.from(roomTagSet)
+    const subRelays = Array.from(subRelaySet).slice(0, 12)
+    if (roomTags.length === 0 || subRelays.length === 0) return
 
+    pool.ensureRelaysAlive(subRelays)
     const subId = `call-rooms:${roomTags.length}`
     const since = Math.floor(Date.now() / 1000) - 35
 
     const unsub = pool.subscribe(
       subId,
-      callSignalingRelays,
+      subRelays,
       [
         {
           kinds: [KIND_CALL_SIGNAL],
@@ -2207,19 +2240,20 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
           if (Math.abs(Math.floor(Date.now() / 1000) - event.created_at) > MAX_SIGNAL_AGE_SEC) return
           if (!verifyEventCached(event)) return
 
-          // Match incoming event's `#t` tag to the corresponding joined server
-          let matchedServer: ServerSummary | null = null
+          // Match incoming event's `#t` tag to the corresponding joined server and read live ServerSummary
+          let matchedServerId: string | null = null
           for (const tag of event.tags) {
             if (tag[0] === 't' && tag[1]) {
-              const found = tagToServer.get(tag[1])
-              if (found) {
-                matchedServer = found
+              const foundId = tagToServerId.get(tag[1])
+              if (foundId) {
+                matchedServerId = foundId
                 break
               }
             }
           }
-          if (!matchedServer) return
-          const srv = matchedServer
+          if (!matchedServerId) return
+          const srv = serversRef.current.find((s) => s.id === matchedServerId)
+          if (!srv) return
           if (srv.bannedPubkeys.some((p) => p.toLowerCase() === sender)) return
 
           void (async () => {
@@ -2299,24 +2333,32 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
                 // Always sync so newly arrived/updated untrusted peers render as shielded tiles immediately
                 syncActiveCallFromMesh()
 
-                // Immediately echo a throttled room-ping on room-join so newcomers see us fast (presence only, zero WebRTC)
-                if (payload.action === 'room-join' && Date.now() - lastRoomPongRef.current > 1500) {
-                  lastRoomPongRef.current = Date.now()
-                  const myNick = identityManager.getNickname()
-                  const hasVid = mesh.getLocalCameraOn() || mesh.getLocalScreenSharing()
-                  void publishRoomSignal(srv, roomId, {
-                    v: 1,
-                    action: 'room-ping',
-                    serverId: srv.id,
-                    roomId,
-                    nickname: myNick,
-                    media: hasVid ? 'video' : 'audio',
-                    audioMuted: mesh.getLocalMuted(),
-                    videoEnabled: mesh.getLocalCameraOn(),
-                    screenSharing: mesh.getLocalScreenSharing(),
-                    recording: mesh.getLocalRecording(),
-                    ts: Date.now(),
-                  })
+                // Immediately echo a per-peer throttled room-ping on room-join so simultaneous newcomers each see us fast
+                if (payload.action === 'room-join') {
+                  const nowMs = Date.now()
+                  const lastPongForPeer = lastRoomPongByPeerRef.current.get(roomPeerKey) ?? 0
+                  if (nowMs - lastPongForPeer > 1_200) {
+                    lastRoomPongByPeerRef.current.set(roomPeerKey, nowMs)
+                    if (lastRoomPongByPeerRef.current.size > 120) {
+                      const oldest = lastRoomPongByPeerRef.current.keys().next().value
+                      if (oldest) lastRoomPongByPeerRef.current.delete(oldest)
+                    }
+                    const myNick = identityManager.getNickname()
+                    const hasVid = mesh.getLocalCameraOn() || mesh.getLocalScreenSharing()
+                    void publishRoomSignal(srv, roomId, {
+                      v: 1,
+                      action: 'room-ping',
+                      serverId: srv.id,
+                      roomId,
+                      nickname: myNick,
+                      media: hasVid ? 'video' : 'audio',
+                      audioMuted: mesh.getLocalMuted(),
+                      videoEnabled: mesh.getLocalCameraOn(),
+                      screenSharing: mesh.getLocalScreenSharing(),
+                      recording: mesh.getLocalRecording(),
+                      ts: nowMs,
+                    })
+                  }
                 }
               }
               return

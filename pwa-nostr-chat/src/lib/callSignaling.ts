@@ -3,6 +3,7 @@ import { nip44, type Event as NostrEvent, type EventTemplate } from 'nostr-tools
 import type { CallMediaType } from '../types/calls.ts'
 import type { ServerSummary } from '../types/servers.ts'
 import { normalizeGeohash } from './geohash.ts'
+import { isBlockedRelayUrl } from './geoRelays.ts'
 import { bytesToHex, type SigningKeyMaterial } from './identity.ts'
 import {
   getTopicSlug,
@@ -25,8 +26,8 @@ export const TOPIC_CALL_TAG_PREFIX = 'agnostr-call-topic-'
 /** Prefix for AES-256-GCM encrypted signaling payloads inside E2EE Private Servers */
 export const E2EE_CALL_PAYLOAD_PREFIX = 'agnostr-call-e2ee-v1:'
 
-/** Room presence heartbeat interval (12s) and expiry TTL (30s) */
-export const ROOM_HEARTBEAT_INTERVAL_MS = 12_000
+/** Room presence heartbeat interval (6s) and expiry TTL (30s) */
+export const ROOM_HEARTBEAT_INTERVAL_MS = 6_000
 export const ROOM_PEER_TTL_MS = 30_000
 
 /** Max age for accepting ephemeral call signals (60s skew tolerance) */
@@ -37,12 +38,24 @@ export const MAX_SIGNAL_AGE_SEC = 60
  * without web-of-trust burst rejection for auto-generated keys.
  */
 export const CALL_SIGNALING_RELAYS: readonly string[] = [
-  'wss://offchain.pub',
-  'wss://nos.lol',
-  'wss://nostr.mom',
+  'wss://strfry.bonsai.com',
   'wss://relay.fundstr.me',
+  'wss://nostr-relay.zimage.com',
   'wss://relay.angor.io',
+  'wss://cdn.satellite.earth',
+  'wss://staging.yabu.me',
 ]
+
+/** Server key material subset supporting E2EE v2 epochs (`v2EpochSecretB64`/`v2State.epochHistory`) and legacy v1 (`encryptionKeyB64`). */
+export type CallServerCryptoInfo = Pick<
+  ServerSummary,
+  'id' | 'encrypted' | 'encryptionKeyB64' | 'protocolVersion' | 'v2Epoch' | 'v2EpochSecretB64'
+> & {
+  v2State?: {
+    epoch?: number
+    epochHistory?: ReadonlyArray<{ epoch: number; secretB64: string }>
+  }
+}
 
 export type DirectCallAction =
   | 'call-invite'
@@ -159,24 +172,98 @@ export function generateCallId(): string {
 }
 
 /**
- * Computes the `#t` signaling tag for a server's Voice & Video call room.
- * - E2EE Private Server: domain-separated blinded SHA-256 tag so relays cannot see serverId/roomId.
+ * Returns candidate 32-byte AES-256-GCM group keys ordered newest-first:
+ * 1. Current E2EE v2 epoch secret (`v2EpochSecretB64`)
+ * 2. Prior E2EE v2 epoch secrets (`v2State.epochHistory`, descending by `epoch`)
+ * 3. Legacy v1 group key (`encryptionKeyB64`)
+ */
+export function getCandidateServerCallKeysB64(server: CallServerCryptoInfo): string[] {
+  const keys: string[] = []
+  const seenHex = new Set<string>()
+  const pushKey = (raw?: string | null) => {
+    if (typeof raw !== 'string') return
+    const clean = raw.trim()
+    if (!clean) return
+    const bytes = base64UrlDecode(clean)
+    if (!bytes || bytes.length !== 32) return
+    const hex = bytesToHex(bytes)
+    if (seenHex.has(hex)) return
+    seenHex.add(hex)
+    keys.push(clean)
+  }
+
+  pushKey(server.v2EpochSecretB64)
+  if (server.v2State?.epochHistory && server.v2State.epochHistory.length > 0) {
+    const sorted = [...server.v2State.epochHistory].sort((a, b) => b.epoch - a.epoch)
+    for (const entry of sorted) {
+      pushKey(entry?.secretB64)
+    }
+  }
+  pushKey(server.encryptionKeyB64)
+  return keys
+}
+
+/**
+ * Resolves the primary (current) 32-byte group key for encrypting & tagging room call signals.
+ */
+export function resolveServerCallKeyB64(server: CallServerCryptoInfo): string | null {
+  return getCandidateServerCallKeysB64(server)[0] ?? null
+}
+
+function computeBlindedServerCallTag(
+  serverId: string,
+  cleanRoom: string,
+  keyB64: string
+): string | null {
+  const keyBytes = base64UrlDecode(keyB64)
+  if (!keyBytes || keyBytes.length !== 32) return null
+  const keyHex = bytesToHex(keyBytes)
+  const digest = sha256(utf8Encoder.encode(`agnostr-call:${keyHex}:${serverId}:${cleanRoom}`))
+  return `agnostr-call-e2ee:${bytesToHex(digest).slice(0, 24)}`
+}
+
+/**
+ * Computes the primary `#t` signaling tag for a server's Voice & Video call room.
+ * - E2EE Private Server (v2 or v1): domain-separated blinded SHA-256 tag so relays cannot see serverId/roomId.
  * - Public / NIP-29 Server: `agnostr-call:<serverId>:<roomId>`.
  */
 export function getServerCallRoomTag(
-  server: Pick<ServerSummary, 'id' | 'encrypted' | 'encryptionKeyB64'>,
+  server: CallServerCryptoInfo,
   roomId: string
 ): string {
   const cleanRoom = roomId.trim().toLowerCase() || 'lounge'
-  if (server.encrypted && server.encryptionKeyB64) {
-    const keyBytes = base64UrlDecode(server.encryptionKeyB64)
-    if (keyBytes && keyBytes.length === 32) {
-      const keyHex = bytesToHex(keyBytes)
-      const digest = sha256(utf8Encoder.encode(`agnostr-call:${keyHex}:${server.id}:${cleanRoom}`))
-      return `agnostr-call-e2ee:${bytesToHex(digest).slice(0, 24)}`
-    }
+  if (server.encrypted) {
+    const keyB64 = resolveServerCallKeyB64(server)
+    if (!keyB64) return ''
+    return computeBlindedServerCallTag(server.id, cleanRoom, keyB64) ?? ''
   }
   return `agnostr-call:${server.id}:${cleanRoom}`
+}
+
+/**
+ * Returns all active `#t` signaling tags for a server's call room.
+ * For E2EE v2 groups, includes the current epoch plus up to 2 recent prior epochs
+ * so peers straddling an epoch rotation still discover and connect seamlessly.
+ */
+export function getServerCallRoomTags(
+  server: CallServerCryptoInfo,
+  roomId: string
+): string[] {
+  const cleanRoom = roomId.trim().toLowerCase() || 'lounge'
+  if (!server.encrypted) {
+    return [`agnostr-call:${server.id}:${cleanRoom}`]
+  }
+  const keys = getCandidateServerCallKeysB64(server).slice(0, 3)
+  const tags: string[] = []
+  const seen = new Set<string>()
+  for (const keyB64 of keys) {
+    const tag = computeBlindedServerCallTag(server.id, cleanRoom, keyB64)
+    if (tag && !seen.has(tag)) {
+      seen.add(tag)
+      tags.push(tag)
+    }
+  }
+  return tags
 }
 
 export function getGeoCallRoomId(geohash: string): string {
@@ -194,16 +281,20 @@ export function getGeoCallRoomTag(geohash: string): string {
 }
 
 /**
- * Resolves the best relay list for signaling a given server's voice/video room.
+ * Resolves the best relay list for signaling a given server's voice/video room,
+ * prioritizing live-verified `CALL_SIGNALING_RELAYS` and stripping blocked relay hosts.
  */
 export function getRelaysForServerCall(server?: Pick<ServerSummary, 'relays' | 'relayUrl'> | null): string[] {
   const set = new Set<string>(CALL_SIGNALING_RELAYS)
   if (server?.relays) {
-    for (const r of server.relays) {
-      if (r.startsWith('wss://')) set.add(r)
+    for (const raw of server.relays) {
+      const clean = raw.trim()
+      if (clean.startsWith('wss://') && !isBlockedRelayUrl(clean)) {
+        set.add(clean)
+      }
     }
   }
-  return Array.from(set).slice(0, 6)
+  return Array.from(set).slice(0, 8)
 }
 
 /**
@@ -489,14 +580,18 @@ export async function parseDirectCallSignalEvent(
  * (AES-256-GCM + blinded tag for E2EE Private servers; plaintext JSON + room tag for Public/NIP-29 presence).
  */
 export async function buildRoomCallSignalTemplate(opts: {
-  server: Pick<ServerSummary, 'id' | 'encrypted' | 'encryptionKeyB64'>
+  server: CallServerCryptoInfo
   roomId: string
   payload: RoomCallSignalPayload
 }): Promise<EventTemplate> {
   const roomTag = getServerCallRoomTag(opts.server, opts.roomId)
   let content: string
-  if (opts.server.encrypted && opts.server.encryptionKeyB64) {
-    content = await encryptE2eeRoomSignal(opts.server.encryptionKeyB64, opts.payload)
+  if (opts.server.encrypted) {
+    const keyB64 = resolveServerCallKeyB64(opts.server)
+    if (!keyB64 || !roomTag) {
+      throw new Error('Missing valid 256-bit E2EE group key for encrypted call signaling.')
+    }
+    content = await encryptE2eeRoomSignal(keyB64, opts.payload)
   } else {
     content = JSON.stringify(opts.payload)
   }
@@ -510,20 +605,26 @@ export async function buildRoomCallSignalTemplate(opts: {
 
 /**
  * Parses (and decrypts when E2EE) an incoming kind:25050 server room signal event.
+ * Tries current E2EE v2 epoch key first, then prior epochHistory keys newest-first, then legacy v1 key.
  */
 export async function parseRoomCallSignalEvent(
   event: NostrEvent,
-  server: Pick<ServerSummary, 'id' | 'encrypted' | 'encryptionKeyB64'>
+  server: CallServerCryptoInfo
 ): Promise<RoomCallSignalPayload | null> {
   if (event.kind !== KIND_CALL_SIGNAL) return null
   const nowSec = Math.floor(Date.now() / 1000)
   if (Math.abs(nowSec - event.created_at) > MAX_SIGNAL_AGE_SEC) return null
 
   if (server.encrypted) {
-    if (!server.encryptionKeyB64) return null
-    const decrypted = await decryptE2eeRoomSignal(server.encryptionKeyB64, event.content)
-    if (!decrypted || decrypted.serverId !== server.id) return null
-    return decrypted
+    const keys = getCandidateServerCallKeysB64(server)
+    if (keys.length === 0) return null
+    for (const keyB64 of keys) {
+      const decrypted = await decryptE2eeRoomSignal(keyB64, event.content)
+      if (decrypted && decrypted.serverId === server.id) {
+        return decrypted
+      }
+    }
+    return null
   }
 
   try {

@@ -138,6 +138,7 @@ interface RemotePeerEntry {
   renegotiateQueued: boolean
   videoSender: RTCRtpSender | null
   audioSender: RTCRtpSender | null
+  remoteTrackCleanups: Map<string, () => void>
 }
 
 function normalizeIceState(state: RTCIceConnectionState): PeerIceConnectionState {
@@ -200,6 +201,9 @@ export class WebRtcMesh {
   private localRecording = false
   private mutedBeforeDeafen = false
   private cameraBeforeScreen = false
+  private localCameraFacingMode: 'user' | 'environment' = 'user'
+  private stoppingScreenSharePromise: Promise<void> | null = null
+  private videoTransitionSeq = 0
   private localSpeaking = false
   private localAudioLevel = 0
   private localLastSpokeAt = 0
@@ -423,7 +427,7 @@ export class WebRtcMesh {
             width: { ideal: profile.width },
             height: { ideal: profile.height },
             frameRate: { ideal: profile.frameRate },
-            facingMode: 'user',
+            facingMode: this.localCameraFacingMode,
           },
         })
         videoOk = stream.getVideoTracks().length > 0
@@ -460,7 +464,12 @@ export class WebRtcMesh {
     }
 
     this.localAudioTrack = stream.getAudioTracks()[0] ?? null
-    this.localCameraTrack = stream.getVideoTracks()[0] ?? null
+    const initialCam = stream.getVideoTracks()[0] ?? null
+    if (initialCam) {
+      this.attachCameraTrack(initialCam)
+    } else {
+      this.releaseLocalCameraTrack()
+    }
     this.rebuildLocalStream()
     this.startMonitors()
     this.emitState()
@@ -539,6 +548,7 @@ export class WebRtcMesh {
       renegotiateQueued: false,
       videoSender: null,
       audioSender: null,
+      remoteTrackCleanups: new Map(),
     }
 
     // Attach current local audio & active video track (screen or camera)
@@ -583,36 +593,77 @@ export class WebRtcMesh {
           (track.kind === 'video' && existingTrack.kind === 'video') ||
           (track.kind === 'audio' && existingTrack.kind === 'audio')
         ) {
+          const cleanupPrev = entry.remoteTrackCleanups.get(existingTrack.id)
+          if (cleanupPrev) {
+            cleanupPrev()
+            entry.remoteTrackCleanups.delete(existingTrack.id)
+          }
           entry.remoteStream.removeTrack(existingTrack)
         }
       }
       entry.remoteStream.addTrack(track)
 
+      const prevCleanup = entry.remoteTrackCleanups.get(track.id)
+      if (prevCleanup) {
+        prevCleanup()
+        entry.remoteTrackCleanups.delete(track.id)
+      }
+
       if (track.kind === 'video') {
         entry.videoEnabled = true
-        track.onended = () => {
+        const onEnded = () => {
+          const cleanup = entry.remoteTrackCleanups.get(track.id)
+          if (cleanup) {
+            cleanup()
+            entry.remoteTrackCleanups.delete(track.id)
+          }
           entry.remoteStream.removeTrack(track)
           entry.videoEnabled = entry.remoteStream
             .getVideoTracks()
             .some((t) => t.readyState === 'live' && t.enabled)
           this.emitState()
         }
-        track.onmute = () => {
+        const onMute = () => {
+          if (this.disposed) return
           this.emitState()
         }
-        track.onunmute = () => {
+        const onUnmute = () => {
+          if (this.disposed) return
+          if (track.readyState === 'live' && !entry.remoteStream.getTracks().includes(track)) {
+            entry.remoteStream.addTrack(track)
+          }
           entry.videoEnabled = true
           this.emitState()
         }
+        track.addEventListener('ended', onEnded)
+        track.addEventListener('mute', onMute)
+        track.addEventListener('unmute', onUnmute)
+        entry.remoteTrackCleanups.set(track.id, () => {
+          track.removeEventListener('ended', onEnded)
+          track.removeEventListener('mute', onMute)
+          track.removeEventListener('unmute', onUnmute)
+        })
       } else if (track.kind === 'audio') {
-        track.onended = () => {
+        const onEnded = () => {
+          const cleanup = entry.remoteTrackCleanups.get(track.id)
+          if (cleanup) {
+            cleanup()
+            entry.remoteTrackCleanups.delete(track.id)
+          }
           entry.remoteStream.removeTrack(track)
           this.emitState()
         }
-        track.onunmute = () => {
+        const onUnmute = () => {
+          if (this.disposed) return
           this.attachVadStream(pk, entry.remoteStream)
           this.emitState()
         }
+        track.addEventListener('ended', onEnded)
+        track.addEventListener('unmute', onUnmute)
+        entry.remoteTrackCleanups.set(track.id, () => {
+          track.removeEventListener('ended', onEnded)
+          track.removeEventListener('unmute', onUnmute)
+        })
         this.attachVadStream(pk, entry.remoteStream)
       }
       this.emitState()
@@ -670,6 +721,10 @@ export class WebRtcMesh {
       window.clearTimeout(entry.renegotiateTimer)
       entry.renegotiateTimer = null
     }
+    for (const cleanup of entry.remoteTrackCleanups.values()) {
+      cleanup()
+    }
+    entry.remoteTrackCleanups.clear()
     this.detachVadChannel(pk)
     try {
       entry.pc.onicecandidate = null
@@ -927,17 +982,21 @@ export class WebRtcMesh {
 
     // Turn camera OFF
     if (this.localCameraTrack && this.localCameraTrack.readyState === 'live') {
-      this.localCameraTrack.stop()
-      this.localCameraTrack = null
+      this.videoTransitionSeq += 1
       this.cameraBeforeScreen = false
+      this.releaseLocalCameraTrack()
       this.rebuildLocalStream()
       await this.syncOutgoingVideoTrack(this.getActiveLocalVideoTrack())
+      await this.applyAdaptiveVideoScaling()
       this.broadcastLocalMediaState()
       this.emitState()
       return false
     }
 
-    // Turn camera ON (stop screen share first if active so user gets predictable camera feed)
+    // Turn camera ON (clear restore flag & stop screen share first so onended cannot race)
+    const seq = ++this.videoTransitionSeq
+    this.cameraBeforeScreen = false
+    const hadScreenShare = Boolean(this.localScreenTrack)
     if (this.localScreenTrack) {
       this.localScreenTrack.onended = null
       this.localScreenTrack.stop()
@@ -945,6 +1004,13 @@ export class WebRtcMesh {
     }
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      if (hadScreenShare) {
+        this.rebuildLocalStream()
+        await this.syncOutgoingVideoTrack(null)
+        await this.applyAdaptiveVideoScaling()
+        this.broadcastLocalMediaState()
+        this.emitState()
+      }
       this.callbacks.onNotice?.('error', 'Camera unavailable', 'Browser does not support camera capture.')
       return false
     }
@@ -956,17 +1022,26 @@ export class WebRtcMesh {
           width: { ideal: profile.width },
           height: { ideal: profile.height },
           frameRate: { ideal: profile.frameRate },
-          facingMode: 'user',
+          facingMode: this.localCameraFacingMode,
         },
         audio: false,
       })
       const track = camStream.getVideoTracks()[0]
-      if (!track) return false
-      if (this.disposed) {
+      if (!track) {
+        if (hadScreenShare) {
+          this.rebuildLocalStream()
+          await this.syncOutgoingVideoTrack(null)
+          await this.applyAdaptiveVideoScaling()
+          this.broadcastLocalMediaState()
+          this.emitState()
+        }
+        return false
+      }
+      if (this.disposed || this.videoTransitionSeq !== seq || this.getLocalScreenSharing()) {
         track.stop()
         return false
       }
-      this.localCameraTrack = track
+      this.attachCameraTrack(track)
       this.rebuildLocalStream()
       await this.syncOutgoingVideoTrack(track)
       await this.applyAdaptiveVideoScaling()
@@ -974,6 +1049,13 @@ export class WebRtcMesh {
       this.emitState()
       return true
     } catch (err) {
+      if (hadScreenShare && !this.disposed && this.videoTransitionSeq === seq) {
+        this.rebuildLocalStream()
+        await this.syncOutgoingVideoTrack(null)
+        await this.applyAdaptiveVideoScaling()
+        this.broadcastLocalMediaState()
+        this.emitState()
+      }
       this.callbacks.onNotice?.('error', 'Camera permission denied', friendlyMediaError(err))
       return false
     }
@@ -1003,7 +1085,19 @@ export class WebRtcMesh {
         screenTrack.stop()
         return false
       }
+
+      this.videoTransitionSeq += 1
       this.cameraBeforeScreen = this.getLocalCameraOn()
+      // Cleanly stop & release the camera track so Camera visibly turns OFF and never sits detached/starved
+      this.releaseLocalCameraTrack()
+
+      try {
+        if ('contentHint' in screenTrack) {
+          screenTrack.contentHint = 'detail'
+        }
+      } catch {
+        // Ignore unsupported contentHint
+      }
       this.localScreenTrack = screenTrack
       screenTrack.onended = () => {
         void this.stopScreenShareInternal()
@@ -1101,6 +1195,10 @@ export class WebRtcMesh {
         window.clearTimeout(entry.renegotiateTimer)
         entry.renegotiateTimer = null
       }
+      for (const cleanup of entry.remoteTrackCleanups.values()) {
+        cleanup()
+      }
+      entry.remoteTrackCleanups.clear()
       try {
         entry.pc.onicecandidate = null
         entry.pc.ontrack = null
@@ -1121,15 +1219,50 @@ export class WebRtcMesh {
       this.localScreenTrack.stop()
       this.localScreenTrack = null
     }
-    if (this.localCameraTrack) {
-      this.localCameraTrack.stop()
-      this.localCameraTrack = null
-    }
+    this.releaseLocalCameraTrack()
     if (this.localAudioTrack) {
       this.localAudioTrack.stop()
       this.localAudioTrack = null
     }
     this.localStream = null
+  }
+
+  private attachCameraTrack(track: MediaStreamTrack): void {
+    this.releaseLocalCameraTrack()
+    try {
+      const facing = track.getSettings?.().facingMode
+      if (facing === 'user' || facing === 'environment') {
+        this.localCameraFacingMode = facing
+      }
+      if ('contentHint' in track) {
+        track.contentHint = 'motion'
+      }
+    } catch {
+      // Ignore unsupported settings/contentHint
+    }
+    this.localCameraTrack = track
+    track.onended = () => {
+      if (this.disposed || this.localCameraTrack !== track) return
+      this.localCameraTrack = null
+      this.rebuildLocalStream()
+      void this.syncOutgoingVideoTrack(this.getActiveLocalVideoTrack()).then(() =>
+        this.applyAdaptiveVideoScaling()
+      )
+      this.broadcastLocalMediaState()
+      this.emitState()
+    }
+  }
+
+  private releaseLocalCameraTrack(): void {
+    if (!this.localCameraTrack) return
+    const prev = this.localCameraTrack
+    this.localCameraTrack = null
+    prev.onended = null
+    try {
+      prev.stop()
+    } catch {
+      // Ignore stop error
+    }
   }
 
   private getActiveLocalVideoTrack(): MediaStreamTrack | null {
@@ -1158,22 +1291,75 @@ export class WebRtcMesh {
     }
   }
 
-  private async stopScreenShareInternal(): Promise<void> {
-    if (this.localScreenTrack) {
-      this.localScreenTrack.onended = null
-      this.localScreenTrack.stop()
-      this.localScreenTrack = null
+  private stopScreenShareInternal(): Promise<void> {
+    if (this.stoppingScreenSharePromise) {
+      return this.stoppingScreenSharePromise
     }
-    if (!this.cameraBeforeScreen && this.localCameraTrack) {
-      this.localCameraTrack.stop()
-      this.localCameraTrack = null
-    }
-    this.cameraBeforeScreen = false
-    this.rebuildLocalStream()
-    await this.syncOutgoingVideoTrack(this.getActiveLocalVideoTrack())
-    await this.applyAdaptiveVideoScaling()
-    this.broadcastLocalMediaState()
-    this.emitState()
+
+    const run = (async () => {
+      const seq = ++this.videoTransitionSeq
+      if (this.localScreenTrack) {
+        this.localScreenTrack.onended = null
+        try {
+          this.localScreenTrack.stop()
+        } catch {
+          // Ignore stop error
+        }
+        this.localScreenTrack = null
+      }
+
+      const shouldRestoreCamera = this.cameraBeforeScreen
+      this.cameraBeforeScreen = false
+
+      if (
+        shouldRestoreCamera &&
+        !this.disposed &&
+        typeof navigator !== 'undefined' &&
+        navigator.mediaDevices?.getUserMedia
+      ) {
+        try {
+          const profile = getAdaptiveVideoProfile(this.getParticipantCount())
+          const camStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              width: { ideal: profile.width },
+              height: { ideal: profile.height },
+              frameRate: { ideal: profile.frameRate },
+              facingMode: this.localCameraFacingMode,
+            },
+            audio: false,
+          })
+          const freshTrack = camStream.getVideoTracks()[0] ?? null
+          if (freshTrack) {
+            if (this.disposed || this.videoTransitionSeq !== seq || this.getLocalScreenSharing()) {
+              freshTrack.stop()
+              return
+            }
+            this.attachCameraTrack(freshTrack)
+            this.rebuildLocalStream()
+            await this.syncOutgoingVideoTrack(freshTrack)
+            await this.applyAdaptiveVideoScaling()
+            this.broadcastLocalMediaState()
+            this.emitState()
+            return
+          }
+        } catch {
+          // Fall through cleanly to video-off if camera cannot be re-acquired
+        }
+      }
+
+      if (this.disposed || this.videoTransitionSeq !== seq) return
+      this.releaseLocalCameraTrack()
+      this.rebuildLocalStream()
+      await this.syncOutgoingVideoTrack(null)
+      await this.applyAdaptiveVideoScaling()
+      this.broadcastLocalMediaState()
+      this.emitState()
+    })().finally(() => {
+      this.stoppingScreenSharePromise = null
+    })
+
+    this.stoppingScreenSharePromise = run
+    return run
   }
 
   private async syncOutgoingVideoTrack(nextTrack: MediaStreamTrack | null): Promise<void> {
@@ -1408,9 +1594,17 @@ export class WebRtcMesh {
   private async applyAdaptiveVideoScaling(): Promise<void> {
     if (this.disposed) return
     const profile = getAdaptiveVideoProfile(this.getParticipantCount())
+    const isScreen = this.getLocalScreenSharing()
 
-    // Scale local camera capture constraints (leave screen share crisp)
-    if (this.localCameraTrack && this.localCameraTrack.readyState === 'live' && !this.getLocalScreenSharing()) {
+    // Scale local camera capture constraints and keep contentHint accurate across camera <-> screen transitions
+    if (this.localCameraTrack && this.localCameraTrack.readyState === 'live' && !isScreen) {
+      try {
+        if ('contentHint' in this.localCameraTrack) {
+          this.localCameraTrack.contentHint = 'motion'
+        }
+      } catch {
+        // Ignore unsupported contentHint
+      }
       try {
         await this.localCameraTrack.applyConstraints({
           width: { ideal: profile.width },
@@ -1420,9 +1614,19 @@ export class WebRtcMesh {
       } catch {
         // Browser may not support dynamic constraint updates on all devices
       }
+    } else if (this.localScreenTrack && this.localScreenTrack.readyState === 'live' && isScreen) {
+      try {
+        if ('contentHint' in this.localScreenTrack) {
+          this.localScreenTrack.contentHint = 'detail'
+        }
+      } catch {
+        // Ignore unsupported contentHint
+      }
     }
 
-    // Apply per-sender video maxBitrate cap
+    // Apply per-sender video encoding parameters (reset stale bitrate/framerate/scale after screen -> camera)
+    const targetBitrate = isScreen ? Math.max(profile.maxBitrate, 800_000) : profile.maxBitrate
+    const targetFramerate = isScreen ? 30 : profile.frameRate
     for (const entry of this.peers.values()) {
       const sender =
         entry.videoSender ??
@@ -1434,11 +1638,15 @@ export class WebRtcMesh {
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}]
         }
-        const targetBitrate = this.getLocalScreenSharing()
-          ? Math.max(profile.maxBitrate, 800_000)
-          : profile.maxBitrate
-        if (params.encodings[0].maxBitrate !== targetBitrate) {
-          params.encodings[0].maxBitrate = targetBitrate
+        const enc = params.encodings[0]
+        const needsUpdate =
+          enc.maxBitrate !== targetBitrate ||
+          enc.maxFramerate !== targetFramerate ||
+          (enc.scaleResolutionDownBy !== undefined && enc.scaleResolutionDownBy !== 1)
+        if (needsUpdate) {
+          enc.maxBitrate = targetBitrate
+          enc.maxFramerate = targetFramerate
+          enc.scaleResolutionDownBy = 1
           await sender.setParameters(params)
         }
       } catch {
