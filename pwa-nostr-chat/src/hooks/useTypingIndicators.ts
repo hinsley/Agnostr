@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { Filter, VerifiedEvent } from 'nostr-tools'
 import type { ActiveView, DmThread, TypingPeer } from '../types/protocol.ts'
 import type { Nip29Member, ServerSummary } from '../types/servers.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   getTopicSlug,
   isTopicChannel,
@@ -163,7 +164,7 @@ export function useTypingIndicators(
   const scopeKey = useMemo(() => computeScopeKey(activeView), [activeView])
 
   const activeRelays = useMemo<string[]>(() => {
-    if (activeView.type === 'channel') return Array.from(new Set(channelRelays))
+    if (activeView.type === 'channel') return BITCHAT_ENABLED ? Array.from(new Set(channelRelays)) : []
     if (activeView.type === 'server') {
       if (!activeServer || activeServer.id !== activeView.serverId) return []
       return buildGroupTypingRelays(activeServer, dmRelays)
@@ -305,6 +306,7 @@ export function useTypingIndicators(
       if (relays.length === 0) return
 
       const view = scope.view
+      if (!BITCHAT_ENABLED && view.type === 'channel') return
       const signer: SigningKeyMaterial =
         view.type === 'channel'
           ? identityManager.getKeyMaterialForGeohash(view.geohash)
@@ -333,6 +335,7 @@ export function useTypingIndicators(
             state,
           })
         } else {
+          if (!view.peerPubkey) return
           signedEvent = buildDmTypingEvent({
             peerPubkey: view.peerPubkey,
             signer,
@@ -465,6 +468,9 @@ export function useTypingIndicators(
     }
 
     const view = activeViewRef.current
+    if (!BITCHAT_ENABLED && view.type === 'channel') {
+      return sendStopOnCleanup
+    }
     const relays = [...activeRelaysRef.current]
     const since = Math.floor(Date.now() / 1000) - MAX_TYPING_EVENT_AGE_SEC
     const filters: Filter[] = []
@@ -505,6 +511,7 @@ export function useTypingIndicators(
         limit: 20,
       })
     } else {
+      if (!view.peerPubkey) return sendStopOnCleanup
       const masterMat = identityManager.getMasterKeyMaterial()
       if (masterMat.mode === 'extension' || !masterMat.secretKey) {
         return sendStopOnCleanup

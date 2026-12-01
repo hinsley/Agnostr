@@ -134,7 +134,7 @@ export default defineConfig(({ mode }) => ({
         id: '/',
         name: 'Agnostr',
         short_name: 'Agnostr',
-        description: 'Geohash Bitchat, encrypted DMs, groups, Agmail, and Cashu wallet over Nostr.',
+        description: 'Encrypted DMs, E2EE groups, Agora, Agmail, Cashu wallet, and 3D Globe over Nostr.',
         start_url: '/',
         scope: '/',
         display: 'standalone',
@@ -179,20 +179,6 @@ export default defineConfig(({ mode }) => ({
             purpose: 'maskable',
           },
         ],
-        shortcuts: [
-          {
-            name: 'Geohash Radar',
-            short_name: 'Radar',
-            url: '/#9q',
-            icons: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }],
-          },
-          {
-            name: 'Agnostr Lounge',
-            short_name: 'Lounge',
-            url: '/#4gn0str',
-            icons: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }],
-          },
-        ],
         screenshots: [
           {
             src: 'screenshot-wide.png',
@@ -206,7 +192,7 @@ export default defineConfig(({ mode }) => ({
             sizes: '390x844',
             type: 'image/png',
             form_factor: 'narrow',
-            label: 'Agnostr Mobile Bitchat',
+            label: 'Agnostr Mobile',
           },
         ],
       },

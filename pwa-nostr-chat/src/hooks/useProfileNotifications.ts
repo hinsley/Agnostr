@@ -13,8 +13,10 @@ import {
   doesContentMentionUser,
   extractMentions,
   KIND_GEOHASH_CHAT,
+  KIND_NAMED_BITCHAT_CHAT,
   verifyEventCached,
 } from '../lib/bitchatProtocol.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { CORE_DM_RELAYS } from '../lib/geoRelays.ts'
 import { showOsNotification } from '../lib/notifications.ts'
 import {
@@ -44,7 +46,9 @@ export interface UseProfileNotificationsResult {
   clearProfileNotifications: (pubkey: string) => void
 }
 
-const WATCHED_TAGGED_KINDS = [1059, 4, 1, 9, 20000, 9735, 9321, 25050]
+const WATCHED_TAGGED_KINDS = BITCHAT_ENABLED
+  ? [1059, 4, 1, 9, 20000, 9735, 9321, 25050]
+  : [1059, 4, 1, 9, 9735, 9321, 25050]
 const AMAIL_HOP_TAG = 'agnostr-amail-hop'
 const MAX_SEEN_EVENT_IDS = 800
 const MAX_LOOKBACK_SEC = 7 * 24 * 60 * 60
@@ -306,6 +310,7 @@ export function useProfileNotifications(
       if (!targetProfile) return
 
       const rawCategory = typeof data.category === 'string' ? data.category : 'dm'
+      if (!BITCHAT_ENABLED && (rawCategory === 'geo-message' || rawCategory === 'geo-call')) return
       const summary = describePushCategory(
         rawCategory,
         typeof data.title === 'string' ? data.title : undefined
@@ -418,6 +423,9 @@ export function useProfileNotifications(
           const evId = ev.id.toLowerCase()
 
           const matchedTargets = new Set<string>()
+          if (!BITCHAT_ENABLED && (ev.kind === KIND_GEOHASH_CHAT || ev.kind === KIND_NAMED_BITCHAT_CHAT)) {
+            return
+          }
           if (ev.kind === KIND_AMAIL_EPHEMERAL_HOP) {
             const hint = extractAmailCapsuleRecipientHint(ev)
             if (hint) {

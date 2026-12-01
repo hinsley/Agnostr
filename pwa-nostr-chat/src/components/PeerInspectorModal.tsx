@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import type { AgnostrEngine, PeerInfo } from '../types/protocol.ts'
 import type { ZapTarget } from '../types/wallet.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   clientAvatarRingClass,
   detectKnownClient,
@@ -147,6 +148,7 @@ export function PeerInspectorModal({
   }
 
   const handleTune = (gh: string) => {
+    if (!BITCHAT_ENABLED) return
     engine.tuneGeohash(gh)
     onClose()
   }
@@ -265,8 +267,12 @@ export function PeerInspectorModal({
                     <span>NUTZAP</span>
                   </span>
                 )}
-                {livePeer.isTeleported && <span className="ag-badge ag-badge-warn">TELEPORT</span>}
-                {livePeer.isMeshBridge && <span className="ag-badge ag-badge-mesh">MESH BRIDGE</span>}
+                {BITCHAT_ENABLED && livePeer.isTeleported && (
+                  <span className="ag-badge ag-badge-warn">TELEPORT</span>
+                )}
+                {BITCHAT_ENABLED && livePeer.isMeshBridge && (
+                  <span className="ag-badge ag-badge-mesh">MESH BRIDGE</span>
+                )}
                 {isBlocked && <span className="ag-badge ag-badge-danger">MUTED</span>}
               </div>
             </div>
@@ -324,7 +330,7 @@ export function PeerInspectorModal({
         </div>
 
         {/* Active Channels */}
-        {livePeer.channels.length > 0 && (
+        {BITCHAT_ENABLED && livePeer.channels.length > 0 && (
           <div className="ag-peer-modal-section">
             <span className="ag-section-label">SEEN ON FREQUENCIES</span>
             <div className="ag-channel-chips">

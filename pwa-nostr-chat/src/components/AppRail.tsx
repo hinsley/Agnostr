@@ -21,6 +21,7 @@ import {
 import type { AgnostrEngine } from '../types/protocol'
 import type { ServerSummary } from '../types/servers'
 import type { PwaState } from '../hooks/usePwa'
+import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import { getGroupSpecifier, hasUploadedGroupPicture } from '../utils/groupIcon'
 import type { SoundCue } from '../utils/sound'
 import type { ListTab } from './ConversationList'
@@ -194,8 +195,8 @@ export const AppRail: React.FC<AppRailProps> = ({
   const isWalletActive = workspace === 'wallet'
   const isAggregateActive = workspace === 'aggregate'
 
-  const bitchatMentions = engine.totalGeoMentions
-  const bitchatUnread = engine.totalGeoUnread
+  const bitchatMentions = BITCHAT_ENABLED ? engine.totalGeoMentions : 0
+  const bitchatUnread = BITCHAT_ENABLED ? engine.totalGeoUnread : 0
   const dmUnread = engine.totalDmUnread
   const mailUnread = engine.amail.unreadInboxCount
   const walletSats = engine.wallet.totalBalanceSats
@@ -402,7 +403,7 @@ export const AppRail: React.FC<AppRailProps> = ({
           </button>
         </div>
 
-        {/* 2. Bitchat */}
+        {/* 2. Bitchat / Globe */}
         <div className="ag-rail-slot" role="listitem">
           <button
             type="button"
@@ -411,16 +412,28 @@ export const AppRail: React.FC<AppRailProps> = ({
               onPlaySound?.('click')
               onSelectChatTab('bitchat')
             }}
-            onMouseEnter={(e) => showTooltip(e.currentTarget, 'Bitchat', '3D Globe')}
+            onMouseEnter={(e) =>
+              showTooltip(
+                e.currentTarget,
+                BITCHAT_ENABLED ? 'Bitchat' : 'Globe',
+                BITCHAT_ENABLED ? '3D Globe' : '3D Solar System & Earth'
+              )
+            }
             onMouseLeave={hideTooltip}
-            onFocus={(e) => showTooltip(e.currentTarget, 'Bitchat', '3D Globe')}
+            onFocus={(e) =>
+              showTooltip(
+                e.currentTarget,
+                BITCHAT_ENABLED ? 'Bitchat' : 'Globe',
+                BITCHAT_ENABLED ? '3D Globe' : '3D Solar System & Earth'
+              )
+            }
             onBlur={hideTooltip}
-            aria-label="Bitchat"
+            aria-label={BITCHAT_ENABLED ? 'Bitchat' : 'Globe'}
             aria-current={isBitchatActive ? 'page' : undefined}
           >
             <span className="ag-rail-indicator" aria-hidden="true" />
             <Globe size={18} strokeWidth={isBitchatActive ? 2.15 : 1.8} />
-            <span className="ag-rail-app-label">Bitchat</span>
+            <span className="ag-rail-app-label">{BITCHAT_ENABLED ? 'Bitchat' : 'Globe'}</span>
             {bitchatMentions > 0 ? (
               <span className="ag-rail-badge ping tabular">
                 {formatBadgeCount(bitchatMentions)}

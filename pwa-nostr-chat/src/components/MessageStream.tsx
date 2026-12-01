@@ -33,6 +33,7 @@ import type { ServerSettingsTab } from './ServerSettingsModal'
 import type { LightboxImagePayload } from './ImageLightboxModal'
 import { AvatarImg } from './AvatarImg'
 import { MessageItem, type MessageV2MemberModeration } from './MessageItem'
+import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import { doesContentMentionUser, extractNymquoteReply } from '../lib/bitchatProtocol'
 import {
   formatBitchatChannelLabel,
@@ -2867,7 +2868,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       }
                       onDelete={canDeleteThisRow ? handleDeleteServerMessage : undefined}
                       onInspectAuthor={handleInspectAuthor}
-                      onTuneGeohash={onTuneChannel}
+                      onTuneGeohash={BITCHAT_ENABLED ? onTuneChannel : undefined}
                       onClickMention={onClickMention}
                       onJumpToMessage={handleJumpToMessage}
                       onCopyText={() => engine.pushToast('info', 'Copied to clipboard')}

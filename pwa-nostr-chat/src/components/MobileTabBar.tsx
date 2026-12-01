@@ -10,6 +10,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react'
+import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import type { ActiveWorkspace } from './AppRail'
 import type { ListTab } from './ConversationList'
 
@@ -148,24 +149,25 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">Agora</span>
       </button>
 
-      {/* 2. Bitchat */}
+      {/* 2. Bitchat / Globe */}
       <button
         type="button"
         data-mtab-id="bitchat"
         className={`ag-mtab-btn ${isBitchatActive ? 'active' : ''}`}
         onClick={() => onSelectTab('bitchat')}
         aria-current={isBitchatActive ? 'page' : undefined}
+        aria-label={BITCHAT_ENABLED ? undefined : 'Globe'}
       >
         <span className="ag-mtab-icon-wrap">
           <Globe size={19} strokeWidth={isBitchatActive ? 2.15 : 1.75} />
-          {bitchatMentions > 0 ? (
+          {BITCHAT_ENABLED && bitchatMentions > 0 ? (
             <span
               className="ag-mtab-badge ping tabular"
               aria-label={`${bitchatMentions} Bitchat pings`}
             >
               {formatBadgeCount(bitchatMentions)}
             </span>
-          ) : bitchatUnread > 0 ? (
+          ) : BITCHAT_ENABLED && bitchatUnread > 0 ? (
             <span
               className="ag-mtab-badge unread tabular"
               aria-label={`${bitchatUnread} unread Bitchat messages`}
@@ -174,7 +176,7 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
             </span>
           ) : null}
         </span>
-        <span className="ag-mtab-label">Bitchat</span>
+        <span className="ag-mtab-label">{BITCHAT_ENABLED ? 'Bitchat' : 'Globe'}</span>
       </button>
 
       {/* 3. People */}

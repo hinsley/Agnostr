@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { useBackHandler } from '../hooks/useBackNavigation'
+import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import type { SoundCue } from '../utils/sound'
 import { AgnostrLogo } from './AgnostrLogo'
 import type { ActiveWorkspace } from './AppRail'
@@ -139,12 +140,24 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
     },
     {
       id: 'bitchat',
-      name: 'Bitchat',
-      subtitle: 'Geohash & topics',
+      name: BITCHAT_ENABLED ? 'Bitchat' : 'Globe',
+      subtitle: BITCHAT_ENABLED ? 'Geohash & topics' : '3D Solar System & Earth',
       shortcut: 'Alt+2',
       active: isBitchatActive,
-      badgeCount: bitchatMentions > 0 ? bitchatMentions : bitchatUnread > 0 ? bitchatUnread : undefined,
-      badgeKind: bitchatMentions > 0 ? 'ping' : bitchatUnread > 0 ? 'unread' : undefined,
+      badgeCount: BITCHAT_ENABLED
+        ? bitchatMentions > 0
+          ? bitchatMentions
+          : bitchatUnread > 0
+            ? bitchatUnread
+            : undefined
+        : undefined,
+      badgeKind: BITCHAT_ENABLED
+        ? bitchatMentions > 0
+          ? 'ping'
+          : bitchatUnread > 0
+            ? 'unread'
+            : undefined
+        : undefined,
       icon: <Globe size={19} strokeWidth={isBitchatActive ? 2.15 : 1.85} />,
       onSelect: onSelectBitchat,
     },
@@ -282,15 +295,17 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
         <div className="ag-suite-divider" aria-hidden="true" />
 
         <div className="ag-suite-footer" role="group" aria-label="Suite utilities">
-          <button
-            type="button"
-            className={`ag-suite-util-btn ${mapActive ? 'active' : ''}`}
-            onClick={() => trigger(onOpenMap)}
-            aria-pressed={mapActive}
-          >
-            <MapIcon size={14} strokeWidth={mapActive ? 2.15 : 1.85} />
-            <span>Radar Map</span>
-          </button>
+          {BITCHAT_ENABLED && (
+            <button
+              type="button"
+              className={`ag-suite-util-btn ${mapActive ? 'active' : ''}`}
+              onClick={() => trigger(onOpenMap)}
+              aria-pressed={mapActive}
+            >
+              <MapIcon size={14} strokeWidth={mapActive ? 2.15 : 1.85} />
+              <span>Radar Map</span>
+            </button>
+          )}
 
           <button
             type="button"

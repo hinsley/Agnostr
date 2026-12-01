@@ -1,5 +1,6 @@
 import type { Event as NostrEvent } from 'nostr-tools'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   isGameAllowedInScope,
   makeGameScopeKey,
@@ -557,6 +558,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
     ): Promise<boolean> => {
       const currentPool = poolRef.current
       if (!currentPool) return false
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       try {
         if (scope === 'geo') {
           const normGeo = normalizeGeoTarget(targetId)
@@ -1577,6 +1579,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       targetLabel: string,
       opts: PokerSetupOptions,
     ): Promise<boolean> => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       if (!isGameAllowedInScope(scope, 'poker')) {
         pushToastRef.current('warning', 'Poker is only available in Bitchat channels and Groups')
         return false
@@ -1721,6 +1724,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       tableId: string,
       takeSeat: boolean,
     ): Promise<boolean> => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       if (!isGameAllowedInScope(scope, 'poker')) return false
       const cleanTarget = scope === 'geo' ? normalizeGeoTarget(targetId) : targetId.trim()
       if (!cleanTarget) return false
@@ -2066,6 +2070,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       targetId: string,
       opts: MafiaSetupOptions,
     ): Promise<boolean> => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       if (!isGameAllowedInScope(scope, 'mafia')) {
         pushToastRef.current('warning', 'Mafia is only available in Bitchat channels and Groups')
         return false
@@ -2151,6 +2156,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       gameId: string,
       autoJoin: boolean,
     ): Promise<boolean> => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       if (!isGameAllowedInScope(scope, 'mafia')) return false
       const cleanTarget = scope === 'geo' ? normalizeGeoTarget(targetId) : targetId.trim()
       if (!cleanTarget) return false
@@ -2573,6 +2579,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       targetId: string,
       opts: QuickdrawSetupOptions,
     ): Promise<boolean> => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       if (!isGameAllowedInScope(scope, 'quickdraw')) {
         pushToastRef.current('warning', 'Quickdraw is only available in Bitchat channels and Groups')
         return false
@@ -2659,6 +2666,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       gameId: string,
       autoJoin: boolean,
     ): Promise<boolean> => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return false
       if (!isGameAllowedInScope(scope, 'quickdraw')) return false
       const cleanTarget = scope === 'geo' ? normalizeGeoTarget(targetId) : targetId.trim()
       if (!cleanTarget) return false
@@ -4750,6 +4758,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
   }, [gameSignalingRelays, handleDirectSignalPayload, identityManager, masterPubkey, pool, rememberSeenEvent])
 
   const watchedGeoKeys = useMemo(() => {
+    if (!BITCHAT_ENABLED) return []
     const keys = new Set<string>()
     if (activeGeohash && isValidBitchatChannelKey(activeGeohash)) {
       keys.add(normalizeGeoTarget(activeGeohash))
@@ -4769,7 +4778,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
 
   // 2. Bitchat Derived-Key Private Secrets Subscription (Poker hole cards + Mafia/Quickdraw secrets)
   useEffect(() => {
-    if (!pool || !watchedGeoKeySig) return
+    if (!BITCHAT_ENABLED || !pool || !watchedGeoKeySig) return
     void identityVersion
     const keys = watchedGeoKeySig.split('|').filter(Boolean)
     const pubkeyToMaterial = new Map<string, SigningKeyMaterial>()
@@ -4839,7 +4848,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
 
   // 3. Bitchat Channel Poker Room Subscription
   useEffect(() => {
-    if (!pool || !watchedGeoKeySig) return
+    if (!BITCHAT_ENABLED || !pool || !watchedGeoKeySig) return
     const keys = watchedGeoKeySig.split('|').filter(Boolean)
     const tagToGeo = new Map<string, string>()
     const tags: string[] = []
@@ -5228,6 +5237,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
 
   const getActiveGameForScope = useCallback(
     (scope: GameScope, targetId: string): LiveGameSession | null => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return null
       const clean = scope === 'geo' ? normalizeGeoTarget(targetId) : targetId
       const key = makeGameScopeKey(scope, clean)
       return activeGamesByScope[key] ?? null
@@ -5245,6 +5255,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
 
   const getRoomPokerTable = useCallback(
     (scope: RoomGameScope, targetId: string): RoomPokerAnnouncement | null => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return null
       const clean = scope === 'geo' ? normalizeGeoTarget(targetId) : targetId
       const key = makeGameScopeKey(scope, clean)
       return roomPokerTables[key] ?? null
@@ -5254,6 +5265,7 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
 
   const getRoomGame = useCallback(
     (scope: RoomGameScope, targetId: string): RoomGameAnnouncement | null => {
+      if (!BITCHAT_ENABLED && scope === 'geo') return null
       const clean = scope === 'geo' ? normalizeGeoTarget(targetId) : targetId
       const key = makeGameScopeKey(scope, clean)
       return roomGames[key] ?? null

@@ -83,6 +83,7 @@ import {
 import { DEFAULT_TRANSCRIPTION_MODEL_ID } from '../lib/transcriptionModels.ts'
 import type { SavedCallTranscript } from '../types/transcription.ts'
 import type { TorrentShareRecord, TorrentTransferPhase, TorrentTransferState } from '../types/torrent.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { DEFAULT_PUSH_BRIDGE_URL, DEFAULT_VAPID_PUBLIC_KEY } from '../lib/storage.ts'
 import { buildDmShareUrl } from '../lib/shareLinks.ts'
 import {
@@ -256,8 +257,9 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     label: 'Notifications',
     subtitle: 'Alerts, ringtones & Agora',
     description: 'Control system alerts, ringtones, lock screen previews, and background push.',
-    keywords:
-      'notifications alerts push bridge vapid ringtone vibration chimes lock screen preview direct messages dm mentions replies pings group calls bitchat agmail cc bcc agora likes reposts zaps followers test ios pwa',
+    keywords: BITCHAT_ENABLED
+      ? 'notifications alerts push bridge vapid ringtone vibration chimes lock screen preview direct messages dm mentions replies pings group calls bitchat agmail cc bcc agora likes reposts zaps followers test ios pwa'
+      : 'notifications alerts push bridge vapid ringtone vibration chimes lock screen preview direct messages dm mentions replies pings group calls agmail cc bcc agora likes reposts zaps followers test ios pwa',
   },
   {
     id: 'calls',
@@ -312,8 +314,9 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     label: 'Network & App',
     subtitle: 'Updates, relays & emergency wipe',
     description: 'Manage app updates, Nostr relays, Blossom media storage, and local data reset.',
-    keywords:
-      'network bluetooth mesh nearby gateway bridge app updates pwa install offline cache nostr relays reconnect reset custom wss blossom media servers upload encrypted danger zone emergency panic wipe erase reset identity',
+    keywords: BITCHAT_ENABLED
+      ? 'network bluetooth mesh nearby gateway bridge app updates pwa install offline cache nostr relays reconnect reset custom wss blossom media servers upload encrypted danger zone emergency panic wipe erase reset identity'
+      : 'network app updates pwa install offline cache nostr relays reconnect reset custom wss blossom media servers upload encrypted danger zone emergency panic wipe erase reset identity',
   },
 ]
 
@@ -2805,9 +2808,13 @@ export function SettingsModal({
 
             <label className="ag-set-notif-row">
               <div className="ag-set-notif-row-copy">
-                <span className="ag-set-notif-row-title">Group &amp; Room Calls</span>
+                <span className="ag-set-notif-row-title">
+                  {BITCHAT_ENABLED ? 'Group & Room Calls' : 'Group Calls'}
+                </span>
                 <span className="ag-set-notif-row-desc">
-                  Notify when peers start a call in a group or Bitchat room
+                  {BITCHAT_ENABLED
+                    ? 'Notify when peers start a call in a group or Bitchat room'
+                    : 'Notify when peers start a call in a group'}
                 </span>
               </div>
               <input
@@ -2821,34 +2828,36 @@ export function SettingsModal({
               />
             </label>
 
-            <div className="ag-set-notif-seg-row">
-              <div className="ag-set-notif-row-copy">
-                <span className="ag-set-notif-row-title">Bitchat</span>
-                <span className="ag-set-notif-row-desc">
-                  Activity in your tuned location or topic channel
-                </span>
+            {BITCHAT_ENABLED && (
+              <div className="ag-set-notif-seg-row">
+                <div className="ag-set-notif-row-copy">
+                  <span className="ag-set-notif-row-title">Bitchat</span>
+                  <span className="ag-set-notif-row-desc">
+                    Activity in your tuned location or topic channel
+                  </span>
+                </div>
+                <div
+                  className="ag-segmented ag-set-notif-seg"
+                  role="group"
+                  aria-label="Bitchat notifications"
+                >
+                  {NOTIF_FILTER_MODES.map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      aria-pressed={ns.geoMessages === mode.id}
+                      className={ns.geoMessages === mode.id ? 'active' : ''}
+                      onClick={() => {
+                        notif.updateSettings({ geoMessages: mode.id })
+                        onPlaySound?.('click')
+                      }}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div
-                className="ag-segmented ag-set-notif-seg"
-                role="group"
-                aria-label="Bitchat notifications"
-              >
-                {NOTIF_FILTER_MODES.map((mode) => (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    aria-pressed={ns.geoMessages === mode.id}
-                    className={ns.geoMessages === mode.id ? 'active' : ''}
-                    onClick={() => {
-                      notif.updateSettings({ geoMessages: mode.id })
-                      onPlaySound?.('click')
-                    }}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+            )}
 
             <label className="ag-set-notif-row">
               <div className="ag-set-notif-row-copy">
@@ -3152,7 +3161,7 @@ export function SettingsModal({
               </label>
             )}
 
-            {!notif.usesExternalPushSigner && (
+            {BITCHAT_ENABLED && !notif.usesExternalPushSigner && (
               <label className="ag-set-notif-row">
                 <div className="ag-set-notif-row-copy">
                   <span className="ag-set-notif-row-title">Background Alerts for Pinned Public Bitchat Rooms</span>
@@ -3383,8 +3392,9 @@ export function SettingsModal({
                 <span>Typing Indicators</span>
               </span>
               <span className="ag-set-notif-row-desc">
-                Let people in Bitchat channels, groups, and DMs see when you&apos;re typing a
-                message.
+                {BITCHAT_ENABLED
+                  ? "Let people in Bitchat channels, groups, and DMs see when you're typing a message."
+                  : "Let people in groups and DMs see when you're typing a message."}
               </span>
             </div>
             <input
@@ -3753,12 +3763,17 @@ export function SettingsModal({
         {shares.length === 0 && inFlightDownloads.length === 0 && (
           <SettingsSection
             title="P2P File Shares & Seeding"
-            description="End-to-end encrypted WebRTC & Bluetooth Mesh torrents · Trusted Peers only."
+            description={
+              BITCHAT_ENABLED
+                ? 'End-to-end encrypted WebRTC & Bluetooth Mesh torrents · Trusted Peers only.'
+                : 'End-to-end encrypted WebRTC torrents · Trusted Peers only.'
+            }
           >
             <p className="ag-set-empty">
-              No active shares, peer seeds, or downloads yet. Click the attach icon in any Bitchat
-              channel, group, or DM composer and choose <strong>Share File (P2P Torrent)</strong> to
-              share any file with no expiry.
+              {BITCHAT_ENABLED
+                ? 'No active shares, peer seeds, or downloads yet. Click the attach icon in any Bitchat channel, group, or DM composer and choose '
+                : 'No active shares, peer seeds, or downloads yet. Click the attach icon in any group or DM composer and choose '}
+              <strong>Share File (P2P Torrent)</strong> to share any file with no expiry.
             </p>
           </SettingsSection>
         )}
@@ -5680,7 +5695,7 @@ export function SettingsModal({
 
   const renderNetworkTab = () => (
     <div className="ag-set-pane-stack">
-      {isNativeAndroidBuild && (
+      {BITCHAT_ENABLED && isNativeAndroidBuild && (
         <SettingsSection title="Bluetooth Mesh" description="Talk to nearby BitChat peers without internet.">
           <label className="ag-set-notif-row">
             <div className="ag-set-notif-row-copy">

@@ -14,6 +14,7 @@ import type {
 import type { ActiveView, DmThread, ToastLevel } from '../types/protocol.ts'
 import type { ServerMessage, ServerSummary } from '../types/servers.ts'
 import { doesContentMentionUser } from '../lib/bitchatProtocol.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   formatBitchatChannelHash,
   formatBitchatChannelLabel,
@@ -923,6 +924,7 @@ export function useNotifications(
 
   // 5b. Live Bitchat Group Call Joins across active & pinned Bitchat rooms
   useEffect(() => {
+    if (!BITCHAT_ENABLED) return
     const nextKeys = new Set<string>()
     const cfg = settingsRef.current
 
@@ -1001,6 +1003,7 @@ export function useNotifications(
   // 6. Live Bitchat Messages & /drop Location Notes (invoked directly from live relay callbacks in useAgnostrEngine)
   const notifyGeoMessage = useCallback(
     (input: NotifyGeoMessageInput) => {
+      if (!BITCHAT_ENABLED) return
       const cfg = settingsRef.current
       if (!cfg.enabled) return
       if (cfg.geoMessages === 'off') return
@@ -1084,6 +1087,7 @@ export function useNotifications(
 
   const notifyLocationNote = useCallback(
     (input: NotifyLocationNoteInput) => {
+      if (!BITCHAT_ENABLED) return
       const cfg = settingsRef.current
       if (!cfg.enabled) return
       if (cfg.geoMessages !== 'all') return
@@ -1346,13 +1350,15 @@ export function useNotifications(
     [canSendOsNotification, handleDirectNotificationClick, rememberNotified]
   )
 
-  const publicPinnedRoomFallbackAvailable = canUsePublicPinnedRoomFallback({
-    canAutoSign,
-    geoMessages: settings.geoMessages,
-    hasBlockedPeers: blockedSet.size > 0,
-    strictWhitelistMode,
-    pinnedGeohashes,
-  })
+  const publicPinnedRoomFallbackAvailable =
+    BITCHAT_ENABLED &&
+    canUsePublicPinnedRoomFallback({
+      canAutoSign,
+      geoMessages: settings.geoMessages,
+      hasBlockedPeers: blockedSet.size > 0,
+      strictWhitelistMode,
+      pinnedGeohashes,
+    })
   const publicPinnedRoomFallback = settings.publicPinnedRoomFallback && publicPinnedRoomFallbackAvailable
   const publicPinnedRoomFallbackRef = useRef(publicPinnedRoomFallback)
   publicPinnedRoomFallbackRef.current = publicPinnedRoomFallback
@@ -1457,10 +1463,12 @@ export function useNotifications(
             pubkey,
             aliasPubkeys: aliasPubkeysRef.current,
             relays: relayUrlsRef.current,
-            geohashes: pinnedGeohashesRef.current,
+            geohashes: BITCHAT_ENABLED ? pinnedGeohashesRef.current : [],
             serverIds: joinedServersRef.current.map((s) => s.id),
-            settings: settingsRef.current,
-            publicPinnedRoomFallback: publicPinnedRoomFallbackRef.current,
+            settings: BITCHAT_ENABLED
+              ? settingsRef.current
+              : { ...settingsRef.current, geoMessages: 'off', publicPinnedRoomFallback: false },
+            publicPinnedRoomFallback: BITCHAT_ENABLED && publicPinnedRoomFallbackRef.current,
             replaceSubscription: opts.replaceSubscription,
             signEvent: (tmpl) => {
               if (!remainsCurrent()) return Promise.reject(new Error('Push account changed.'))
@@ -1782,6 +1790,9 @@ export function useNotifications(
   }, [registerBridgeInternal, requestPermission])
 
   const pokeRecipients = useCallback((payload: PushPokePayload): void => {
+    if (!BITCHAT_ENABLED && (payload.category === 'geo-message' || payload.category === 'geo-call')) {
+      return
+    }
     const permitted = () => canAutoSignRef.current || settingsRef.current.extensionPushPokes
     if (!permitted()) return
     const bridgeUrl = normalizePushBridgeUrl(settingsRef.current.pushBridgeUrl)
@@ -1834,15 +1845,15 @@ export function useNotifications(
       dmCallRinging: settings.dmCallRinging,
       serverMessages: settings.serverMessages,
       serverCalls: settings.serverCalls,
-      geoMessages: settings.geoMessages,
-      publicPinnedRoomFallback,
+      geoMessages: BITCHAT_ENABLED ? settings.geoMessages : 'off',
+      publicPinnedRoomFallback: BITCHAT_ENABLED && publicPinnedRoomFallback,
       agoraRepliesMentions: settings.agoraRepliesMentions,
       agoraReactionsReposts: settings.agoraReactionsReposts,
       agoraZaps: settings.agoraZaps,
       agoraFollows: settings.agoraFollows,
       showPreviews: settings.showPreviews,
       relays: [...relayUrls].slice(0, 12).sort(),
-      geohashes: [...pinnedGeohashes].sort(),
+      geohashes: BITCHAT_ENABLED ? [...pinnedGeohashes].sort() : [],
       servers: joinedServers.map((s) => s.id).sort(),
     })
   }, [

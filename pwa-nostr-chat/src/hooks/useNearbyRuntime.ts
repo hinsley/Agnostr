@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { isNativeAndroidBuild, isNativeAppBuild } from '../lib/appPlatform.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import type { NearbyPorts, NearbyRuntime, NearbySnapshot } from '../lib/nearby/nearbyRuntime.ts'
 
 const ANDROID_MESH_KEY = 'agnostr:android:mesh-enabled'
@@ -19,6 +20,7 @@ export function useNearbyRuntime(ports: Omit<NearbyPorts, 'snapshot'>, profile: 
   const runtime = useRef<NearbyRuntime | null>(null)
   const [state, setState] = useState(emptyState)
   const [enabled, setEnabledState] = useState(() => {
+    if (!BITCHAT_ENABLED) return false
     try { return isNativeAndroidBuild && localStorage.getItem(ANDROID_MESH_KEY) === '1' }
     catch { return false }
   })
@@ -26,7 +28,7 @@ export function useNearbyRuntime(ports: Omit<NearbyPorts, 'snapshot'>, profile: 
   latest.current = ports
 
   useEffect(() => {
-    if (!isNativeAppBuild) return
+    if (!BITCHAT_ENABLED || !isNativeAppBuild) return
     let closed = false
     setState(emptyState)
     function resume() {
@@ -61,7 +63,7 @@ export function useNearbyRuntime(ports: Omit<NearbyPorts, 'snapshot'>, profile: 
   }, [profile, nickname])
 
   function setEnabled(value: boolean) {
-    if (!isNativeAndroidBuild) return
+    if (!BITCHAT_ENABLED || !isNativeAndroidBuild) return
     enabledRef.current = value
     setEnabledState(value)
     try {

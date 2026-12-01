@@ -1,6 +1,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { Pin } from 'lucide-react'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import type { GeoCoords, PinnedChannel, PulseRoom, ThemeId } from '../types/protocol.ts'
 import {
   decodeBounds,
@@ -2226,6 +2227,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     }, [])
 
     const emitTuneChannel = useCallback((channelKey: string) => {
+      if (!BITCHAT_ENABLED) return
       if (onTuneChannelRef.current) {
         onTuneChannelRef.current(channelKey)
       } else if (onTuneRef.current) {
@@ -3497,6 +3499,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           hoverGroup.remove(ch)
           disposeObject3D(ch)
         }
+        if (!BITCHAT_ENABLED) return
         if (!gh || gh === activeGeohashRef.current || gh === selectedGeohashRef.current) return
         const b = decodeBounds(gh)
         const c = decodeCenter(gh)
@@ -4243,6 +4246,18 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
           sr.hoveredBodyId = null
           canvas.style.cursor = ''
+          if (!BITCHAT_ENABLED) {
+            if (sr.hoveredGeohash !== null) {
+              sr.hoveredGeohash = null
+              updateHoverMesh(null)
+            }
+            setHoverHud({
+              geohash: getBodyDef(activeBodyIdRef.current).name,
+              coords: formatCoords({ lat: hit.lat, lon: hit.lon }),
+              noHash: true,
+            })
+            return
+          }
           const p =
             precisionModeRef.current === 'auto'
               ? getRecommendedPrecisionForZoom(cam.zoom)
@@ -4329,7 +4344,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
                         return makeCelestialChannelKey(activeBodyIdRef.current, rawGh) ?? rawGh
                       })()
 
-              if (isTouchDoubleTap && modeRef.current === 'expanded') {
+              if (BITCHAT_ENABLED && isTouchDoubleTap && modeRef.current === 'expanded') {
                 lastTapMs = 0
                 emitTuneChannel(resolvedKey)
               } else {
@@ -4337,7 +4352,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
                 lastTapX = e.clientX
                 lastTapY = e.clientY
                 emitSelectChannel(resolvedKey)
-                if (hit.kind === 'asteroid') {
+                if (BITCHAT_ENABLED && hit.kind === 'asteroid') {
                   flyToTopicInternal(hit.channelKey, { animate: true })
                 }
               }
@@ -4358,6 +4373,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           else focusBodyInternal(hit.bodyId, { animate: true })
           return
         }
+        if (!BITCHAT_ENABLED) return
         if (hit.kind === 'asteroid' || hit.kind === 'pin') {
           emitTuneChannel(hit.channelKey)
           return
@@ -5526,6 +5542,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
+      if (!BITCHAT_ENABLED) return
 
       const cam = cameraStateRef.current
       if (cam.zoom < -1.8) return
@@ -5605,7 +5622,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
-      if (!subZoneParent) return
+      if (!BITCHAT_ENABLED || !subZoneParent) return
 
       const children = getChildGeohashes(subZoneParent)
       if (children.length === 0) return
@@ -5728,6 +5745,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
+      if (!BITCHAT_ENABLED) return
 
       const pal = readCanvasPalette(hostRef.current, theme)
 
@@ -6207,12 +6225,14 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     )
 
     const focusedBodyDef = SOLAR_BODIES[activeBodyId]
-    const activePillLabel = activeGeohashOnBody
-      ? makeCelestialChannelKey(activeBodyId, activeGeohashOnBody) ?? activeGeohashOnBody
-      : ''
-    const selectedPillLabel = selectedGeohashOnBody
-      ? makeCelestialChannelKey(activeBodyId, selectedGeohashOnBody) ?? selectedGeohashOnBody
-      : ''
+    const activePillLabel =
+      BITCHAT_ENABLED && activeGeohashOnBody
+        ? makeCelestialChannelKey(activeBodyId, activeGeohashOnBody) ?? activeGeohashOnBody
+        : ''
+    const selectedPillLabel =
+      BITCHAT_ENABLED && selectedGeohashOnBody
+        ? makeCelestialChannelKey(activeBodyId, selectedGeohashOnBody) ?? selectedGeohashOnBody
+        : ''
 
     return (
       <div
@@ -6222,7 +6242,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         data-focused-body={activeBodyId}
         data-constellations={showConstellations ? 'on' : 'off'}
       >
-        {/* Three.js WebGL 3D Interactive Solar System + Focused Geohash Globe Canvas */}
+        {/* Three.js WebGL 3D Interactive Solar System + Focused Globe Canvas */}
         <div
           ref={canvasWrapRef}
           className="ag-globe-canvas-wrap"
@@ -6235,8 +6255,14 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
             <div className="ag-globe-fallback-card">
               <div className="ag-globe-fallback-title">3D Globe Unavailable</div>
               <p className="ag-globe-fallback-sub">
-                WebGL hardware graphics could not initialize on this device. Active cell:{' '}
-                <span className="mono">#{activePillLabel || safeActiveGeohash || focusedBodyDef.name}</span>.
+                {BITCHAT_ENABLED ? (
+                  <>
+                    WebGL hardware graphics could not initialize on this device. Active cell:{' '}
+                    <span className="mono">#{activePillLabel || safeActiveGeohash || focusedBodyDef.name}</span>.
+                  </>
+                ) : (
+                  'WebGL hardware graphics could not initialize on this device.'
+                )}
               </p>
             </div>
           </div>
@@ -6367,7 +6393,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
             {/* Orbiting Solar System Planet, Moon & Sun Chips */}
             {solarChipBodies.map((body) => {
               const pinCount =
-                body.id !== 'sun' ? (pinCountByBody.get(body.id) ?? 0) : 0
+                BITCHAT_ENABLED && body.id !== 'sun' ? (pinCountByBody.get(body.id) ?? 0) : 0
               const isParent = focusedBodyDef.kind === 'moon' && focusedBodyDef.parentId === body.id
               return (
                 <button
@@ -6643,7 +6669,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         )}
 
         {/* Off-Screen / Far-Side Horizon Rim Directional Pills (2 Pooled Buttons Updated Imperatively in rAF) */}
-        {!webglError && (
+        {BITCHAT_ENABLED && !webglError && (
           <div
             ref={rimLayerRef}
             className="ag-globe-rim-layer"

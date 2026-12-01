@@ -34,6 +34,7 @@ import type { SoundCue } from '../utils/sound.ts'
 import type { ServerSettingsTab } from './ServerSettingsModal.tsx'
 import type { QrShareTarget } from './QrShareModal.tsx'
 import { useContextMenu, type ContextMenuItem } from './ContextMenu.tsx'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { clientAvatarRingClass, formatClientDisplayName } from '../lib/bitchatProtocol.ts'
 import { isAutoAnonNickname } from '../lib/deviceSync.ts'
 import { encodeGeohash } from '../lib/geohash.ts'
@@ -263,12 +264,13 @@ export function RoomInfoSheet({
 
   if (!isVisible) return null
 
+  const { activeView, activeGeohash, cell, presence, location, servers, calls } = engine
+  if (!BITCHAT_ENABLED && activeView.type === 'channel') return null
+
   const effectiveProgress = Math.max(
     0,
     Math.min(1, swipeProgress !== undefined ? swipeProgress : open ? 1 : 0),
   )
-
-  const { activeView, activeGeohash, cell, presence, location, servers, calls } = engine
 
   const copyText = async (
     key: 'npub' | 'invite' | 'dm-link' | 'room-link',

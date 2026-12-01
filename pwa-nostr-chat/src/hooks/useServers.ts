@@ -5,6 +5,7 @@ import {
   isUnconfirmed,
   publishChatWire,
 } from '../lib/chatDelivery.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
 import type {
@@ -4583,7 +4584,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       setJoinedServers((prev) => prev.filter((s) => s.id !== serverId))
       if (activeView.type === 'server' && activeView.serverId === serverId) {
-        setActiveView({ type: 'channel', geohash: activeGeohash })
+        setActiveView(
+          BITCHAT_ENABLED
+            ? { type: 'channel', geohash: activeGeohash }
+            : { type: 'dm', peerPubkey: '' }
+        )
       }
       pushToast('info', `Left "${target.name}"`, 'Removed from your groups rail.')
     },
@@ -7464,7 +7469,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         activeViewRef.current.type === 'server' &&
         !nextIds.has(activeViewRef.current.serverId)
       ) {
-        setActiveView({ type: 'channel', geohash: activeGeohash })
+        setActiveView(
+          BITCHAT_ENABLED
+            ? { type: 'channel', geohash: activeGeohash }
+            : { type: 'dm', peerPubkey: '' }
+        )
       }
     },
     [activeGeohash, setActiveView, recordExtraEpochSecret, syncActiveChannelMessagesWithV2State]

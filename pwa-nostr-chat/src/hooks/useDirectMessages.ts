@@ -1295,6 +1295,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       const content = rawContent.trim()
       if (!content || !pool) return false
       const pk = peerPubkey.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(pk)) return false
 
       const existingThread = threadsRef.current.find((t) => t.peerPubkey.toLowerCase() === pk)
       const parent = replyToId ? existingThread?.messages.find(m => m.id === replyToId) : undefined

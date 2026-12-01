@@ -49,6 +49,7 @@ import {
 import type { AgnostrEngine, ThemeId } from '../types/protocol'
 import type { WalletInitialIntent } from '../types/wallet'
 import type { PwaState } from '../hooks/usePwa'
+import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import {
   formatBitchatChannelLabel,
   isTopicChannel,
@@ -262,7 +263,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     // Direct jump to Geohash or Named Topic Bitchat channel (`kind: 23333`)
-    if (q.length >= 1 && !parsedShare) {
+    if (BITCHAT_ENABLED && q.length >= 1 && !parsedShare) {
       const explicitTopic = /^#?topic:/i.test(q)
       const topicSlug = normalizeTopicSlug(q)
       const topicKey = topicSlug ? makeTopicChannelKey(topicSlug) : null
@@ -370,15 +371,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     list.push({
       id: 'suite-bitchat',
       group: 'Agnostr Suite',
-      title: 'Open Bitchat',
-      subtitle: 'Geohash rooms & named topic channels',
-      keywords: 'open bitchat geo geohash topic channels rooms chat alt+2',
+      title: BITCHAT_ENABLED ? 'Open Bitchat' : 'Open Globe',
+      subtitle: BITCHAT_ENABLED
+        ? 'Geohash rooms & named topic channels'
+        : '3D Solar System, Earth & constellations',
+      keywords: BITCHAT_ENABLED
+        ? 'open bitchat geo geohash topic channels rooms chat alt+2'
+        : 'open globe 3d earth solar system planets moons constellations map alt+2',
       badge: 'Alt+2',
       icon: <Globe size={15} style={{ color: 'var(--accent)' }} />,
       run: () => {
         onClose()
         if (onSelectBitchat) onSelectBitchat()
-        else onTuneChannel(engine.activeGeohash)
+        else if (BITCHAT_ENABLED) onTuneChannel(engine.activeGeohash)
       },
     })
 
@@ -566,70 +571,72 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     // Active Rooms (Geohash + Named Topic Bitchat)
-    const activePulseKeys = new Set<string>()
-    for (const room of engine.pulseRooms.slice(0, 8)) {
-      const keyLower = room.geohash.toLowerCase()
-      activePulseKeys.add(keyLower)
-      const isTopic = isTopicChannel(room.geohash)
-      const displayLabel = formatBitchatChannelLabel(room.geohash)
-      const previewHidden = Boolean(
-        room.lastSenderPubkey &&
-          (engine.isPeerBlocked(room.lastSenderPubkey) ||
-            (engine.strictWhitelistMode && !engine.isTrusted(room.lastSenderPubkey)))
-      )
-      const safePreview = previewHidden ? '' : room.lastPreview
-      list.push({
-        id: `pulse-${room.geohash}`,
-        group: 'Active Rooms',
-        title: `${displayLabel}${!isTopic && room.nearestCity ? ` · ${room.nearestCity}` : ''}`,
-        subtitle: `${room.peerCount} ${room.peerCount === 1 ? 'person' : 'people'}${safePreview ? ` · ${safePreview}` : isTopic ? ' · Topic' : ''}`,
-        keywords: `active live room bitchat ${isTopic ? 'topic' : 'geo'} ${room.geohash} ${displayLabel} ${room.nearestCity ?? ''}`,
-        badge: isTopic ? 'TOPIC' : 'LIVE',
-        icon: isTopic ? (
-          <Hash size={15} style={{ color: 'var(--accent)' }} />
-        ) : (
-          <Globe size={15} style={{ color: 'var(--accent)' }} />
-        ),
-        run: () => {
-          onTuneChannel(room.geohash)
-          onClose()
-        },
-      })
-    }
+    if (BITCHAT_ENABLED) {
+      const activePulseKeys = new Set<string>()
+      for (const room of engine.pulseRooms.slice(0, 8)) {
+        const keyLower = room.geohash.toLowerCase()
+        activePulseKeys.add(keyLower)
+        const isTopic = isTopicChannel(room.geohash)
+        const displayLabel = formatBitchatChannelLabel(room.geohash)
+        const previewHidden = Boolean(
+          room.lastSenderPubkey &&
+            (engine.isPeerBlocked(room.lastSenderPubkey) ||
+              (engine.strictWhitelistMode && !engine.isTrusted(room.lastSenderPubkey)))
+        )
+        const safePreview = previewHidden ? '' : room.lastPreview
+        list.push({
+          id: `pulse-${room.geohash}`,
+          group: 'Active Rooms',
+          title: `${displayLabel}${!isTopic && room.nearestCity ? ` · ${room.nearestCity}` : ''}`,
+          subtitle: `${room.peerCount} ${room.peerCount === 1 ? 'person' : 'people'}${safePreview ? ` · ${safePreview}` : isTopic ? ' · Topic' : ''}`,
+          keywords: `active live room bitchat ${isTopic ? 'topic' : 'geo'} ${room.geohash} ${displayLabel} ${room.nearestCity ?? ''}`,
+          badge: isTopic ? 'TOPIC' : 'LIVE',
+          icon: isTopic ? (
+            <Hash size={15} style={{ color: 'var(--accent)' }} />
+          ) : (
+            <Globe size={15} style={{ color: 'var(--accent)' }} />
+          ),
+          run: () => {
+            onTuneChannel(room.geohash)
+            onClose()
+          },
+        })
+      }
 
-    // Popular Named Topic Channels
-    for (const topic of POPULAR_TOPIC_CHANNELS) {
-      const topicKey = makeTopicChannelKey(topic.slug) ?? `topic:${topic.slug}`
-      if (activePulseKeys.has(topicKey)) continue
-      list.push({
-        id: `topic-popular-${topic.slug}`,
-        group: 'Topic Channels',
-        title: topic.label,
-        subtitle: topic.description,
-        keywords: `topic bitchat named channel ${topic.slug} ${topic.label} ${topic.description}`,
-        badge: 'TOPIC',
-        icon: <Hash size={15} style={{ color: 'var(--accent)' }} />,
-        run: () => {
-          onTuneChannel(topicKey)
-          onClose()
-        },
-      })
-    }
+      // Popular Named Topic Channels
+      for (const topic of POPULAR_TOPIC_CHANNELS) {
+        const topicKey = makeTopicChannelKey(topic.slug) ?? `topic:${topic.slug}`
+        if (activePulseKeys.has(topicKey)) continue
+        list.push({
+          id: `topic-popular-${topic.slug}`,
+          group: 'Topic Channels',
+          title: topic.label,
+          subtitle: topic.description,
+          keywords: `topic bitchat named channel ${topic.slug} ${topic.label} ${topic.description}`,
+          badge: 'TOPIC',
+          icon: <Hash size={15} style={{ color: 'var(--accent)' }} />,
+          run: () => {
+            onTuneChannel(topicKey)
+            onClose()
+          },
+        })
+      }
 
-    // Cities
-    for (const city of engine.quickCities) {
-      list.push({
-        id: `city-${city.geohash}`,
-        group: 'Places',
-        title: `${city.name} (#${city.geohash})`,
-        subtitle: city.region,
-        keywords: `${city.name} ${city.region} ${city.geohash}`,
-        icon: <Globe size={15} />,
-        run: () => {
-          onTuneChannel(city.geohash)
-          onClose()
-        },
-      })
+      // Cities
+      for (const city of engine.quickCities) {
+        list.push({
+          id: `city-${city.geohash}`,
+          group: 'Places',
+          title: `${city.name} (#${city.geohash})`,
+          subtitle: city.region,
+          keywords: `${city.name} ${city.region} ${city.geohash}`,
+          icon: <Globe size={15} />,
+          run: () => {
+            onTuneChannel(city.geohash)
+            onClose()
+          },
+        })
+      }
     }
 
     // Active Call Actions
@@ -744,7 +751,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           void engine.calls.startDmCall(dm.peerPubkey, 'audio', dm.peerNickname)
         },
       })
-    } else if (engine.activeView.type === 'channel') {
+    } else if (BITCHAT_ENABLED && engine.activeView.type === 'channel') {
       const gh = engine.activeGeohash
       const isTopic = isTopicChannel(gh)
       const bitchatLabel = formatBitchatChannelLabel(gh)
@@ -866,24 +873,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             },
           ]
         : []),
-      {
-        id: 'act-expand-radar',
-        group: 'Actions',
-        title: 'Open Full Map',
-        subtitle: 'Interactive zoomable geohash map & live rooms',
-        keywords: 'map radar fullscreen zoom geohash world explore',
-        icon: <MapIcon size={15} />,
-        run: () => {
-          onClose()
-          onExpandRadar()
-        },
-      },
+      ...(BITCHAT_ENABLED
+        ? [
+            {
+              id: 'act-expand-radar',
+              group: 'Actions',
+              title: 'Open Full Map',
+              subtitle: 'Interactive zoomable geohash map & live rooms',
+              keywords: 'map radar fullscreen zoom geohash world explore',
+              icon: <MapIcon size={15} />,
+              run: () => {
+                onClose()
+                onExpandRadar()
+              },
+            },
+          ]
+        : []),
       {
         id: 'act-room-info',
         group: 'Actions',
         title: 'Chat Info & People',
-        subtitle: 'View room details, people online, and precision zoom',
-        keywords: 'info people peers members room details precision zoom',
+        subtitle: BITCHAT_ENABLED
+          ? 'View room details, people online, and precision zoom'
+          : 'View conversation details and people online',
+        keywords: BITCHAT_ENABLED
+          ? 'info people peers members room details precision zoom'
+          : 'info people peers members conversation details',
         icon: <Info size={15} />,
         run: () => {
           onClose()
@@ -894,8 +909,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-gps',
         group: 'Actions',
         title: 'Locate Me (GPS)',
-        subtitle: 'Join the local geohash room for your area',
-        keywords: 'gps location locate nearby physical local',
+        subtitle: BITCHAT_ENABLED
+          ? 'Join the local geohash room for your area'
+          : 'Find your current position on the 3D Globe',
+        keywords: BITCHAT_ENABLED
+          ? 'gps location locate nearby physical local'
+          : 'gps location locate earth globe coordinates',
         icon: <Crosshair size={15} />,
         run: () => {
           onClose()
@@ -956,7 +975,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             ? 'Send a live test push alert to this device'
             : engine.notifications.isIosRequiresInstall
               ? 'Add Agnostr to your Home Screen first to enable iOS push alerts'
-              : 'Allow push notifications for DMs, groups, rooms, and calls',
+              : BITCHAT_ENABLED
+                ? 'Allow push notifications for DMs, groups, rooms, and calls'
+                : 'Allow push notifications for DMs, groups, Agora, and calls',
         keywords: 'notifications push alerts enable test permission bell',
         badge:
           engine.notifications.permission === 'granted'
@@ -1128,7 +1149,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         title: 'Notification Settings',
         subtitle:
           engine.notifications.permission === 'granted' && engine.notifications.settings.enabled
-            ? 'Push alerts ON · DMs, DM call ringing, groups & Geo Bitchat'
+            ? BITCHAT_ENABLED
+              ? 'Push alerts ON · DMs, DM call ringing, groups & Geo Bitchat'
+              : 'Push alerts ON · DMs, DM call ringing, groups & Agora'
             : 'Configure push alerts, DM call ringing & optional Web Push bridge',
         keywords: 'notifications settings push alerts ringtone call ringing vapid bridge bell',
         badge:
@@ -1157,7 +1180,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-settings-profile',
         group: 'Settings',
         title: 'Profile & Identity Settings',
-        subtitle: 'Nickname, keys, signer mode, and per-room privacy keys',
+        subtitle: BITCHAT_ENABLED
+          ? 'Nickname, keys, signer mode, and per-room privacy keys'
+          : 'Nickname, photo, keys, signer mode, and saved profiles',
         keywords: 'profile identity key nsec npub nip07 settings account',
         icon: <Key size={15} />,
         run: () => {
@@ -1303,19 +1328,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     // Slash commands
-    for (const cmd of engine.commands) {
-      list.push({
-        id: `cmd-${cmd.name}`,
-        group: 'Slash Commands',
-        title: `/${cmd.name}`,
-        subtitle: `${cmd.usage} — ${cmd.description}`,
-        keywords: `command slash /${cmd.name} ${cmd.aliases.join(' ')} ${cmd.description}`,
-        icon: <Terminal size={15} />,
-        run: () => {
-          onRunCommand(`/${cmd.name}`)
-          onClose()
-        },
-      })
+    if (BITCHAT_ENABLED) {
+      for (const cmd of engine.commands) {
+        list.push({
+          id: `cmd-${cmd.name}`,
+          group: 'Slash Commands',
+          title: `/${cmd.name}`,
+          subtitle: `${cmd.usage} — ${cmd.description}`,
+          keywords: `command slash /${cmd.name} ${cmd.aliases.join(' ')} ${cmd.description}`,
+          icon: <Terminal size={15} />,
+          run: () => {
+            onRunCommand(`/${cmd.name}`)
+            onClose()
+          },
+        })
+      }
     }
 
     if (!q) return list
@@ -1411,7 +1438,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 entries[clampedIdx]?.run()
               }
             }}
-            placeholder="Search Agora, rooms, groups, #geohash, #topic, or actions…"
+            placeholder={
+              BITCHAT_ENABLED
+                ? 'Search Agora, rooms, groups, #geohash, #topic, or actions…'
+                : 'Search Agora, people, groups, Agmail, or actions…'
+            }
           />
           <kbd className="ag-kbd">ESC</kbd>
         </div>
@@ -1420,7 +1451,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           {entries.length === 0 ? (
             <div className="ag-conv-empty" style={{ padding: '1.5rem' }}>
               <p>
-                No matches. Type any geohash (<code>9q8y</code>) or topic (<code>#bitcoin</code>, <code>topic:tech</code>) to jump right in.
+                {BITCHAT_ENABLED ? (
+                  <>
+                    No matches. Type any geohash (<code>9q8y</code>) or topic (<code>#bitcoin</code>, <code>topic:tech</code>) to jump right in.
+                  </>
+                ) : (
+                  'No matches found. Try searching for a person, group, workspace, or setting.'
+                )}
               </p>
             </div>
           ) : (

@@ -38,6 +38,7 @@ import {
   isVoiceRecordingSupported,
   revokeVoicePreviewUrl,
 } from '../lib/voiceRecorder'
+import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import { formatBitchatChannelLabel } from '../lib/bitchatChannel'
 import { KeyedFifoQueue } from '../lib/sendQueue'
 import { useBackHandler } from '../hooks/useBackNavigation'
@@ -307,7 +308,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // Compute slash-command or @mention autocomplete state
   const autocomplete: AutocompleteMode = useMemo(() => {
-    if (!isDm && !isServer && draft.startsWith('/') && !draft.includes('\n')) {
+    if (BITCHAT_ENABLED && !isDm && !isServer && draft.startsWith('/') && !draft.includes('\n')) {
       const firstSpace = draft.indexOf(' ')
       if (firstSpace === -1) {
         const q = draft.slice(1).toLowerCase()
@@ -1187,7 +1188,9 @@ export const Composer: React.FC<ComposerProps> = ({
         ? `Message ${dmThread.peerNickname}…`
         : isServer && activeChannel
           ? `Message #${activeChannel.name}…`
-          : `Message ${formatBitchatChannelLabel(engine.activeGeohash)}…`
+          : BITCHAT_ENABLED
+            ? `Message ${formatBitchatChannelLabel(engine.activeGeohash)}…`
+            : 'Message…'
 
   const hasContentToSend =
     draft.trim().length > 0 || pendingImage !== null || pendingTorrentFile !== null
@@ -1279,7 +1282,9 @@ export const Composer: React.FC<ComposerProps> = ({
               <span>
                 {isServer && activeServer
                   ? activeServer.name
-                  : formatBitchatChannelLabel(engine.activeGeohash)}
+                  : BITCHAT_ENABLED
+                    ? formatBitchatChannelLabel(engine.activeGeohash)
+                    : 'People'}
               </span>
               <span>Tab or Enter</span>
             </div>

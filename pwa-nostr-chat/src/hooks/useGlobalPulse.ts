@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Event as NostrEvent } from 'nostr-tools'
 import type { PulseBubbleMessage, PulseRoom } from '../types/protocol.ts'
+import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   extractGeohashTag,
   extractTopicChannelTag,
@@ -538,6 +539,7 @@ export function useGlobalPulse(
 
   const recordRoomMessage = useCallback(
     (input: RecordRoomMessageInput) => {
+      if (!BITCHAT_ENABLED) return
       const roomKey = input.geohash.trim().toLowerCase()
       const pk = input.pubkey.trim().toLowerCase()
       const preview = input.preview.trim().slice(0, 96)
@@ -575,6 +577,7 @@ export function useGlobalPulse(
   )
 
   const getRoomEvents = useCallback((roomKey: string): NostrEvent[] => {
+    if (!BITCHAT_ENABLED) return []
     const key = roomKey.trim().toLowerCase()
     if (!key) return []
     const room = roomsRef.current.get(key)
@@ -615,7 +618,7 @@ export function useGlobalPulse(
   )
 
   useEffect(() => {
-    if (!pool || !enabled) return
+    if (!BITCHAT_ENABLED || !pool || !enabled) return
 
     let cancelled = false
     const since = Math.floor(Date.now() / 1000) - 600
@@ -738,5 +741,11 @@ export function useGlobalPulse(
     setPulseRooms([])
   }, [])
 
-  return { pulseRooms, recordRoomMessage, getRoomEvents, clearRoomMessages, clearPulse }
+  return {
+    pulseRooms: BITCHAT_ENABLED ? pulseRooms : [],
+    recordRoomMessage,
+    getRoomEvents,
+    clearRoomMessages,
+    clearPulse,
+  }
 }
