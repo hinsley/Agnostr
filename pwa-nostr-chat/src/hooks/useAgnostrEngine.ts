@@ -1,7 +1,13 @@
 import { isNativeAndroidBuild } from '../lib/appPlatform.ts'
 import { useNearbyRuntime } from './useNearbyRuntime.ts'
 import { isGatewayGeohash, isTorrentBridgeEvent } from '../lib/nearby/gatewayPolicy.ts'
-import { acceptChatEcho, chatRetries, isUnconfirmed, publishChatWire } from '../lib/chatDelivery.ts'
+import {
+  acceptChatEcho,
+  buildDeliveryFailureInfo,
+  chatRetries,
+  isUnconfirmed,
+  publishChatWire,
+} from '../lib/chatDelivery.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
 import type { NotificationFilterMode, PushPokePayload } from '../types/notifications.ts'
@@ -9,6 +15,7 @@ import type {
   ActiveView,
   AgnostrEngine,
   AppSettings,
+  DeliveryFailureInfo,
   DmProtocol,
   DmSendContext,
   GeoMessage,
@@ -22,6 +29,7 @@ import type {
   ProfileSwitcherEngine,
   BitchatChannelPreview,
   RecordedVoiceMemo,
+  RelayRejectionDetail,
   RelayTelemetry,
   SignMode,
   ThemeId,
@@ -4498,25 +4506,32 @@ export function useAgnostrEngine(): AgnostrEngine {
         discarded = true
         removeUnconfirmedChannelMessage(gh, tempId)
       }
+      let attemptNum = 0
       const attempt = async (): Promise<boolean> => {
+        attemptNum += 1
         let activeMsgId = tempId
+        let failureStage: DeliveryFailureInfo['stage'] = 'network'
+        let prePublishRejected: RelayRejectionDetail[] = []
         const isCancelled = () =>
           discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         try {
           updateChannelMessages(gh, (prev) => prev.map((m) =>
-            m.id === tempId ? { ...m, deliveryStatus: 'sending' } : m
+            m.id === tempId ? { ...m, deliveryStatus: 'sending', deliveryFailure: undefined } : m
           ), { allowBackgroundPersist: true })
           const latestRelays = activeGeohashRef.current === gh ? relaySelectionRef.current.channelRelays : []
+          const combinedRelays = [...new Set([...targetRelays, ...latestRelays])]
           const mesh = nearbyRef.current.api()
           const hasGateway = !isTopic && !isNonEarth && isGatewayGeohash(gh) && Boolean(mesh?.hasGateway())
           const directReady = !(hasGateway && typeof navigator !== 'undefined' && navigator.onLine === false) &&
-            await pool.waitForChatRelay([...targetRelays, ...latestRelays])
+            await pool.waitForChatRelay(combinedRelays)
           const viaGateway = !directReady && hasGateway
           if (!directReady && !viaGateway) {
+            prePublishRejected = pool.getRelayDiagnosticReasons(combinedRelays)
             throw new Error('No connected relay or Bluetooth gateway is available.')
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          failureStage = 'sign'
           const template = isTopic
             ? buildNamedBitchatChatTemplate({
                 content,
@@ -4554,8 +4569,11 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (!signed) throw new Error('Bluetooth gateway messages must be public text under 480 bytes.')
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
 
-          if (viaGateway && !await mesh?.sendThroughGateway(signed, gh)) {
-            throw new Error('No Bluetooth link queued your message. Try again when a gateway is nearby.')
+          if (viaGateway) {
+            failureStage = 'network'
+            if (!await mesh?.sendThroughGateway(signed, gh)) {
+              throw new Error('No Bluetooth link queued your message. Try again when a gateway is nearby.')
+            }
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           activeMsgId = signed.id
@@ -4589,16 +4607,29 @@ export function useAgnostrEngine(): AgnostrEngine {
             discarded = true
             removeUnconfirmedChannelMessage(gh, signed.id)
           }
+          const signedEventBytes = JSON.stringify(signed).length
           return await publishChatWire({
             rowId: signed.id,
             publish: (ack) => pool.publish([...new Set([...targetRelays, ...(activeGeohashRef.current === gh ? relaySelectionRef.current.channelRelays : [])])], signed, undefined, ack),
+            meta: () => ({
+              eventKind: signed.kind,
+              eventCreatedAt: signed.created_at,
+              eventBytes: signedEventBytes,
+              protocol: 'Channel',
+            }),
             isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: queueAttempt,
-            update: (deliveryStatus, relayCount) => updateChannelMessages(
+            update: (deliveryStatus, relayCount, failure) => updateChannelMessages(
               gh,
               (prev) => sortChannelMessagesWithPending(prev.map((m) =>
                 m.id !== signed.id || (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
-                    ? m : { ...m, deliveryStatus, relayCount: Math.max(m.relayCount ?? 0, relayCount) }
+                    ? m
+                    : {
+                        ...m,
+                        deliveryStatus,
+                        relayCount: Math.max(m.relayCount ?? 0, relayCount),
+                        deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
+                      }
               ), 'pending-bitchat-'),
               { allowBackgroundPersist: true }
             ),
@@ -4675,9 +4706,17 @@ export function useAgnostrEngine(): AgnostrEngine {
           })
         } catch (err) {
           if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
+            const failure = buildDeliveryFailureInfo({
+              stage: failureStage,
+              error: err,
+              attemptCount: attemptNum,
+              rejectedRelays: prePublishRejected,
+              meta: { protocol: 'Channel' },
+            })
             if (activeMsgId === tempId) {
               chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
             }
+            chatRetries.setFailure(activeMsgId, failure)
             updateChannelMessages(
               gh,
               (prev) => {
@@ -4688,6 +4727,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                   return {
                     ...m,
                     deliveryStatus: 'failed' as GeoMessage['deliveryStatus'],
+                    deliveryFailure: failure,
                   }
                 })
                 return changed ? next : null
@@ -4697,8 +4737,8 @@ export function useAgnostrEngine(): AgnostrEngine {
             pushToast(
               'error',
               'Message failed to send',
-              err instanceof Error ? err.message : 'Unable to sign event.',
-              tempId
+              failure.summary,
+              activeMsgId
             )
           }
           return false
@@ -5717,8 +5757,12 @@ export function useAgnostrEngine(): AgnostrEngine {
         removeUnconfirmedChannelMessage(gh, tempId)
       }
 
+      let voiceAttemptNum = 0
       const attempt = async (): Promise<boolean> => {
+        voiceAttemptNum += 1
         let activeMsgId = tempId
+        let failureStage: DeliveryFailureInfo['stage'] = 'upload'
+        let prePublishRejected: RelayRejectionDetail[] = []
         const isCancelled = () =>
           discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
@@ -5731,13 +5775,14 @@ export function useAgnostrEngine(): AgnostrEngine {
             (prev) =>
               prev.map((m) =>
                 m.id === tempId && m.deliveryStatus !== 'sent'
-                  ? { ...m, deliveryStatus: 'sending' }
+                  ? { ...m, deliveryStatus: 'sending', deliveryFailure: undefined }
                   : m
               ),
             { allowBackgroundPersist: true }
           )
 
           if (!uploadedAttachment) {
+            failureStage = 'upload'
             const rawBytes = new Uint8Array(await recorded.blob.arrayBuffer())
 
             // Public geohash/topic channel: upload audio to Blossom + publish with NIP-92 imeta
@@ -5796,9 +5841,12 @@ export function useAgnostrEngine(): AgnostrEngine {
           }
 
           const attachment = uploadedAttachment
+          failureStage = 'network'
           const latestRelays =
             activeGeohashRef.current === gh ? relaySelectionRef.current.channelRelays : []
-          if (!(await pool.waitForChatRelay([...targetRelays, ...latestRelays]))) {
+          const combinedVoiceRelays = [...new Set([...targetRelays, ...latestRelays])]
+          if (!(await pool.waitForChatRelay(combinedVoiceRelays))) {
+            prePublishRejected = pool.getRelayDiagnosticReasons(combinedVoiceRelays)
             throw new Error('No connected relay is available.')
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
@@ -5806,6 +5854,7 @@ export function useAgnostrEngine(): AgnostrEngine {
             return false
           }
 
+          failureStage = 'sign'
           setVoiceSendPhase('signing')
           const content = cleanCaption ? `${cleanCaption}\n${attachment.url}` : attachment.url
           const template = isTopic
@@ -5879,6 +5928,7 @@ export function useAgnostrEngine(): AgnostrEngine {
             releaseOptimisticVoiceUrl(optimisticUrl, true)
             removeUnconfirmedChannelMessage(gh, signed.id)
           }
+          const signedVoiceBytes = JSON.stringify(signed).length
           return await publishChatWire({
             rowId: signed.id,
             publish: (ack) =>
@@ -5895,9 +5945,15 @@ export function useAgnostrEngine(): AgnostrEngine {
                 undefined,
                 ack
               ),
+            meta: () => ({
+              eventKind: signed.kind,
+              eventCreatedAt: signed.created_at,
+              eventBytes: signedVoiceBytes,
+              protocol: 'Channel',
+            }),
             isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: queueAttempt,
-            update: (deliveryStatus, relayCount) =>
+            update: (deliveryStatus, relayCount, failure) =>
               updateChannelMessages(
                 gh,
                 (prev) =>
@@ -5905,7 +5961,12 @@ export function useAgnostrEngine(): AgnostrEngine {
                     prev.map((m) =>
                       m.id !== signed.id || (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
                         ? m
-                        : { ...m, deliveryStatus, relayCount: Math.max(m.relayCount ?? 0, relayCount) }
+                        : {
+                            ...m,
+                            deliveryStatus,
+                            relayCount: Math.max(m.relayCount ?? 0, relayCount),
+                            deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
+                          }
                     ),
                     'pending-bitchat-'
                   ),
@@ -5949,9 +6010,17 @@ export function useAgnostrEngine(): AgnostrEngine {
           })
         } catch (err) {
           if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
+            const failure = buildDeliveryFailureInfo({
+              stage: failureStage,
+              error: err,
+              attemptCount: voiceAttemptNum,
+              rejectedRelays: prePublishRejected,
+              meta: { protocol: 'Channel' },
+            })
             if (activeMsgId === tempId) {
               chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
             }
+            chatRetries.setFailure(activeMsgId, failure)
             updateChannelMessages(
               gh,
               (prev) => {
@@ -5964,6 +6033,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                   return {
                     ...m,
                     deliveryStatus: 'failed' as GeoMessage['deliveryStatus'],
+                    deliveryFailure: failure,
                   }
                 })
                 return changed ? next : null
@@ -5973,7 +6043,7 @@ export function useAgnostrEngine(): AgnostrEngine {
             pushToast(
               'error',
               'Voice memo failed',
-              err instanceof Error ? err.message : 'Unable to upload voice memo.',
+              failure.summary,
               activeMsgId
             )
           } else {
@@ -6354,6 +6424,7 @@ export function useAgnostrEngine(): AgnostrEngine {
               return false
             }
             let signedMsgId: string | null = null
+            let failureStage: DeliveryFailureInfo['stage'] = 'upload'
             try {
               const rawBytes = new Uint8Array(await image.blob.arrayBuffer())
 
@@ -6377,6 +6448,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                 server: upload.server,
               }
 
+              failureStage = 'sign'
               setVoiceSendPhase('signing')
               const content = cleanCaption ? `${cleanCaption}\n${upload.url}` : upload.url
               const template = isTopic
@@ -6469,18 +6541,31 @@ export function useAgnostrEngine(): AgnostrEngine {
 
               setVoiceSendPhase('publishing')
               let discarded = false
+              const signedImgBytes = JSON.stringify(signed).length
               return await publishChatWire({
                 rowId: signed.id,
                 publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
+                meta: () => ({
+                  eventKind: signed.kind,
+                  eventCreatedAt: signed.created_at,
+                  eventBytes: signedImgBytes,
+                  protocol: 'Channel',
+                }),
                 isCurrent: () =>
                   !discarded &&
                   !chatRetries.isDiscarded(signed.id) &&
                   identityManager.getWipeGeneration() === wipeGen,
                 queueRetry: (replay) => bitchatSendQueueRef.current.enqueue(`bitchat:${gh}`, replay, () => false),
-                update: (deliveryStatus, relayCount) => updateChannelMessages(gh, (prev) =>
+                update: (deliveryStatus, relayCount, failure) => updateChannelMessages(gh, (prev) =>
                   sortChannelMessagesWithPending(prev.map((m) =>
                     m.id !== signed.id || (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
-                    ? m : { ...m, deliveryStatus, relayCount: Math.max(m.relayCount ?? 0, relayCount) }
+                    ? m
+                    : {
+                        ...m,
+                        deliveryStatus,
+                        relayCount: Math.max(m.relayCount ?? 0, relayCount),
+                        deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
+                      }
                   ), 'pending-bitchat-'), { allowBackgroundPersist: true }),
                 onFailure: (reason) => pushToast('error', 'Image publish failed', reason, signed.id),
                 onDiscard: () => {
@@ -6493,7 +6578,14 @@ export function useAgnostrEngine(): AgnostrEngine {
                 (!signedMsgId || !chatRetries.isDiscarded(signedMsgId)) &&
                 identityManager.getWipeGeneration() === wipeGen
               ) {
+                const failure = buildDeliveryFailureInfo({
+                  stage: failureStage,
+                  error: err,
+                  attemptCount: 1,
+                  meta: { protocol: 'Channel' },
+                })
                 if (signedMsgId) {
+                  chatRetries.setFailure(signedMsgId, failure)
                   updateChannelMessages(
                     gh,
                     (prev) => {
@@ -6504,6 +6596,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                         return {
                           ...m,
                           deliveryStatus: 'failed' as GeoMessage['deliveryStatus'],
+                          deliveryFailure: failure,
                         }
                       })
                       return changed ? next : null
@@ -6514,7 +6607,8 @@ export function useAgnostrEngine(): AgnostrEngine {
                 pushToast(
                   'error',
                   'Image upload failed',
-                  err instanceof Error ? err.message : 'Unable to upload image.'
+                  failure.summary,
+                  signedMsgId ?? undefined
                 )
               }
               return false
@@ -6816,16 +6910,23 @@ export function useAgnostrEngine(): AgnostrEngine {
 
               setVoiceSendPhase('publishing')
               let discarded = false
+              const signedTorrentBytes = JSON.stringify(signed).length
               const ok = await publishChatWire({
                 rowId: signed.id,
                 publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
+                meta: () => ({
+                  eventKind: signed.kind,
+                  eventCreatedAt: signed.created_at,
+                  eventBytes: signedTorrentBytes,
+                  protocol: 'Channel',
+                }),
                 isCurrent: () =>
                   !discarded &&
                   !chatRetries.isDiscarded(signed.id) &&
                   identityManager.getWipeGeneration() === wipeGen,
                 queueRetry: (replay) =>
                   bitchatSendQueueRef.current.enqueue(`bitchat:${gh}`, replay, () => false),
-                update: (deliveryStatus, relayCount) =>
+                update: (deliveryStatus, relayCount, failure) =>
                   updateChannelMessages(
                     gh,
                     (prev) =>
@@ -6838,6 +6939,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                                 ...m,
                                 deliveryStatus,
                                 relayCount: Math.max(m.relayCount ?? 0, relayCount),
+                                deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
                               }
                         ),
                         'pending-bitchat-'
@@ -6864,7 +6966,14 @@ export function useAgnostrEngine(): AgnostrEngine {
                 (!signedMsgId || !chatRetries.isDiscarded(signedMsgId)) &&
                 identityManager.getWipeGeneration() === wipeGen
               ) {
+                const failure = buildDeliveryFailureInfo({
+                  stage: 'sign',
+                  error: err,
+                  attemptCount: 1,
+                  meta: { protocol: 'Channel' },
+                })
                 if (signedMsgId) {
+                  chatRetries.setFailure(signedMsgId, failure)
                   updateChannelMessages(
                     gh,
                     (prev) => {
@@ -6875,6 +6984,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                         return {
                           ...m,
                           deliveryStatus: 'failed' as GeoMessage['deliveryStatus'],
+                          deliveryFailure: failure,
                         }
                       })
                       return changed ? next : null
@@ -6885,7 +6995,8 @@ export function useAgnostrEngine(): AgnostrEngine {
                 pushToast(
                   'error',
                   'File share failed',
-                  err instanceof Error ? err.message : 'Unable to share file.'
+                  failure.summary,
+                  signedMsgId ?? undefined
                 )
               }
               return false

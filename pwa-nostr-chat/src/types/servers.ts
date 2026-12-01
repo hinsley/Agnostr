@@ -1,4 +1,5 @@
 import type {
+  DeliveryFailureInfo,
   ImageAttachment,
   MessageDeliveryStatus,
   PreparedImage,
@@ -281,6 +282,7 @@ export interface ServerMessage {
   torrentAttachment?: TorrentAttachment
   deliveryStatus?: MessageDeliveryStatus
   relayCount?: number
+  deliveryFailure?: DeliveryFailureInfo
   epoch?: number
   roleBadge?: { id: string; name: string; color: string }
   editedAt?: number

@@ -8,8 +8,10 @@ import {
   normalizeBitchatChannelKey,
   normalizeTopicSlug,
 } from '../lib/bitchatChannel.ts'
+import { CALL_SIGNALING_RELAYS } from '../lib/callSignaling.ts'
 import { isAutoAnonNickname } from '../lib/deviceSync.ts'
 import { normalizeGeohash } from '../lib/geohash.ts'
+import { isBlockedRelayUrl } from '../lib/geoRelays.ts'
 import { formatDisplayHandle, type IdentityManager, type SigningKeyMaterial } from '../lib/identity.ts'
 import type { PresenceTracker } from '../lib/presenceService.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
@@ -18,7 +20,7 @@ import {
   buildGeoTypingEvent,
   buildServerTypingEvent,
   DM_TYPING_TAG,
-  getServerTypingScopeTag,
+  getServerTypingRoomTag,
   KIND_TYPING_INDICATOR,
   MAX_TYPING_EVENT_AGE_SEC,
   parseDmTypingEvent,
@@ -65,6 +67,47 @@ interface OutgoingScopeSnapshot {
 
 const MAX_VISIBLE_TYPING_PEERS = 16
 const MAX_SEEN_TYPING_EVENT_IDS = 200
+const MAX_GROUP_TYPING_RELAYS = 8
+
+function buildGroupTypingRelays(
+  server: ServerSummary,
+  fallbackRelays: readonly string[],
+): string[] {
+  const scopedRelays =
+    server.kind === 'nip29'
+      ? server.relayUrl
+        ? [server.relayUrl, ...server.relays]
+        : server.relays
+      : server.relays.length > 0
+        ? server.relays
+        : fallbackRelays
+
+  const out: string[] = []
+  const seen = new Set<string>()
+  const addRelay = (raw: string) => {
+    if (typeof raw !== 'string') return
+    const clean = raw.trim()
+    if (!clean || isBlockedRelayUrl(clean)) return
+    const key = clean.replace(/\/+$/, '').toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(clean)
+  }
+
+  for (const url of scopedRelays) {
+    if (out.length >= 4) break
+    addRelay(url)
+  }
+  for (const url of CALL_SIGNALING_RELAYS) {
+    if (out.length >= MAX_GROUP_TYPING_RELAYS) break
+    addRelay(url)
+  }
+  for (const url of scopedRelays) {
+    if (out.length >= MAX_GROUP_TYPING_RELAYS) break
+    addRelay(url)
+  }
+  return out
+}
 
 function pickBestTypingNickname(
   pubkey: string,
@@ -123,17 +166,7 @@ export function useTypingIndicators(
     if (activeView.type === 'channel') return Array.from(new Set(channelRelays))
     if (activeView.type === 'server') {
       if (!activeServer || activeServer.id !== activeView.serverId) return []
-      const scopedRelays =
-        activeServer.kind === 'nip29'
-          ? activeServer.relayUrl
-            ? [activeServer.relayUrl]
-            : activeServer.relays
-          : activeServer.relays.length > 0
-            ? activeServer.relays
-            : dmRelays
-      return Array.from(
-        new Set(scopedRelays.filter((r) => typeof r === 'string' && r.trim().length > 0))
-      )
+      return buildGroupTypingRelays(activeServer, dmRelays)
     }
     return Array.from(new Set(dmRelays))
   }, [activeView, activeServer, channelRelays, dmRelays])
@@ -400,6 +433,10 @@ export function useTypingIndicators(
   const activeServerGroupId = activeServer?.groupId ?? ''
   const activeServerEncrypted = Boolean(activeServer?.encrypted)
   const activeServerKeyB64 = activeServer?.encryptionKeyB64 ?? ''
+  const activeServerV2Epoch = activeServer?.v2Epoch ?? 0
+  const activeServerHasKey = Boolean(
+    activeServer?.v2EpochSecretB64 || activeServer?.encryptionKeyB64
+  )
 
   useEffect(() => {
     // Immediately clear visible typing peers on view/channel/peer/identity switch
@@ -459,12 +496,11 @@ export function useTypingIndicators(
     } else if (view.type === 'server') {
       const srv = activeServerRef.current
       if (!srv || srv.id !== view.serverId) return sendStopOnCleanup
-      const scopeTag = getServerTypingScopeTag(srv)
-      if (!scopeTag) return sendStopOnCleanup
+      const roomTag = getServerTypingRoomTag(srv)
+      if (!roomTag) return sendStopOnCleanup
       filters.push({
         kinds: [KIND_TYPING_INDICATOR],
-        '#h': [scopeTag],
-        '#t': [TYPING_TAG],
+        '#t': [roomTag],
         since,
         limit: 20,
       })
@@ -486,7 +522,6 @@ export function useTypingIndicators(
 
     let cancelled = false
     const seenEventIds = new Set<string>()
-    const serverSnapshot = activeServerRef.current
 
     const unsub = pool.subscribe(
       `agnostr-typing-${++subSeqRef.current}`,
@@ -517,8 +552,9 @@ export function useTypingIndicators(
           }
 
           if (view.type === 'server') {
-            if (!serverSnapshot || serverSnapshot.id !== view.serverId) return
-            void parseServerTypingEvent(ev, serverSnapshot, view.channelId).then((parsed) => {
+            const liveServer = activeServerRef.current
+            if (!liveServer || liveServer.id !== view.serverId) return
+            void parseServerTypingEvent(ev, liveServer, view.channelId).then((parsed) => {
               if (cancelled || !parsed) return
               if (parsed.state === 'stop') {
                 clearPeerTyping(parsed.pubkey)
@@ -562,6 +598,8 @@ export function useTypingIndicators(
     activeServerGroupId,
     activeServerEncrypted,
     activeServerKeyB64,
+    activeServerV2Epoch,
+    activeServerHasKey,
     identityManager,
     clearIdleStopTimer,
     publishTypingForScope,

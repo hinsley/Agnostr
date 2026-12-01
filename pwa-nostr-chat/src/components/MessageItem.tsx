@@ -1,4 +1,13 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
@@ -12,6 +21,7 @@ import {
   ExternalLink,
   Hash,
   Image as ImageIcon,
+  Info,
   Languages,
   Link2,
   Loader2,
@@ -45,6 +55,7 @@ import type {
 import type { CashuTokenPreview, ZapReceiptSummary, ZapTarget } from '../types/wallet'
 import { clientAvatarRingClass } from '../lib/bitchatProtocol'
 import { decodeCashuTokenPreview, extractCashuTokensFromText } from '../lib/cashuWallet'
+import { chatRetries } from '../lib/chatDelivery'
 import { usePinnedReactions } from '../lib/reactionEmojis'
 import { parseAgoraShareUrl } from '../lib/shareLinks'
 import { formatTorrentFallbackText } from '../lib/torrentProtocol'
@@ -58,6 +69,8 @@ import { ReactionPickerPopover } from './ReactionPickerPopover'
 import { requestUntrustedLinkOpen, tryOpenInternalAgoraLink } from './UntrustedLinkModal'
 import { VoiceMemoPlayer } from './VoiceMemoPlayer'
 import { ImageAttachmentCard, type LightboxImagePayload } from './ImageAttachmentCard'
+
+const MessageFailureDetails = lazy(() => import('./MessageFailureDetails'))
 import { TorrentAttachmentCard } from './TorrentAttachmentCard'
 import { PostEmbedCard } from './PostEmbedCard'
 import { extractPostEmbedLinks } from '../lib/postEmbed'
@@ -595,6 +608,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     const confirmDelete = confirmDeleteMsgId === message.id
     const [localEditing, setLocalEditing] = useState(false)
     const editing = isEditing !== undefined ? isEditing : localEditing
+    const [failureDetailsMsgId, setFailureDetailsMsgId] = useState<string | null>(null)
     const quickPickerWrapRef = useRef<HTMLDivElement | null>(null)
     const reactBtnRef = useRef<HTMLButtonElement | null>(null)
     const quickPopoverRef = useRef<HTMLDivElement | null>(null)
@@ -1144,7 +1158,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       const target = e.target as HTMLElement | null
       if (
         target?.closest(
-          'button, a, img, audio, video, input, .ag-voice-waveform, .ag-codeblock-copy, .ag-nostr-chip, .ag-post-embed'
+          'button, a, img, audio, video, input, .ag-voice-waveform, .ag-codeblock-copy, .ag-nostr-chip, .ag-post-embed, .ag-msg-fail-details'
         )
       ) {
         return
@@ -1155,8 +1169,18 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       onToggleActions(actionsRevealed ? null : message.id)
     }
 
+    const failureInfo =
+      message.isOwn && message.deliveryStatus === 'failed'
+        ? (message.deliveryFailure ?? chatRetries.getFailure(message.id))
+        : undefined
+    const showFailureDetails = Boolean(
+      failureInfo && message.deliveryStatus === 'failed' && failureDetailsMsgId === message.id
+    )
+
     const failedActionsBar =
-      message.isOwn && message.deliveryStatus === 'failed' && (onRetrySend || onDiscardFailed) ? (
+      message.isOwn &&
+      message.deliveryStatus === 'failed' &&
+      (onRetrySend || onDiscardFailed || failureInfo) ? (
         <span className="ag-msg-failed-actions" role="group" aria-label="Failed message actions">
           {onRetrySend && (
             <button
@@ -1186,6 +1210,21 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
             >
               <Trash2 size={11} aria-hidden="true" />
               <span>Delete</span>
+            </button>
+          )}
+          {failureInfo && (
+            <button
+              type="button"
+              className={`ag-msg-failed-info-btn ${showFailureDetails ? 'is-open' : ''}`}
+              aria-expanded={showFailureDetails}
+              aria-label="Show why message failed to send"
+              title={failureInfo.summary || "Why didn't this send?"}
+              onClick={(event) => {
+                event.stopPropagation()
+                setFailureDetailsMsgId((curr) => (curr === message.id ? null : message.id))
+              }}
+            >
+              <Info size={12} aria-hidden="true" />
             </button>
           )}
         </span>
@@ -2217,6 +2256,15 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                   </button>
                 ))}
             </div>
+          )}
+          {/* Expandable Send Failure Diagnostics Panel */}
+          {showFailureDetails && failureInfo && (
+            <Suspense fallback={null}>
+              <MessageFailureDetails
+                failure={failureInfo}
+                onClose={() => setFailureDetailsMsgId(null)}
+              />
+            </Suspense>
           )}
         </div>
 

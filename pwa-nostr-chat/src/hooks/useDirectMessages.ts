@@ -1,4 +1,9 @@
-import { chatRetries, isUnconfirmed, publishChatWire } from '../lib/chatDelivery.ts'
+import {
+  buildDeliveryFailureInfo,
+  chatRetries,
+  isUnconfirmed,
+  publishChatWire,
+} from '../lib/chatDelivery.ts'
 import {
   applyDmReaction,
   dmTargetId,
@@ -15,11 +20,13 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PushPokePayload } from '../types/notifications.ts'
 import type {
+  DeliveryFailureInfo,
   DmMessage,
   DmProtocol,
   DmThread,
   ImageAttachment,
   ReactionSummary,
+  RelayRejectionDetail,
   VoiceMemoAttachment,
 } from '../types/protocol.ts'
 import type { TorrentAttachment } from '../types/torrent.ts'
@@ -1376,9 +1383,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       const attempt = async (): Promise<boolean> => {
         attemptNum += 1
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+        let failureStage: DeliveryFailureInfo['stage'] = 'network'
+        let prePublishRejected: RelayRejectionDetail[] = []
         try {
           setThreads((prev) => prev.map((t) => t.peerPubkey.toLowerCase() === pk ? { ...t, messages: t.messages.map((m) =>
-            m.id === localMsgId ? { ...m, deliveryStatus: 'sending' } : m) } : t))
+            m.id === localMsgId ? { ...m, deliveryStatus: 'sending', deliveryFailure: undefined } : m) } : t))
           const freshRelays = resolveDmPublishRelays()
           if (
             !(await pool.waitForChatRelay(freshRelays, {
@@ -1386,9 +1395,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               timeoutMs: 4500,
             }))
           ) {
+            prePublishRejected = pool.getRelayDiagnosticReasons(freshRelays)
             throw new Error('No connected DM relay accepted the message.')
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          failureStage = 'encrypt'
           const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
             content,
             recipientPubkey: pk,
@@ -1401,6 +1412,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
           let wireAttempt = 0
+          const dmEventBytes = JSON.stringify(event).length
           return await publishChatWire({
             rowId: localMsgId,
             publish: async (ack) => {
@@ -1412,16 +1424,26 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               }
               return await pool.publish(publishRelays, event, 6500, ack)
             },
+            meta: () => ({
+              eventKind: event.kind,
+              eventCreatedAt: event.created_at,
+              eventBytes: dmEventBytes,
+              protocol: 'DM (NIP-59)',
+            }),
             isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-            update: (deliveryStatus) => setThreads((prev) => prev.map((t) => {
+            update: (deliveryStatus, _accepted, failure) => setThreads((prev) => prev.map((t) => {
               if (t.peerPubkey.toLowerCase() !== pk) return t
-              const messages = t.messages.map((m) => m.id === localMsgId
-                ? { ...m, wireId, protocol, orderMs, createdAt: Math.floor(orderMs / 1000),
-
-                    deliveryStatus: m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                      ? m.deliveryStatus : deliveryStatus }
-                : m).sort(compareDmMessages)
+              const messages = t.messages.map((m) => {
+                if (m.id !== localMsgId) return m
+                const nextStatus = m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
+                  ? m.deliveryStatus : deliveryStatus
+                return {
+                  ...m, wireId, protocol, orderMs, createdAt: Math.floor(orderMs / 1000),
+                  deliveryStatus: nextStatus,
+                  deliveryFailure: nextStatus === 'failed' ? failure : undefined,
+                }
+              }).sort(compareDmMessages)
               const tail = messages.at(-1)
               return { ...t, protocol, messages, lastMessageAt: tail?.createdAt ?? 0,
                 lastPreview: tail ? formatDmPreview(tail) : '' }
@@ -1436,21 +1458,31 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           })
         } catch (err) {
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          const failure = buildDeliveryFailureInfo({
+            stage: failureStage,
+            error: err,
+            attemptCount: attemptNum,
+            rejectedRelays: prePublishRejected,
+            meta: { protocol: 'DM (NIP-59)' },
+          })
           chatRetries.hold(localMsgId, () => queueAttempt(attempt), undefined, onDiscard)
+          chatRetries.setFailure(localMsgId, failure)
           setThreads((prev) =>
             prev.map((t) => {
               if (t.peerPubkey.toLowerCase() !== pk) return t
               return {
                 ...t,
                 messages: t.messages.map((m) =>
-                  m.id === localMsgId ? { ...m, deliveryStatus: 'failed' } : m
+                  m.id === localMsgId
+                    ? { ...m, deliveryStatus: 'failed', deliveryFailure: failure }
+                    : m
                 ),
               }
             })
           )
           onErrorRef.current?.(
             'DM failed to send',
-            err instanceof Error ? err.message : 'Unable to send encrypted DM',
+            failure.summary,
             localMsgId
           )
           return false
@@ -1601,6 +1633,8 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           releaseOptimisticOnce()
           return false
         }
+        let failureStage: DeliveryFailureInfo['stage'] = resolvedVoiceMemo ? 'network' : 'upload'
+        let prePublishRejected: RelayRejectionDetail[] = []
         try {
           if (inserted) {
             setThreads((prev) =>
@@ -1613,7 +1647,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                         m.deliveryStatus !== 'read' &&
                         m.deliveryStatus !== 'delivered' &&
                         m.deliveryStatus !== 'sent'
-                          ? { ...m, deliveryStatus: 'sending' }
+                          ? { ...m, deliveryStatus: 'sending', deliveryFailure: undefined }
                           : m
                       ),
                     }
@@ -1623,6 +1657,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           }
 
           if (!resolvedVoiceMemo) {
+            failureStage = 'upload'
             const loaded =
               typeof voiceMemoOrLoader === 'function'
                 ? await voiceMemoOrLoader()
@@ -1656,6 +1691,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
           const voiceMemo = resolvedVoiceMemo
           const wireContent = encodeDmVoicePayload(voiceMemo, cleanCaption)
+          failureStage = 'network'
           const freshRelays = resolveDmPublishRelays()
           if (
             !(await pool.waitForChatRelay(freshRelays, {
@@ -1663,9 +1699,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               timeoutMs: 4500,
             }))
           ) {
+            prePublishRejected = pool.getRelayDiagnosticReasons(freshRelays)
             throw new Error('No connected DM relay accepted the message.')
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          failureStage = 'encrypt'
           const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
             content: wireContent,
             recipientPubkey: pk,
@@ -1678,6 +1716,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
           let wireAttempt = 0
+          const dmVoiceBytes = JSON.stringify(event).length
           return await publishChatWire({
             rowId: localMsgId,
             publish: async (ack) => {
@@ -1689,31 +1728,38 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               }
               return await pool.publish(publishRelays, event, 6500, ack)
             },
+            meta: () => ({
+              eventKind: event.kind,
+              eventCreatedAt: event.created_at,
+              eventBytes: dmVoiceBytes,
+              protocol: 'DM (NIP-59)',
+            }),
             isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
             queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-            update: (deliveryStatus) =>
+            update: (deliveryStatus, _accepted, failure) =>
               setThreads((prev) =>
                 prev
                   .map((t) => {
                     if (t.peerPubkey.toLowerCase() !== pk) return t
                     const messages = t.messages
-                      .map((m) =>
-                        m.id === localMsgId
-                          ? {
-                              ...m,
-                              wireId,
-                              protocol,
-                              orderMs,
-                              createdAt: Math.floor(orderMs / 1000),
-                              voiceMemo,
-                              content: cleanCaption,
-                              deliveryStatus:
-                                m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                                  ? m.deliveryStatus
-                                  : deliveryStatus,
-                            }
-                          : m
-                      )
+                      .map((m) => {
+                        if (m.id !== localMsgId) return m
+                        const nextStatus =
+                          m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
+                            ? m.deliveryStatus
+                            : deliveryStatus
+                        return {
+                          ...m,
+                          wireId,
+                          protocol,
+                          orderMs,
+                          createdAt: Math.floor(orderMs / 1000),
+                          voiceMemo,
+                          content: cleanCaption,
+                          deliveryStatus: nextStatus,
+                          deliveryFailure: nextStatus === 'failed' ? failure : undefined,
+                        }
+                      })
                       .sort(compareDmMessages)
                     const tail = messages.at(-1)
                     return {
@@ -1741,8 +1787,16 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             releaseOptimisticOnce()
             return false
           }
+          const failure = buildDeliveryFailureInfo({
+            stage: failureStage,
+            error: err,
+            attemptCount: attemptNum,
+            rejectedRelays: prePublishRejected,
+            meta: { protocol: 'DM (NIP-59)' },
+          })
           if (inserted) {
             chatRetries.hold(localMsgId, () => queueAttempt(attempt), undefined, onDiscard)
+            chatRetries.setFailure(localMsgId, failure)
             setThreads((prev) =>
               prev.map((t) => {
                 if (t.peerPubkey.toLowerCase() !== pk) return t
@@ -1753,7 +1807,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                     m.deliveryStatus !== 'read' &&
                     m.deliveryStatus !== 'delivered' &&
                     m.deliveryStatus !== 'sent'
-                      ? { ...m, deliveryStatus: 'failed' }
+                      ? { ...m, deliveryStatus: 'failed', deliveryFailure: failure }
                       : m
                   ),
                 }
@@ -1762,7 +1816,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           }
           onErrorRef.current?.(
             'Encrypted voice DM error',
-            err instanceof Error ? err.message : 'Unable to send encrypted voice memo',
+            failure.summary,
             inserted ? localMsgId : undefined
           )
           return false
@@ -1808,6 +1862,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         async () => {
           if (identityManager.getWipeGeneration() !== wipeGen) return false
           let inserted = false
+          let failureStage: DeliveryFailureInfo['stage'] = 'upload'
           try {
             const imageAttachment =
               typeof imageOrLoader === 'function' ? await imageOrLoader() : imageOrLoader
@@ -1880,9 +1935,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               removeUnconfirmedDm(pk, localMsgId)
             }
             const wireContent = encodeDmImagePayload(imageAttachment, cleanCaption)
+            failureStage = 'network'
             const freshRelays = resolveDmPublishRelays()
             await pool.waitForChatRelay(freshRelays, { forceWake: false, timeoutMs: 4500 })
             if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+            failureStage = 'encrypt'
             const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
               content: wireContent,
               recipientPubkey: pk,
@@ -1895,6 +1952,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             markWrapIdSeen(event.id, true)
             recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
             let wireAttempt = 0
+            const dmImageBytes = JSON.stringify(event).length
             return await publishChatWire({
               rowId: localMsgId,
               publish: async (ack) => {
@@ -1906,16 +1964,27 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                 }
                 return await pool.publish(publishRelays, event, 6500, ack)
               },
+              meta: () => ({
+                eventKind: event.kind,
+                eventCreatedAt: event.created_at,
+                eventBytes: dmImageBytes,
+                protocol: 'DM (NIP-59)',
+              }),
               isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
               queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-              update: (deliveryStatus) => setThreads((prev) => prev.map((t) => {
+              update: (deliveryStatus, _accepted, failure) => setThreads((prev) => prev.map((t) => {
                 if (t.peerPubkey.toLowerCase() !== pk) return t
-                const messages = t.messages.map((m) => m.id === localMsgId
-                  ? { ...m, wireId, protocol, orderMs, createdAt: Math.floor(orderMs / 1000),
-                      imageAttachment, content: cleanCaption,
-                      deliveryStatus: m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                        ? m.deliveryStatus : deliveryStatus }
-                  : m).sort(compareDmMessages)
+                const messages = t.messages.map((m) => {
+                  if (m.id !== localMsgId) return m
+                  const nextStatus = m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
+                    ? m.deliveryStatus : deliveryStatus
+                  return {
+                    ...m, wireId, protocol, orderMs, createdAt: Math.floor(orderMs / 1000),
+                    imageAttachment, content: cleanCaption,
+                    deliveryStatus: nextStatus,
+                    deliveryFailure: nextStatus === 'failed' ? failure : undefined,
+                  }
+                }).sort(compareDmMessages)
                 const tail = messages.at(-1)
                 return { ...t, protocol, messages, lastMessageAt: tail?.createdAt ?? 0,
                   lastPreview: tail ? formatDmPreview(tail) : '' }
@@ -1930,14 +1999,23 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             })
           } catch (err) {
             if (chatRetries.isDiscarded(localMsgId) || identityManager.getWipeGeneration() !== wipeGen) return false
+            const failure = buildDeliveryFailureInfo({
+              stage: failureStage,
+              error: err,
+              attemptCount: 1,
+              meta: { protocol: 'DM (NIP-59)' },
+            })
             if (inserted) {
+              chatRetries.setFailure(localMsgId, failure)
               setThreads((prev) =>
                 prev.map((t) => {
                   if (t.peerPubkey.toLowerCase() !== pk) return t
                   return {
                     ...t,
                     messages: t.messages.map((m) =>
-                      m.id === localMsgId ? { ...m, deliveryStatus: 'failed' } : m
+                      m.id === localMsgId
+                        ? { ...m, deliveryStatus: 'failed', deliveryFailure: failure }
+                        : m
                     ),
                   }
                 })
@@ -1945,7 +2023,8 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             }
             onErrorRef.current?.(
               'Encrypted image DM error',
-              err instanceof Error ? err.message : 'Unable to send encrypted image'
+              failure.summary,
+              inserted ? localMsgId : undefined
             )
             return false
           }
@@ -1994,6 +2073,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         async () => {
           if (identityManager.getWipeGeneration() !== wipeGen) return false
           let inserted = false
+          let failureStage: DeliveryFailureInfo['stage'] = 'network'
           try {
             const nowMs = Date.now()
             const nowSec = Math.floor(nowMs / 1000)
@@ -2062,9 +2142,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               removeUnconfirmedDm(pk, localMsgId)
             }
             const wireContent = encodeDmTorrentPayload(localTorrent, cleanCaption)
+            failureStage = 'network'
             const freshRelays = resolveDmPublishRelays()
             await pool.waitForChatRelay(freshRelays, { forceWake: false, timeoutMs: 4500 })
             if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+            failureStage = 'encrypt'
             const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
               content: wireContent,
               recipientPubkey: pk,
@@ -2077,6 +2159,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             markWrapIdSeen(event.id, true)
             recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
             let wireAttempt = 0
+            const dmTorrentBytes = JSON.stringify(event).length
             return await publishChatWire({
               rowId: localMsgId,
               publish: async (ack) => {
@@ -2088,31 +2171,38 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
                 }
                 return await pool.publish(publishRelays, event, 6500, ack)
               },
+              meta: () => ({
+                eventKind: event.kind,
+                eventCreatedAt: event.created_at,
+                eventBytes: dmTorrentBytes,
+                protocol: 'DM (NIP-59)',
+              }),
               isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
               queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-              update: (deliveryStatus) =>
+              update: (deliveryStatus, _accepted, failure) =>
                 setThreads((prev) =>
                   prev
                     .map((t) => {
                       if (t.peerPubkey.toLowerCase() !== pk) return t
                       const messages = t.messages
-                        .map((m) =>
-                          m.id === localMsgId
-                            ? {
-                                ...m,
-                                wireId,
-                                protocol,
-                                orderMs,
-                                createdAt: Math.floor(orderMs / 1000),
-                                torrentAttachment: localTorrent,
-                                content: cleanCaption,
-                                deliveryStatus:
-                                  m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                                    ? m.deliveryStatus
-                                    : deliveryStatus,
-                              }
-                            : m
-                        )
+                        .map((m) => {
+                          if (m.id !== localMsgId) return m
+                          const nextStatus =
+                            m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
+                              ? m.deliveryStatus
+                              : deliveryStatus
+                          return {
+                            ...m,
+                            wireId,
+                            protocol,
+                            orderMs,
+                            createdAt: Math.floor(orderMs / 1000),
+                            torrentAttachment: localTorrent,
+                            content: cleanCaption,
+                            deliveryStatus: nextStatus,
+                            deliveryFailure: nextStatus === 'failed' ? failure : undefined,
+                          }
+                        })
                         .sort(compareDmMessages)
                       const tail = messages.at(-1)
                       return {
@@ -2137,14 +2227,23 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             })
           } catch (err) {
             if (chatRetries.isDiscarded(localMsgId) || identityManager.getWipeGeneration() !== wipeGen) return false
+            const failure = buildDeliveryFailureInfo({
+              stage: failureStage,
+              error: err,
+              attemptCount: 1,
+              meta: { protocol: 'DM (NIP-59)' },
+            })
             if (inserted) {
+              chatRetries.setFailure(localMsgId, failure)
               setThreads((prev) =>
                 prev.map((t) => {
                   if (t.peerPubkey.toLowerCase() !== pk) return t
                   return {
                     ...t,
                     messages: t.messages.map((m) =>
-                      m.id === localMsgId ? { ...m, deliveryStatus: 'failed' } : m
+                      m.id === localMsgId
+                        ? { ...m, deliveryStatus: 'failed', deliveryFailure: failure }
+                        : m
                     ),
                   }
                 })
@@ -2152,7 +2251,8 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             }
             onErrorRef.current?.(
               'Encrypted file DM error',
-              err instanceof Error ? err.message : 'Unable to send encrypted file'
+              failure.summary,
+              inserted ? localMsgId : undefined
             )
             return false
           }

@@ -75,8 +75,9 @@ export function mergeDmMessageMetadata(local: DmMessage, remote: DmMessage): DmM
   const replyToId = local.replyToId ?? (isDmTargetId(remote.replyToId) ? remote.replyToId : undefined)
   const deliveryStatus = DM_DELIVERY_RANK[remote.deliveryStatus] > DM_DELIVERY_RANK[local.deliveryStatus]
     ? remote.deliveryStatus : local.deliveryStatus
-  let merged = deliveryStatus !== local.deliveryStatus || wireId !== local.wireId || replyToId !== local.replyToId
-    ? { ...local, deliveryStatus, wireId, replyToId } : local
+  const shouldClearFailure = deliveryStatus !== 'failed' && local.deliveryFailure !== undefined
+  let merged = deliveryStatus !== local.deliveryStatus || wireId !== local.wireId || replyToId !== local.replyToId || shouldClearFailure
+    ? { ...local, deliveryStatus, wireId, replyToId, ...(shouldClearFailure ? { deliveryFailure: undefined } : {}) } : local
   for (const r of Array.isArray(remote.reactions) ? remote.reactions.slice(0, 64) : []) {
     if (!r || typeof r.emoji !== 'string' || !r.emoji || r.emoji.length > 32 || !Array.isArray(r.pubkeys)) continue
     for (const sender of r.pubkeys.slice(0, 2)) {

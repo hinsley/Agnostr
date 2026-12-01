@@ -833,6 +833,13 @@ function sanitizeStoredServerSummary(
   }
 }
 
+function stripDeliveryFailure<T extends { deliveryFailure?: unknown }>(msg: T): T {
+  if (!('deliveryFailure' in msg) || msg.deliveryFailure === undefined) return msg
+  const { deliveryFailure: _dropFailure, ...rest } = msg
+  void _dropFailure
+  return rest as T
+}
+
 function sanitizeStoredServerMessage(m: ServerMessage): ServerMessage {
   const {
     epoch: rawEpoch,
@@ -840,8 +847,10 @@ function sanitizeStoredServerMessage(m: ServerMessage): ServerMessage {
     editedAt: rawEditedAt,
     editedBy: rawEditedBy,
     editedByModerator: rawEditedByModerator,
+    deliveryFailure: _rawDeliveryFailure,
     ...rest
   } = m
+  void _rawDeliveryFailure
 
   const epoch =
     typeof rawEpoch === 'number' && Number.isInteger(rawEpoch) && rawEpoch >= 1
@@ -1149,6 +1158,7 @@ export function saveChannelMessages(geohash: string, messages: GeoMessage[], pro
       const msgKey = normalizeBitchatChannelKey(m.geohash) ?? normalizeGeohash(m.geohash)
       return msgKey === gh
     })
+    .map(stripDeliveryFailure)
   archiveChannelMessages(profile, gh, confirmed)
   safeSet(KEYS.msgChannel(gh), JSON.stringify(confirmed.slice(-MAX_MESSAGES_PER_CHANNEL)))
 
@@ -1384,6 +1394,7 @@ function buildCappedDmThreads(
     const persistedMsgs = t.messages
       .filter((m) => !isStuckMediaPlaceholder(m) && !isEphemeralPendingMessage(m))
       .slice(-maxMessagesPerThread)
+      .map(stripDeliveryFailure)
     const stripped = persistedMsgs.length !== t.messages.length
     const previewWasStuck = isStuckMediaPlaceholder({ content: t.lastPreview })
     if (stripped || previewWasStuck) {

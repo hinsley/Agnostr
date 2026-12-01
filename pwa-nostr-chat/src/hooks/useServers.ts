@@ -1,12 +1,20 @@
-import { acceptChatEcho, chatRetries, isUnconfirmed, publishChatWire } from '../lib/chatDelivery.ts'
+import {
+  acceptChatEcho,
+  buildDeliveryFailureInfo,
+  chatRetries,
+  isUnconfirmed,
+  publishChatWire,
+} from '../lib/chatDelivery.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
 import type {
   ActiveView,
   AppSettings,
+  DeliveryFailureInfo,
   ImageAttachment,
   PreparedImage,
   RecordedVoiceMemo,
+  RelayRejectionDetail,
   ToastLevel,
   VoiceMemoAttachment,
   VoiceSendPhase,
@@ -4651,17 +4659,26 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           }
         : undefined
       if (isCancelled()) return false
+      let failureStage: DeliveryFailureInfo['stage'] = 'network'
+      let prePublishRejected: RelayRejectionDetail[] = []
+      let protocolLabel = isV2GroupSummary(liveServer)
+        ? `E2EE Group v2 (epoch ${liveServer.v2Epoch ?? liveServer.v2State?.epoch ?? '?'})`
+        : liveServer.encrypted
+          ? 'E2EE Group'
+          : 'Group'
       try {
         if (tempId) {
           updateServerChannelMessages(server.id, chanId, (prev) => prev.map((m) =>
-            m.id === tempId ? { ...m, deliveryStatus: 'sending' } : m
+            m.id === tempId ? { ...m, deliveryStatus: 'sending', deliveryFailure: undefined } : m
           ), { allowBackgroundPersist: true })
         }
+        failureStage = 'network'
         const relayReady = await pool.waitForChatRelay(targetRelays, {
           forceWake: attemptNum > 1,
           timeoutMs: 4500,
         })
         if (!relayReady && tempId) {
+          prePublishRejected = pool.getRelayDiagnosticReasons(targetRelays)
           throw new Error('No connected group relay accepted the message.')
         }
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
@@ -4669,6 +4686,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? liveServer
         targetRelays = resolveGroupRelays(liveServer.relays)
         const isV2Group = isV2GroupSummary(liveServer)
+        failureStage = isV2Group || liveServer.encrypted ? 'encrypt' : 'sign'
         let v2EpochUsed = isV2Group ? (liveServer.v2Epoch ?? liveServer.v2State?.epoch) : undefined
         let v2SecretUsed = isV2Group
           ? (liveServer.v2EpochSecretB64 ??
@@ -4691,6 +4709,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               extraEpochSecretsRef.current.get(healed.id)?.find((e) => e.epoch === v2EpochUsed)?.secretB64
           }
         }
+
+        protocolLabel = isV2Group
+          ? `E2EE Group v2 (epoch ${v2EpochUsed ?? '?'})`
+          : liveServer.encrypted
+            ? 'E2EE Group'
+            : 'Group'
 
         if (isV2Group && (!v2EpochUsed || !v2SecretUsed)) {
           throw new Error('Missing group encryption key — sync from your other device or re-join via invite.')
@@ -4724,6 +4748,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               lightningAddress: lightningAddr,
             })
 
+        failureStage = 'sign'
         if (powEnabled && powTargetBits > 0 && masterPk) {
           const nonceTag = await mineNip13NonceTag(tmpl, masterPk, powTargetBits, 450)
           if (nonceTag) tmpl.tags = [...tmpl.tags, nonceTag]
@@ -4804,6 +4829,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           removeUnconfirmedServerMessage(server.id, chanId, signed.id)
         }
         let wireAttempt = 0
+        const signedEventBytes = JSON.stringify(signed).length
         return await publishChatWire({
           rowId: signed.id,
           publish: async (ack) => {
@@ -4816,14 +4842,26 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             }
             return await pool.publish(freshRelays, signed, 6500, ack)
           },
+          meta: () => ({
+            eventKind: signed.kind,
+            eventCreatedAt: signed.created_at,
+            eventBytes: signedEventBytes,
+            protocol: protocolLabel,
+          }),
           isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
           queueRetry,
-          update: (deliveryStatus, relayCount) => updateServerChannelMessages(
+          update: (deliveryStatus, relayCount, failure) => updateServerChannelMessages(
             server.id,
             chanId,
             (prev) => sortChannelMessagesWithPending(prev.map((m) =>
               m.id !== signed.id || (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
-                    ? m : { ...m, deliveryStatus, relayCount: Math.max(m.relayCount ?? 0, relayCount) }
+                    ? m
+                    : {
+                        ...m,
+                        deliveryStatus,
+                        relayCount: Math.max(m.relayCount ?? 0, relayCount),
+                        deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
+                      }
             ), 'pending-srv-'),
             { allowBackgroundPersist: true }
           ),
@@ -4934,6 +4972,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         })
       } catch (err) {
         if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
+          const failure = buildDeliveryFailureInfo({
+            stage: failureStage,
+            error: err,
+            attemptCount: attemptNum,
+            rejectedRelays: prePublishRejected,
+            meta: { protocol: protocolLabel },
+          })
+          const failedRowId = activeMsgId ?? tempId ?? undefined
           if (tempId && activeMsgId === tempId) {
             chatRetries.hold(
               tempId,
@@ -4941,6 +4987,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               undefined,
               onDiscardTemp
             )
+          }
+          if (failedRowId) {
+            chatRetries.setFailure(failedRowId, failure)
           }
           if (activeMsgId || tempId) {
             updateServerChannelMessages(
@@ -4957,6 +5006,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                     return {
                       ...m,
                       deliveryStatus: 'failed' as ServerMessage['deliveryStatus'],
+                      deliveryFailure: failure,
                     }
                   }
                   return m
@@ -4969,8 +5019,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           pushToast(
             'error',
             'Failed to send message',
-            err instanceof Error ? err.message : 'Signing error',
-            tempId
+            failure.summary,
+            failedRowId
           )
         }
         return false
@@ -5250,11 +5300,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         removeUnconfirmedServerMessage(server.id, chanId, tempId)
       }
 
+      let voiceAttemptNum = 0
       const attempt = async (): Promise<boolean> => {
+        voiceAttemptNum += 1
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
           releaseOptimisticVoiceUrl(optimisticUrl, true)
           return false
         }
+        let failureStage: DeliveryFailureInfo['stage'] = 'upload'
         try {
           updateServerChannelMessages(
             server.id,
@@ -5262,7 +5315,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             (prev) =>
               prev.map((m) =>
                 m.id === tempId && m.deliveryStatus !== 'sent'
-                  ? { ...m, deliveryStatus: 'sending' }
+                  ? { ...m, deliveryStatus: 'sending', deliveryFailure: undefined }
                   : m
               ),
             { allowBackgroundPersist: true }
@@ -5273,6 +5326,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             let attachment: VoiceMemoAttachment
 
             if (server.kind === 'virtual' && server.encrypted) {
+              failureStage = 'encrypt'
               setVoiceSendPhase('encrypting')
               const { ciphertext, ciphertextSha256, encryption } =
                 await encryptVoiceBytesAesGcm(rawBytes)
@@ -5280,6 +5334,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 releaseOptimisticVoiceUrl(optimisticUrl, true)
                 return false
               }
+              failureStage = 'upload'
               setVoiceSendPhase('uploading')
               const upload = await uploadBlobToBlossom({
                 bytes: ciphertext,
@@ -5299,6 +5354,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 server: upload.server,
               }
             } else {
+              failureStage = 'upload'
               setVoiceSendPhase('uploading')
               const upload = await uploadBlobToBlossom({
                 bytes: rawBytes,
@@ -5378,7 +5434,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           })
         } catch (err) {
           if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
+            const protocolLabel = isV2GroupSummary(server)
+              ? `E2EE Group v2 (epoch ${server.v2Epoch ?? server.v2State?.epoch ?? '?'})`
+              : server.encrypted
+                ? 'E2EE Group'
+                : 'Group'
+            const failure = buildDeliveryFailureInfo({
+              stage: failureStage,
+              error: err,
+              attemptCount: voiceAttemptNum,
+              meta: { protocol: protocolLabel },
+            })
             chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
+            chatRetries.setFailure(tempId, failure)
             updateServerChannelMessages(
               server.id,
               chanId,
@@ -5390,6 +5458,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                   return {
                     ...m,
                     deliveryStatus: 'failed' as ServerMessage['deliveryStatus'],
+                    deliveryFailure: failure,
                   }
                 })
                 return changed ? next : null
@@ -5399,7 +5468,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             pushToast(
               'error',
               'Group voice memo failed',
-              err instanceof Error ? err.message : 'Upload error',
+              failure.summary,
               tempId
             )
           } else {

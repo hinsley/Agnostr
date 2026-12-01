@@ -49,8 +49,14 @@ export type TypingServerCryptoInfo = Pick<
   ServerSummary,
   'id' | 'encrypted' | 'encryptionKeyB64'
 > &
-  Partial<Pick<ServerSummary, 'kind' | 'groupId'>> & {
+  Partial<
+    Pick<ServerSummary, 'kind' | 'groupId' | 'protocolVersion' | 'v2Epoch' | 'v2EpochSecretB64'>
+  > & {
     encryptionKeyHex?: string
+    v2State?: {
+      epoch?: number
+      epochHistory?: ReadonlyArray<{ epoch: number; secretB64: string }>
+    }
   }
 
 /**
@@ -63,6 +69,15 @@ export function getServerTypingScopeTag(server: TypingServerCryptoInfo): string 
     return server.groupId.trim()
   }
   return server.id.trim()
+}
+
+/**
+ * Dedicated `#t` room tag for group typing indicators so general-purpose relays
+ * reliably index and echo ephemeral `kind: 25056` events without `#h` indexing support.
+ */
+export function getServerTypingRoomTag(server: TypingServerCryptoInfo): string {
+  const scopeTag = getServerTypingScopeTag(server)
+  return scopeTag ? `agnostr-typing-srv-${scopeTag}` : ''
 }
 
 const utf8Encoder = new TextEncoder()
@@ -139,16 +154,39 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer
 }
 
-function resolveServerAesKeyBytes(server: TypingServerCryptoInfo): Uint8Array | null {
+function getCandidateServerAesKeys(server: TypingServerCryptoInfo): Uint8Array[] {
+  const out: Uint8Array[] = []
+  const seen = new Set<string>()
+  const pushKey = (bytes: Uint8Array | null) => {
+    if (!bytes || bytes.length !== 32) return
+    const sig = base64UrlEncode(bytes)
+    if (seen.has(sig)) return
+    seen.add(sig)
+    out.push(bytes)
+  }
+
+  if (server.v2EpochSecretB64) {
+    pushKey(base64UrlDecode(server.v2EpochSecretB64))
+  }
+  if (server.v2State?.epochHistory && server.v2State.epochHistory.length > 0) {
+    const sorted = [...server.v2State.epochHistory].sort((a, b) => b.epoch - a.epoch)
+    for (const entry of sorted) {
+      if (entry?.secretB64) {
+        pushKey(base64UrlDecode(entry.secretB64))
+      }
+    }
+  }
   if (server.encryptionKeyB64) {
-    const b64Bytes = base64UrlDecode(server.encryptionKeyB64)
-    if (b64Bytes && b64Bytes.length === 32) return b64Bytes
+    pushKey(base64UrlDecode(server.encryptionKeyB64))
   }
   if (server.encryptionKeyHex && HEX_PUBKEY_RE.test(server.encryptionKeyHex.trim())) {
-    const hexBytes = hexToBytes(server.encryptionKeyHex.trim())
-    if (hexBytes && hexBytes.length === 32) return hexBytes
+    pushKey(hexToBytes(server.encryptionKeyHex.trim()))
   }
-  return null
+  return out
+}
+
+function resolveServerAesKeyBytes(server: TypingServerCryptoInfo): Uint8Array | null {
+  return getCandidateServerAesKeys(server)[0] ?? null
 }
 
 async function encryptAesGcmTypingPayload(
@@ -308,8 +346,9 @@ export async function buildServerTypingEvent(opts: {
 }): Promise<VerifiedEvent | null> {
   if (opts.signer.mode === 'extension' || !opts.signer.secretKey) return null
   const scopeTag = getServerTypingScopeTag(opts.server)
+  const roomTag = getServerTypingRoomTag(opts.server)
   const channelId = opts.channelId.trim()
-  if (!scopeTag || !channelId) return null
+  if (!scopeTag || !roomTag || !channelId) return null
 
   const cleanNick = cleanTypingNickname(opts.nickname)
   const createdAt = opts.createdAt ?? Math.floor(Date.now() / 1000)
@@ -332,6 +371,7 @@ export async function buildServerTypingEvent(opts: {
         tags: [
           ['h', scopeTag],
           ['t', TYPING_TAG],
+          ['t', roomTag],
         ],
         content: ciphertext,
       },
@@ -343,6 +383,7 @@ export async function buildServerTypingEvent(opts: {
     ['h', scopeTag],
     ['c', channelId],
     ['t', TYPING_TAG],
+    ['t', roomTag],
   ]
   if (cleanNick) {
     tags.push(['n', cleanNick])
@@ -371,12 +412,17 @@ export async function parseServerTypingEvent(
   if (!ev || ev.kind !== KIND_TYPING_INDICATOR) return null
   if (typeof ev.content !== 'string' || ev.content.length > MAX_TYPING_CONTENT_LEN) return null
   if (!isFreshTypingTimestamp(ev.created_at, nowSec)) return null
-  if (!Array.isArray(ev.tags) || !hasTagPair(ev.tags, 't', TYPING_TAG)) return null
+  if (!Array.isArray(ev.tags)) return null
 
   const scopeTag = getServerTypingScopeTag(server)
+  const roomTag = getServerTypingRoomTag(server)
   const channelId = expectedChannelId.trim()
-  if (!scopeTag || !channelId) return null
-  if (getTagValue(ev.tags, 'h') !== scopeTag) return null
+  if (!scopeTag || !roomTag || !channelId) return null
+
+  const matchesRoomTag = hasTagPair(ev.tags, 't', roomTag)
+  const matchesLegacyScope =
+    getTagValue(ev.tags, 'h') === scopeTag && hasTagPair(ev.tags, 't', TYPING_TAG)
+  if (!matchesRoomTag && !matchesLegacyScope) return null
 
   if (!server.encrypted) {
     const tagChannel = getTagValue(ev.tags, 'c')
@@ -388,11 +434,17 @@ export async function parseServerTypingEvent(
 
   if (!verifyEventCached(ev)) return null
 
-  let jsonText: string | null
+  let jsonText: string | null = null
   if (server.encrypted) {
-    const keyBytes = resolveServerAesKeyBytes(server)
-    if (!keyBytes) return null
-    jsonText = await decryptAesGcmTypingPayload(keyBytes, ev.content)
+    const candidateKeys = getCandidateServerAesKeys(server)
+    if (candidateKeys.length === 0) return null
+    for (const keyBytes of candidateKeys) {
+      const decrypted = await decryptAesGcmTypingPayload(keyBytes, ev.content)
+      if (decrypted) {
+        jsonText = decrypted
+        break
+      }
+    }
   } else {
     if (ev.content.startsWith(E2EE_TYPING_PAYLOAD_PREFIX)) return null
     jsonText = ev.content

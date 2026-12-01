@@ -144,6 +144,26 @@ export interface ReplyReference {
 
 export type MessageDeliveryStatus = 'sending' | 'sent' | 'failed'
 
+export interface RelayRejectionDetail {
+  url: string
+  reason: string
+}
+
+export interface DeliveryFailureInfo {
+  summary: string
+  stage: 'relay' | 'sign' | 'encrypt' | 'upload' | 'network'
+  attemptedAt: number
+  attemptCount: number
+  eventKind?: number
+  eventCreatedAt?: number
+  eventBytes?: number
+  protocol?: string
+  online?: boolean
+  rejectedRelays: RelayRejectionDetail[]
+  acceptedRelays?: string[]
+  hint?: string
+}
+
 export interface VoiceMemoEncryption {
   alg: 'aes-gcm-256'
   keyB64: string
@@ -250,6 +270,7 @@ export interface GeoMessage {
   torrentAttachment?: TorrentAttachment
   deliveryStatus?: MessageDeliveryStatus
   relayCount?: number
+  deliveryFailure?: DeliveryFailureInfo
 }
 
 export interface PeerInfo {
@@ -365,6 +386,7 @@ export interface DmMessage {
   imageAttachment?: ImageAttachment
   torrentAttachment?: TorrentAttachment
   deliveryStatus: 'sending' | 'sent' | 'delivered' | 'read' | 'failed'
+  deliveryFailure?: DeliveryFailureInfo
 }
 
 export interface DmSendContext { peerPubkey: string; replyToId?: string }

@@ -72,6 +72,18 @@ export default defineConfig(({ mode }) => ({
           ) {
             return 'nostr-core'
           }
+          // Self-contained pure-leaf static catalogs (emoji tables, language tables, celestial data)
+          // keep index-*.js comfortably under the 2 MiB Workbox precache limit with zero cycles.
+          const normId = id.replace(/\\/g, '/')
+          if (
+            normId.endsWith('/src/lib/emojiShortcodes.ts') ||
+            normId.endsWith('/src/lib/reactionEmojis.ts') ||
+            normId.endsWith('/src/lib/languageDetect.ts') ||
+            normId.endsWith('/src/lib/solarSystem.ts') ||
+            normId.endsWith('/src/lib/astronomy.ts')
+          ) {
+            return 'app-data'
+          }
           return undefined
         },
       },

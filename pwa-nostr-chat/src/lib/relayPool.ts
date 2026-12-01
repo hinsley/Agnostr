@@ -1,5 +1,5 @@
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
-import type { RelayRole, RelayStatus, RelayTelemetry } from '../types/protocol.ts'
+import type { RelayRejectionDetail, RelayRole, RelayStatus, RelayTelemetry } from '../types/protocol.ts'
 import {
   getEventVerificationCacheResult,
   markEventVerifiedCached,
@@ -28,7 +28,7 @@ export interface PublishResult {
 interface PendingOk {
   eventId: string
   sentAt: number
-  resolve: (result: { ok: boolean; reason: string }) => void
+  resolve: (result: { ok: boolean; reason: string; timedOut?: boolean }) => void
   timer: number
 }
 
@@ -62,6 +62,9 @@ interface RelayConnection {
   lastActivityAt: number | null
   lastRxAt: number | null
   lastError: string | null
+  lastCloseCode?: number
+  lastCloseReason?: string
+  lastNotice?: { text: string; at: number }
   reconnectAttempts: number
   handshakeFailures: number
   everConnected: boolean
@@ -350,6 +353,36 @@ export class RelayPool {
     }
   }
 
+  private describeNotConnectedReason(conn?: RelayConnection): string {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return 'offline'
+    }
+    if (conn?.ws && conn.ws.readyState === WebSocket.CONNECTING) {
+      return 'connect timeout'
+    }
+    if (conn?.lastCloseCode !== undefined) {
+      return conn.lastCloseReason
+        ? `not connected (closed ${conn.lastCloseCode}: ${conn.lastCloseReason})`
+        : `not connected (closed ${conn.lastCloseCode})`
+    }
+    if (conn?.lastError && (conn.lastError === 'handshake failed' || conn.lastError === 'invalid url')) {
+      return `not connected (${conn.lastError})`
+    }
+    return 'not connected'
+  }
+
+  /** Snapshot current connection diagnostics for target relays (used on pre-publish connectivity failures). */
+  getRelayDiagnosticReasons(relayUrls: readonly string[]): RelayRejectionDetail[] {
+    const uniqueUrls = Array.from(new Set(relayUrls)).filter(Boolean)
+    return uniqueUrls.map((url) => {
+      const conn = this.connections.get(url)
+      if (conn?.ws && conn.ws.readyState === WebSocket.OPEN) {
+        return { url, reason: 'connected' }
+      }
+      return { url, reason: this.describeNotConnectedReason(conn) }
+    })
+  }
+
   async publish(
     relayUrls: readonly string[],
     event: NostrEvent,
@@ -365,7 +398,7 @@ export class RelayPool {
       const conn = this.ensureConnection(url)
       const ready = await this.waitForOpen(conn, 3500)
       if (!ready || !conn.ws || conn.ws.readyState !== WebSocket.OPEN) {
-        rejectedRelays.push({ url, reason: 'not connected' })
+        rejectedRelays.push({ url, reason: this.describeNotConnectedReason(conn) })
         return
       }
 
@@ -382,10 +415,10 @@ export class RelayPool {
         return
       }
 
-      const okRes = await new Promise<{ ok: boolean; reason: string }>((resolve) => {
+      const okRes = await new Promise<{ ok: boolean; reason: string; timedOut?: boolean }>((resolve) => {
         const timer = window.setTimeout(() => {
           conn.pendingOks.delete(event.id)
-          resolve({ ok: false, reason: 'timeout' })
+          resolve({ ok: false, reason: `timeout (${(timeoutMs / 1000).toFixed(1)}s)`, timedOut: true })
         }, timeoutMs)
 
         conn.pendingOks.set(event.id, {
@@ -400,10 +433,14 @@ export class RelayPool {
         acceptedRelays.push(url)
         onAccepted?.(acceptedRelays.length)
       } else {
-        rejectedRelays.push({ url, reason: okRes.reason || 'rejected' })
+        let failureReason = okRes.reason
+        if (!failureReason && conn.lastNotice && Date.now() - conn.lastNotice.at <= 3_000) {
+          failureReason = `notice: ${conn.lastNotice.text}`
+        }
+        rejectedRelays.push({ url, reason: failureReason || 'rejected' })
         // Recycle half-open mobile zombie sockets when OK times out with zero RX since TX
         if (
-          okRes.reason === 'timeout' &&
+          okRes.timedOut &&
           !this.disposed &&
           !conn.manuallyClosed &&
           conn.ws === activeWs &&
@@ -647,6 +684,8 @@ export class RelayPool {
       conn.lastActivityAt = now
       conn.lastRxAt = now
       conn.lastError = null
+      conn.lastCloseCode = undefined
+      conn.lastCloseReason = undefined
       conn.reconnectAttempts = 0
       conn.handshakeFailures = 0
       conn.nextRetryAt = null
@@ -704,10 +743,19 @@ export class RelayPool {
       conn.ws = null
       conn.pendingAuthId = null
       conn.authenticated = false
+      const closeCode = typeof ev.code === 'number' && ev.code > 0 ? ev.code : undefined
+      const closeReason = typeof ev.reason === 'string' ? ev.reason.trim().slice(0, 160) : ''
+      conn.lastCloseCode = closeCode
+      conn.lastCloseReason = closeReason || undefined
+      const closedPendingReason = closeCode !== undefined
+        ? closeReason
+          ? `socket closed (${closeCode}: ${closeReason})`
+          : `socket closed (${closeCode})`
+        : 'socket closed'
       // Fail pending OKs
       for (const pending of conn.pendingOks.values()) {
         window.clearTimeout(pending.timer)
-        pending.resolve({ ok: false, reason: 'socket closed' })
+        pending.resolve({ ok: false, reason: closedPendingReason })
       }
       conn.pendingOks.clear()
 
@@ -1054,7 +1102,11 @@ export class RelayPool {
     }
 
     if (frameType === 'NOTICE' && typeof parsed[1] === 'string') {
-      conn.lastError = parsed[1].slice(0, 120)
+      const noticeText = parsed[1].trim()
+      conn.lastError = noticeText.slice(0, 120)
+      if (noticeText) {
+        conn.lastNotice = { text: noticeText.slice(0, 240), at: Date.now() }
+      }
       this.scheduleTelemetryEmit()
     }
   }

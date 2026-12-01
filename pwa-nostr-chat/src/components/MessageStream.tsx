@@ -777,6 +777,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
           imageAttachment: sm.imageAttachment,
           torrentAttachment: sm.torrentAttachment,
           deliveryStatus: sm.deliveryStatus,
+          deliveryFailure: sm.deliveryFailure,
           relayCount: sm.relayCount,
         }))
       return hydrateAndResolveReplies(serverRows)
@@ -836,6 +837,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
               : dm.deliveryStatus === 'sending'
                 ? 'sending'
                 : 'sent',
+          deliveryFailure: dm.deliveryFailure,
         }
       })
   }, [
