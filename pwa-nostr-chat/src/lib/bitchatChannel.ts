@@ -7,6 +7,19 @@ export const MAX_TOPIC_SLUG_LEN = 48
 
 const TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
 
+const RESERVED_APP_ROUTE_HASHES = new Set([
+  'people',
+  'groups',
+  'globe',
+  'agora',
+  'mail',
+  'wallet',
+  'aggregate',
+  'dm',
+  'group',
+  'mesh',
+])
+
 export interface ParsedCelestialChannelKey {
   bodyId: GeohashableBodyId
   geohash: string
@@ -251,6 +264,8 @@ export function parseBitchatChannelHash(rawHash: string): string | null {
       return null
     }
   }
+
+  if (RESERVED_APP_ROUTE_HASHES.has(candidate.toLowerCase())) return null
 
   const celestial = parseCelestialChannelKey(candidate)
   return celestial ? makeCelestialChannelKey(celestial.bodyId, celestial.geohash) : null

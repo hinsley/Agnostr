@@ -175,6 +175,7 @@ import {
   loadDeviceSeedHex,
   loadDmThreads,
   loadGeoDirectoryCache,
+  loadJoinedServers,
   loadLocalSecret,
   loadNickname,
   loadNotificationSettings,
@@ -205,6 +206,7 @@ import {
   scrubBlockedPubkeyFromChannelStorage,
 } from '../lib/storage.ts'
 import { archiveChannelMessages, clearProfileChannelHistory } from '../lib/bitchatHistory.ts'
+import { parseAppRouteHash } from '../lib/appRoutes.ts'
 import { buildNip42AuthTemplate } from '../lib/nip29.ts'
 import { CALL_SIGNALING_RELAYS } from '../lib/callSignaling.ts'
 import { revokeVoicePreviewUrl } from '../lib/voiceRecorder.ts'
@@ -227,7 +229,7 @@ import {
   type NotifyLocationNoteInput,
 } from './useNotifications.ts'
 import { useProfileNotifications } from './useProfileNotifications.ts'
-import { useServers } from './useServers.ts'
+import { isSupportedEncryptedGroup, useServers } from './useServers.ts'
 import { useToasts } from './useToasts.ts'
 import { useTorrentEngine } from './useTorrentEngine.ts'
 import { useTranscription } from './useTranscription.ts'
@@ -656,6 +658,34 @@ export function useAgnostrEngine(): AgnostrEngine {
   // Active navigation state
   const [activeGeohash, setActiveGeohash] = useState<string>(() => readInitialGeohash(bitchatEnabled))
   const [activeView, setActiveView] = useState<ActiveView>(() => {
+    const rawHash = typeof window !== 'undefined' ? window.location.hash || '' : ''
+    const route = parseAppRouteHash(rawHash, bitchatEnabled)
+    const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
+    const activePk = identityManager.getState(activeGeohash).activePubkey.toLowerCase()
+
+    if (route?.kind === 'dm') {
+      const peerPk = route.peerPubkey.toLowerCase()
+      if (peerPk && peerPk !== masterPk && peerPk !== activePk) {
+        return { type: 'dm', peerPubkey: peerPk }
+      }
+    }
+
+    if (route?.kind === 'group') {
+      const joined = loadJoinedServers().filter(isSupportedEncryptedGroup)
+      const srv = joined.find((s) => s.id === route.serverId)
+      if (srv) {
+        const channelId =
+          route.channelId && srv.channels.some((c) => c.id === route.channelId)
+            ? route.channelId
+            : (srv.channels[0]?.id ?? 'general')
+        return { type: 'server', serverId: srv.id, channelId }
+      }
+    }
+
+    if (bitchatEnabled && route?.kind === 'bitchat') {
+      return { type: 'channel', geohash: route.channelKey }
+    }
+
     if (!bitchatEnabled) {
       const initialDms = loadDmThreads(identityManager.getMasterKeyMaterial().pubkey)
       return {
@@ -735,64 +765,11 @@ export function useAgnostrEngine(): AgnostrEngine {
     saveSettings(settings)
   }, [settings])
 
-  // Sync URL hash <-> activeGeohash (preserve #invite=..., #notify=..., and #dm=... deep links until consumed)
+  // Persist activeGeohash when Bitchat is enabled (App.tsx is the single authoritative owner of window.location.hash)
   useEffect(() => {
     if (!bitchatEnabled) return
     saveActiveGeohash(activeGeohash)
-    try {
-      const rawHash = (window.location.hash || '').replace(/^#/, '').trim()
-      const lowerHash = rawHash.toLowerCase()
-      if (
-        lowerHash.startsWith('invite=') ||
-        lowerHash.startsWith('notify=') ||
-        lowerHash.startsWith('dm=') ||
-        lowerHash === 'agora' ||
-        lowerHash.startsWith('agora=') ||
-        lowerHash.startsWith('post=') ||
-        lowerHash === 'aggregate' ||
-        lowerHash.startsWith('aggregate/') ||
-        lowerHash.startsWith('aggregate?')
-      ) {
-        return
-      }
-      const currentKey = parseBitchatChannelHash(window.location.hash || '')
-      const targetHash = formatBitchatChannelHash(activeGeohash)
-      if (currentKey !== activeGeohash || window.location.hash !== targetHash) {
-        window.history.replaceState(window.history.state, '', targetHash)
-      }
-    } catch {
-      // Ignore
-    }
   }, [bitchatEnabled, activeGeohash])
-
-  useEffect(() => {
-    if (!bitchatEnabled) return
-    const onHashChange = () => {
-      const rawHash = (window.location.hash || '').replace(/^#/, '').trim()
-      const lowerHash = rawHash.toLowerCase()
-      if (
-        lowerHash.startsWith('invite=') ||
-        lowerHash.startsWith('notify=') ||
-        lowerHash.startsWith('dm=') ||
-        lowerHash === 'agora' ||
-        lowerHash.startsWith('agora=') ||
-        lowerHash.startsWith('post=') ||
-        lowerHash === 'aggregate' ||
-        lowerHash.startsWith('aggregate/') ||
-        lowerHash.startsWith('aggregate?')
-      ) {
-        return
-      }
-      const parsed = parseBitchatChannelHash(window.location.hash || '')
-      if (parsed) {
-        activeGeohashRef.current = parsed
-        setActiveGeohash(parsed)
-        setActiveView({ type: 'channel', geohash: parsed })
-      }
-    }
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
-  }, [bitchatEnabled])
 
   // Geo-relay directory (bundled live-verified + optional live Bitchat CSV refresh)
   const [geoDirectory, setGeoDirectory] = useState<GeoRelayEntry[]>(() => {

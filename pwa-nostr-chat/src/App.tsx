@@ -33,7 +33,11 @@ import {
 } from 'lucide-react'
 import { ActivityStages } from './components/ActivityStages'
 import { useAgnostrEngine } from './hooks/useAgnostrEngine'
-import { useBackHandler, useBackNavigation } from './hooks/useBackNavigation'
+import {
+  isBackNavSyntheticPop,
+  useBackHandler,
+  useBackNavigation,
+} from './hooks/useBackNavigation'
 import { useMobileSwipeDrawers } from './hooks/useMobileSwipeDrawers'
 import { useMobileViewport } from './hooks/useMobileViewport'
 import { usePwa } from './hooks/usePwa'
@@ -41,11 +45,13 @@ import { useRoomRoster } from './hooks/useRoomRoster'
 import { doesContentMentionUser } from './lib/bitchatProtocol'
 import { isUnconfirmed } from './lib/chatDelivery'
 import { isStuckMediaPlaceholder } from './lib/storage'
+import { formatBitchatChannelLabel, parseQuickTuneInput } from './lib/bitchatChannel'
 import {
-  formatBitchatChannelLabel,
-  parseQuickTuneInput,
-  parseBitchatChannelHash,
-} from './lib/bitchatChannel'
+  formatAppRouteHash,
+  isTransientDeepLinkHash,
+  parseAppRouteHash,
+  type ParsedAppRoute,
+} from './lib/appRoutes'
 import {
   clearLocationAgoraHash,
   clearLocationDmHash,
@@ -182,20 +188,14 @@ function writeLastDmPeer(masterPubkey: string, peerPubkey: string | null): void 
   }
 }
 
-function isAgoraLocationHash(hash: string): boolean {
-  const raw = (hash || '').replace(/^#/, '').trim().toLowerCase()
-  return (
-    raw === 'agora' ||
-    raw.startsWith('agora/') ||
-    raw.startsWith('agora?') ||
-    raw.startsWith('agora=') ||
-    raw.startsWith('post=')
-  )
-}
-
-function isAggregateLocationHash(hash: string): boolean {
-  const raw = (hash || '').replace(/^#/, '').trim().toLowerCase()
-  return raw === 'aggregate' || raw.startsWith('aggregate/') || raw.startsWith('aggregate?')
+function replaceLocationHashPreservingState(nextHash: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`
+    window.history.replaceState(window.history.state, '', nextUrl)
+  } catch {
+    // Ignore History API restrictions in sandboxed webviews
+  }
 }
 
 export function App() {
@@ -204,28 +204,62 @@ export function App() {
     ParsedAgoraNoteShareTarget | ParsedAgoraProfileShareTarget | null
   >(() => extractPendingAgoraFromLocation())
   const engine = useAgnostrEngine()
+  const bitchatEnabled = engine.bitchatEnabled
+
+  // Capture initial URL route once on mount for zero-flash frame-0 state initialization
+  const [initialBootRoute] = useState<{
+    route: ParsedAppRoute | null
+    matchedServer: ServerSummary | null
+    validDmPeer: string | null
+  }>(() => {
+    const route =
+      typeof window !== 'undefined' ? parseAppRouteHash(window.location.hash, bitchatEnabled) : null
+    const matchedServer =
+      route?.kind === 'group'
+        ? (engine.servers.joinedServers.find((s) => s.id === route.serverId) ?? null)
+        : null
+    const masterPk = engine.identity.masterPubkey.toLowerCase()
+    const activePk = engine.identity.activePubkey.toLowerCase()
+    const validDmPeer =
+      route?.kind === 'dm' &&
+      route.peerPubkey !== masterPk &&
+      route.peerPubkey !== activePk
+        ? route.peerPubkey
+        : null
+    return { route, matchedServer, validDmPeer }
+  })
+  const {
+    route: initialRoute,
+    matchedServer: initialMatchedServer,
+    validDmPeer: initialValidDmPeer,
+  } = initialBootRoute
+  const [bootHydratingDm, setBootHydratingDm] = useState<boolean>(() =>
+    Boolean(initialValidDmPeer && !engine.activeDmThread)
+  )
 
   const [workspace, setWorkspace] = useState<ActiveWorkspace>(() => {
-    if (typeof window === 'undefined') return 'chat'
-    if (isAgoraLocationHash(window.location.hash) || Boolean(initialPendingAgora)) return 'agora'
-    if (isAggregateLocationHash(window.location.hash)) return 'aggregate'
+    if (initialRoute?.kind === 'agora' || Boolean(initialPendingAgora)) return 'agora'
+    if (initialRoute?.kind === 'mail') return 'mail'
+    if (initialRoute?.kind === 'wallet') return 'wallet'
+    if (initialRoute?.kind === 'aggregate') return 'aggregate'
     return 'chat'
   })
-  const bitchatEnabled = engine.bitchatEnabled
-  const [listTab, setListTab] = useState<ListTab>(() =>
-    bitchatEnabled &&
-    typeof window !== 'undefined' &&
-    Boolean(parseBitchatChannelHash(window.location.hash))
-      ? 'bitchat'
-      : 'dms'
-  )
-  const [bitchatView, setBitchatView] = useState<'globe' | 'room' | 'mesh'>(() =>
-    bitchatEnabled &&
-    typeof window !== 'undefined' &&
-    Boolean(parseBitchatChannelHash(window.location.hash))
-      ? 'room'
-      : 'globe'
-  )
+  const [listTab, setListTab] = useState<ListTab>(() => {
+    if (Boolean(initialMatchedServer) || initialRoute?.kind === 'groups') return 'servers'
+    if (
+      initialRoute?.kind === 'globe' ||
+      initialRoute?.kind === 'mesh' ||
+      (bitchatEnabled && initialRoute?.kind === 'bitchat')
+    ) {
+      return 'bitchat'
+    }
+    return 'dms'
+  })
+  const [bitchatView, setBitchatView] = useState<'globe' | 'room' | 'mesh'>(() => {
+    if (bitchatEnabled && initialRoute?.kind === 'bitchat') return 'room'
+    if (bitchatEnabled && isNativeAppBuild && initialRoute?.kind === 'mesh') return 'mesh'
+    return 'globe'
+  })
   const isBitchatWorkspace = workspace === 'chat' && listTab === 'bitchat'
   const isBitchatGlobe = isBitchatWorkspace && (!bitchatEnabled || bitchatView === 'globe')
   const isBitchatRoom = bitchatEnabled && isBitchatWorkspace && bitchatView === 'room'
@@ -238,15 +272,42 @@ export function App() {
       setBitchatView('globe')
     }
   }, [bitchatEnabled, bitchatView])
+
+  // One-shot mount hydration for brand-new 0-message DM routes and direct `#agora` cold loads
+  const bootHydratedRef = useRef(false)
+  useEffect(() => {
+    if (bootHydratedRef.current) return
+    bootHydratedRef.current = true
+    if (initialValidDmPeer && !engine.activeDmThread) {
+      engine.openDmThread(initialValidDmPeer)
+    }
+    if (bootHydratingDm) {
+      setBootHydratingDm(false)
+    }
+    if (initialRoute?.kind === 'agora' && !initialPendingAgora) {
+      engine.agora.activate()
+    }
+  }, [bootHydratingDm, engine, initialPendingAgora, initialRoute, initialValidDmPeer])
+
   const lastDmPeerPubkeyRef = useRef<string | null>(
     readLastDmPeer(engine.identity.masterPubkey)
   )
   const lastBitchatChannelRef = useRef<string>(engine.activeGeohash)
   const [agoraInitialCompose, setAgoraInitialCompose] = useState(false)
   const [selectedServerId, setSelectedServerId] = useState<string | null>(
-    () => engine.servers.activeServer?.id ?? engine.servers.joinedServers[0]?.id ?? null
+    () =>
+      initialMatchedServer?.id ??
+      engine.servers.activeServer?.id ??
+      engine.servers.joinedServers[0]?.id ??
+      null
   )
-  const [mobileScreen, setMobileScreen] = useState<'list' | 'chat'>('chat')
+  const [mobileScreen, setMobileScreen] = useState<'list' | 'chat'>(() =>
+    typeof window !== 'undefined' &&
+    window.innerWidth <= 867 &&
+    (initialRoute?.kind === 'people' || initialRoute?.kind === 'groups')
+      ? 'list'
+      : 'chat'
+  )
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 867 : false
   )
@@ -862,6 +923,76 @@ export function App() {
       setServerHubState({ open: true, tab: 'join' })
     }
   }, [pendingInviteCode])
+
+  // Declarative canonical URL hash for the currently visible screen
+  const canonicalRouteHash = useMemo(() => {
+    if (workspace === 'agora') return formatAppRouteHash({ kind: 'agora' })
+    if (workspace === 'mail') return formatAppRouteHash({ kind: 'mail' })
+    if (workspace === 'wallet') return formatAppRouteHash({ kind: 'wallet' })
+    if (workspace === 'aggregate') return formatAppRouteHash({ kind: 'aggregate' })
+
+    if (isBitchatWorkspace) {
+      if (isBitchatMesh) return formatAppRouteHash({ kind: 'mesh' })
+      if (isBitchatRoom) {
+        return formatAppRouteHash({ kind: 'bitchat', channelKey: engine.activeGeohash })
+      }
+      return formatAppRouteHash({ kind: 'globe' })
+    }
+
+    if (isMobileViewport && mobileScreen === 'list') {
+      return formatAppRouteHash({ kind: listTab === 'servers' ? 'groups' : 'people' })
+    }
+
+    if (listTab === 'servers') {
+      if (isServer && activeServer && activeChannel) {
+        return formatAppRouteHash({
+          kind: 'group',
+          serverId: activeServer.id,
+          channelId: activeChannel.id,
+        })
+      }
+      return formatAppRouteHash({ kind: 'groups' })
+    }
+
+    if (isDm && engine.activeDmThread) {
+      return formatAppRouteHash({ kind: 'dm', peerPubkey: engine.activeDmThread.peerPubkey })
+    }
+    return formatAppRouteHash({ kind: 'people' })
+  }, [
+    workspace,
+    isBitchatWorkspace,
+    isBitchatMesh,
+    isBitchatRoom,
+    engine.activeGeohash,
+    isMobileViewport,
+    mobileScreen,
+    listTab,
+    isServer,
+    activeServer,
+    activeChannel,
+    isDm,
+    engine.activeDmThread,
+  ])
+
+  const currentRouteHashRef = useRef<string>(canonicalRouteHash)
+  useEffect(() => {
+    currentRouteHashRef.current = canonicalRouteHash
+    if (typeof window === 'undefined' || bootHydratingDm || initialPendingAgora) return
+    if (isTransientDeepLinkHash(window.location.hash)) {
+      void pendingInviteCode
+      void pendingNotifAction
+      return
+    }
+    if (window.location.hash !== canonicalRouteHash) {
+      replaceLocationHashPreservingState(canonicalRouteHash)
+    }
+  }, [
+    canonicalRouteHash,
+    bootHydratingDm,
+    pendingInviteCode,
+    initialPendingAgora,
+    pendingNotifAction,
+  ])
 
   // Sync theme attribute & browser chrome <meta name="theme-color">
   useEffect(() => {
@@ -2407,40 +2538,14 @@ export function App() {
         npub: pending.npub,
         nickname: pending.nickname,
       })
+      if (!window.location.hash && currentRouteHashRef.current) {
+        replaceLocationHashPreservingState(currentRouteHashRef.current)
+      }
     }
     consumeLocationDm()
     window.addEventListener('hashchange', consumeLocationDm)
     return () => window.removeEventListener('hashchange', consumeLocationDm)
   }, [handleResolvedShareTarget])
-
-  // Navigate mobile shell cleanly to chat when a `#topic=<slug>` deep link is clicked in-app
-  useEffect(() => {
-    const onBitchatHash = () => {
-      if (isAgoraLocationHash(window.location.hash)) {
-        handleSelectAgora()
-        return
-      }
-      if (isAggregateLocationHash(window.location.hash)) {
-        handleOpenAggregate()
-        return
-      }
-      if (!bitchatEnabled) return
-      const key = parseBitchatChannelHash(window.location.hash)
-      if (!key) return
-      setWorkspace('chat')
-      setAmailState({ section: 'inbox', composeTo: null })
-      setWalletIntent(undefined)
-      setRadarExpanded(false)
-      setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
-      setMobileUserListOpen(false)
-      setRoomInfoOpen(false)
-      setListTab('bitchat')
-      setBitchatView('room')
-      setMobileScreen('chat')
-    }
-    window.addEventListener('hashchange', onBitchatHash)
-    return () => window.removeEventListener('hashchange', onBitchatHash)
-  }, [bitchatEnabled, handleSelectAgora, handleOpenAggregate])
 
   const handleLeftServer = useCallback(() => {
     setServerSettingsState({ serverId: null, tab: 'overview' })
@@ -2478,6 +2583,222 @@ export function App() {
     },
     [engine]
   )
+
+  // Unified URL hash route listener (deep links, manual URL edits & Back-nav guard restoration)
+  useEffect(() => {
+    const onAppRouteHashChange = () => {
+      if (isBackNavSyntheticPop()) {
+        if (window.location.hash !== currentRouteHashRef.current) {
+          replaceLocationHashPreservingState(currentRouteHashRef.current)
+        }
+        return
+      }
+
+      if (isTransientDeepLinkHash(window.location.hash)) {
+        return
+      }
+
+      const route = parseAppRouteHash(window.location.hash, bitchatEnabled)
+      if (!route) {
+        replaceLocationHashPreservingState(currentRouteHashRef.current)
+        return
+      }
+
+      const formattedRoute = formatAppRouteHash(route)
+      if (
+        (route.kind !== 'group' || Boolean(route.channelId)) &&
+        formattedRoute === currentRouteHashRef.current
+      ) {
+        if (window.location.hash !== formattedRoute) {
+          replaceLocationHashPreservingState(formattedRoute)
+        }
+        return
+      }
+
+      switch (route.kind) {
+        case 'agora':
+          handleSelectAgora()
+          engine.agora.activate()
+          return
+        case 'mail':
+          handleOpenAmail('inbox')
+          return
+        case 'wallet':
+          handleOpenWallet({ tab: 'overview' })
+          return
+        case 'aggregate':
+          handleOpenAggregate()
+          return
+        case 'globe':
+          setRadarExpanded(false)
+          setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+          setMobileUserListOpen(false)
+          setRoomInfoOpen(false)
+          setSearchOpen(false)
+          setSearchQuery('')
+          setZapTarget(null)
+          setInspectedPeer(null)
+          setWalletIntent(undefined)
+          setAmailState({ section: 'inbox', composeTo: null })
+          setWorkspace('chat')
+          setListTab('bitchat')
+          setBitchatView('globe')
+          setMobileScreen('chat')
+          return
+        case 'mesh': {
+          const canOpenMesh = bitchatEnabled && isNativeAppBuild
+          setRadarExpanded(false)
+          setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+          setMobileUserListOpen(false)
+          setRoomInfoOpen(false)
+          setSearchOpen(false)
+          setSearchQuery('')
+          setZapTarget(null)
+          setInspectedPeer(null)
+          setWalletIntent(undefined)
+          setAmailState({ section: 'inbox', composeTo: null })
+          setWorkspace('chat')
+          setListTab('bitchat')
+          setBitchatView(canOpenMesh ? 'mesh' : 'globe')
+          setMobileScreen('chat')
+          if (!canOpenMesh) {
+            replaceLocationHashPreservingState(formatAppRouteHash({ kind: 'globe' }))
+          }
+          return
+        }
+        case 'bitchat': {
+          if (!bitchatEnabled) {
+            replaceLocationHashPreservingState(currentRouteHashRef.current)
+            return
+          }
+          setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+          const tuned = handleTuneChannel(route.channelKey)
+          if (!tuned) {
+            replaceLocationHashPreservingState(currentRouteHashRef.current)
+          }
+          return
+        }
+        case 'people': {
+          if (isMobileViewport) {
+            setRadarExpanded(false)
+            setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+            setMobileUserListOpen(false)
+            setRoomInfoOpen(false)
+            setSearchOpen(false)
+            setSearchQuery('')
+            setZapTarget(null)
+            setInspectedPeer(null)
+            setWalletIntent(undefined)
+            setAmailState({ section: 'inbox', composeTo: null })
+            setWorkspace('chat')
+            setListTab('dms')
+            setMobileScreen('list')
+            return
+          }
+          handleSelectPeople()
+          if (workspace === 'chat' && listTab === 'dms' && isDm && engine.activeDmThread) {
+            replaceLocationHashPreservingState(currentRouteHashRef.current)
+          }
+          return
+        }
+        case 'groups': {
+          if (isMobileViewport) {
+            setRadarExpanded(false)
+            setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+            setMobileUserListOpen(false)
+            setRoomInfoOpen(false)
+            setZapTarget(null)
+            setInspectedPeer(null)
+            setWalletIntent(undefined)
+            setAmailState({ section: 'inbox', composeTo: null })
+            setWorkspace('chat')
+            setListTab('servers')
+            setMobileScreen('list')
+            return
+          }
+          handleSelectGroups()
+          if (workspace === 'chat' && listTab === 'servers' && isServer && activeServer && activeChannel) {
+            replaceLocationHashPreservingState(currentRouteHashRef.current)
+          }
+          return
+        }
+        case 'dm': {
+          const myMaster = engine.identity.masterPubkey.toLowerCase()
+          const myActive = engine.identity.activePubkey.toLowerCase()
+          if (route.peerPubkey === myMaster || route.peerPubkey === myActive) {
+            replaceLocationHashPreservingState(currentRouteHashRef.current)
+            return
+          }
+          setRadarExpanded(false)
+          setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+          handleOpenDm(route.peerPubkey)
+          return
+        }
+        case 'group': {
+          const srv = engine.servers.joinedServers.find((s) => s.id === route.serverId)
+          if (srv) {
+            const chanId =
+              route.channelId && srv.channels.some((c) => c.id === route.channelId)
+                ? route.channelId
+                : (srv.channels[0]?.id ?? 'general')
+            const resolvedHash = formatAppRouteHash({
+              kind: 'group',
+              serverId: srv.id,
+              channelId: chanId,
+            })
+            if (resolvedHash === currentRouteHashRef.current) {
+              if (window.location.hash !== resolvedHash) {
+                replaceLocationHashPreservingState(resolvedHash)
+              }
+              return
+            }
+            setRadarExpanded(false)
+            setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
+            handleSelectServerChannel(srv.id, chanId)
+            return
+          }
+          if (engine.servers.joinedServers.length > 0) {
+            handleSelectGroups()
+            if (
+              workspace === 'chat' &&
+              listTab === 'servers' &&
+              ((isMobileViewport && mobileScreen === 'list') ||
+                (isServer && activeServer && activeChannel))
+            ) {
+              replaceLocationHashPreservingState(currentRouteHashRef.current)
+            }
+          } else {
+            handleSelectPeople()
+            if (workspace === 'chat' && listTab === 'dms') {
+              replaceLocationHashPreservingState(currentRouteHashRef.current)
+            }
+          }
+        }
+      }
+    }
+    window.addEventListener('hashchange', onAppRouteHashChange)
+    return () => window.removeEventListener('hashchange', onAppRouteHashChange)
+  }, [
+    bitchatEnabled,
+    engine,
+    workspace,
+    listTab,
+    isMobileViewport,
+    mobileScreen,
+    isDm,
+    isServer,
+    activeServer,
+    activeChannel,
+    handleSelectAgora,
+    handleOpenAmail,
+    handleOpenWallet,
+    handleOpenAggregate,
+    handleTuneChannel,
+    handleSelectPeople,
+    handleSelectGroups,
+    handleOpenDm,
+    handleSelectServerChannel,
+  ])
 
   const handleOpenGameChat = useCallback((session: ActiveGameSession) => {
     if (session.scope === 'geo') handleTuneChannel(session.targetId)

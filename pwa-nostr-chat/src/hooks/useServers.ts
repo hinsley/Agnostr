@@ -64,7 +64,6 @@ import {
 } from '../lib/bitchatProtocol.ts'
 import { CORE_DM_RELAYS, isBlockedRelayUrl, normalizeRelayUrl } from '../lib/geoRelays.ts'
 import { isAutoAnonNickname, mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
-import { formatBitchatChannelHash } from '../lib/bitchatChannel.ts'
 import {
   decodePubkeyInput,
   encodeNpubSafe,
@@ -383,7 +382,7 @@ function isStaleV2LeaveNotice(
   return false
 }
 
-function isSupportedEncryptedGroup(s: ServerSummary | null | undefined): s is ServerSummary {
+export function isSupportedEncryptedGroup(s: ServerSummary | null | undefined): s is ServerSummary {
   return Boolean(
     s &&
       s.kind === 'virtual' &&
@@ -2125,12 +2124,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     setPendingInvite(null)
     try {
       if ((window.location.hash || '').toLowerCase().startsWith('#invite=')) {
-        window.history.replaceState(window.history.state, '', formatBitchatChannelHash(activeGeohash))
+        window.history.replaceState(
+          window.history.state,
+          '',
+          `${window.location.pathname}${window.location.search}`
+        )
       }
     } catch {
       // Ignore
     }
-  }, [activeGeohash])
+  }, [])
 
   const activeServerRelays = useMemo(() => {
     const set = new Set<string>()

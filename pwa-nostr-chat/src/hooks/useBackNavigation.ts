@@ -14,6 +14,28 @@ interface BackHandlerEntry {
 let nextBackHandlerId = 1
 const lifoBackHandlers: BackHandlerEntry[] = []
 let globalBackListenerAttached = false
+let syntheticBackPopActive = false
+let syntheticBackPopTimer: number | null = null
+
+function markSyntheticBackPop(): void {
+  syntheticBackPopActive = true
+  if (typeof window === 'undefined') return
+  if (syntheticBackPopTimer !== null) {
+    window.clearTimeout(syntheticBackPopTimer)
+  }
+  syntheticBackPopTimer = window.setTimeout(() => {
+    syntheticBackPopTimer = null
+    syntheticBackPopActive = false
+  }, 0)
+}
+
+/**
+ * Returns true while a synthetic `[root, guard]` back-button traversal is
+ * unwinding so `hashchange` listeners ignore any stale `root` URL hash.
+ */
+export function isBackNavSyntheticPop(): boolean {
+  return syntheticBackPopActive
+}
 
 function dispatchTopBackHandler(event: Event): void {
   if (event.defaultPrevented || lifoBackHandlers.length === 0) return
@@ -208,6 +230,17 @@ export function useBackNavigation(options: BackNavigationOptions): BackNavigatio
       if (exitConfirmActiveRef.current && !guardArmedRef.current) {
         return
       }
+
+      // Hash / anchor navigations (e.g. URL bar edit, <a href="#...">, location.hash = ...)
+      // fire popstate with state === null (marker !== 'root') right before hashchange.
+      // Re-arm the [root, guard] pair on the new URL without treating it as a back-button pop.
+      if (marker !== 'root') {
+        clearExitConfirmTimer()
+        pushGuardEntry()
+        return
+      }
+
+      markSyntheticBackPop()
 
       guardArmedRef.current = false
 
