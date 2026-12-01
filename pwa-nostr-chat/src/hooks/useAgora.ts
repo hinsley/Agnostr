@@ -30,6 +30,7 @@ import type {
 import type { PushPokePayload } from '../types/notifications.ts'
 import type { ToastLevel } from '../types/protocol.ts'
 import type { NotifyAgoraInput } from './useNotifications.ts'
+import { CORE_DM_RELAYS } from '../lib/geoRelays.ts'
 import {
   AGORA_PROFILE_RELAYS,
   AGORA_SEARCH_RELAYS,
@@ -912,9 +913,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
 
   const profileRelays = useMemo(() => {
     const out = new Set<string>(AGORA_PROFILE_RELAYS)
+    for (const r of CORE_DM_RELAYS.slice(0, 3)) out.add(r)
     for (const r of writeRelays.slice(0, 2)) out.add(r)
     for (const r of socialRelays.slice(0, 3)) out.add(r)
-    return Array.from(out).slice(0, 8)
+    return Array.from(out).slice(0, 9)
   }, [socialRelays, writeRelays])
   const profileRelaysRef = useRef<string[]>(profileRelays)
   profileRelaysRef.current = profileRelays
@@ -1164,12 +1166,30 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       for (const pk of chunk) profileInFlightRef.current.add(pk)
 
       const foundByPk = new Map<string, AgoraProfile>()
+      const flushedAtByPk = new Map<string, number>()
+      let earlyFlushTimer: number | null = null
+      let settled = false
+
+      const flushFoundProfiles = () => {
+        const toIngest: AgoraProfile[] = []
+        for (const [pk, prof] of foundByPk.entries()) {
+          const prevFlushed = flushedAtByPk.get(pk)
+          if (prevFlushed === undefined || prof.updatedAt > prevFlushed) {
+            flushedAtByPk.set(pk, prof.updatedAt)
+            toIngest.push(prof)
+          }
+        }
+        if (toIngest.length > 0) {
+          ingestProfilesBatch(toIngest)
+        }
+      }
+
       const { promise } = queryOneShot(
         'prof',
         relays,
         [{ kinds: [KIND_AGORA_PROFILE], authors: chunk, limit: chunk.length * 2 }],
         {
-          timeoutMs: 3600,
+          timeoutMs: 2600,
           targetEose: Math.min(2, relays.length),
           onEvent: (ev) => {
             const parsed = parseVerifiedProfileEvent(ev)
@@ -1177,16 +1197,25 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
             const prev = foundByPk.get(parsed.pubkey)
             if (!prev || parsed.updatedAt > prev.updatedAt) {
               foundByPk.set(parsed.pubkey, parsed)
+              if (!settled && earlyFlushTimer === null) {
+                earlyFlushTimer = window.setTimeout(() => {
+                  earlyFlushTimer = null
+                  if (!settled) flushFoundProfiles()
+                }, 100)
+              }
             }
           },
         }
       )
 
       void promise.then(() => {
-        const nowMs = Date.now()
-        if (foundByPk.size > 0) {
-          ingestProfilesBatch(Array.from(foundByPk.values()))
+        settled = true
+        if (earlyFlushTimer !== null) {
+          window.clearTimeout(earlyFlushTimer)
+          earlyFlushTimer = null
         }
+        const nowMs = Date.now()
+        flushFoundProfiles()
         for (const pk of chunk) {
           profileInFlightRef.current.delete(pk)
           if (pk !== myPubkeyRef.current && !foundByPk.has(pk) && !profilesRef.current[pk]) {

@@ -612,6 +612,8 @@ export interface AgnostrEngine {
   profiles: ProfileSwitcherEngine
   /** Verified `kind: 0` HTTPS profile picture strictly keyed by exact pubkey */
   getProfilePicture: (pubkey: string) => string | undefined
+  /** Verified non-anon `kind: 0` profile display name (`displayName || name`) keyed by exact pubkey */
+  getProfileName: (pubkey: string) => string | undefined
   /** Batch-prefetch verified `kind: 0` profiles for 64-char hex pubkeys */
   ensureProfilePictures: (pubkeys: readonly string[]) => void
   /** Upload/set/clear own master `kind: 0` profile picture and publish live to relays */

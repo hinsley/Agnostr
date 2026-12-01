@@ -55,7 +55,7 @@ import {
   verifyEventCached,
 } from '../lib/bitchatProtocol.ts'
 import { CORE_DM_RELAYS, isBlockedRelayUrl, normalizeRelayUrl } from '../lib/geoRelays.ts'
-import { mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
+import { isAutoAnonNickname, mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
 import { formatBitchatChannelHash } from '../lib/bitchatChannel.ts'
 import {
   decodePubkeyInput,
@@ -675,8 +675,19 @@ export interface UseServersOptions {
   lightningAddress?: string | null
   onIngestEventTags?: (pubkey: string, tags: string[][]) => void
   onNotifyPushPoke?: (payload: PushPokePayload) => void
+  getProfileName?: (pubkey: string) => string | undefined
+  ensureProfilePictures?: (pubkeys: readonly string[]) => void
   sendDirectMessage: (peerPubkey: string, content: string) => Promise<boolean>
   pushToast: (level: ToastLevel, title: string, detail?: string, retryMessageId?: string) => void
+}
+
+function pickNonAnonName(...candidates: Array<string | null | undefined>): string | undefined {
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    const clean = raw.trim().slice(0, 32)
+    if (clean && !isAutoAnonNickname(clean)) return clean
+  }
+  return undefined
 }
 
 export interface UseServersResult {
@@ -706,6 +717,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     lightningAddress,
     onIngestEventTags,
     onNotifyPushPoke,
+    getProfileName,
+    ensureProfilePictures,
     sendDirectMessage,
     pushToast,
   } = opts
@@ -724,6 +737,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     if (typeof window === 'undefined') return null
     return extractInviteFromHash(window.location.hash || '')
   })
+  const [serverNickCacheVersion, setServerNickCacheVersion] = useState(0)
+  // Per-server cross-channel nickname cache (seeded from cached channel history + live messages)
+  const serverNickCacheRef = useRef<
+    Map<string, Map<string, { nickname: string; at: number }>>
+  >(new Map())
+  const seededServerNickSigRef = useRef<Map<string, string>>(new Map())
 
   const activeServer = useMemo(() => {
     if (activeView.type !== 'server') return null
@@ -1601,6 +1620,71 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     []
   )
 
+  const recordServerNickname = useCallback(
+    (
+      serverId: string,
+      pubkey: string,
+      nickname: string | null | undefined,
+      atSec = 0
+    ) => {
+      if (!serverId) return
+      const pk = pubkey.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(pk)) return
+      const clean = pickNonAnonName(nickname)
+      if (!clean) return
+
+      let srvMap = serverNickCacheRef.current.get(serverId)
+      if (!srvMap) {
+        srvMap = new Map()
+        serverNickCacheRef.current.set(serverId, srvMap)
+      }
+      const prev = srvMap.get(pk)
+      if (prev && atSec > 0 && prev.at > atSec) return
+      const nextAt = Math.max(atSec, prev?.at ?? 0)
+      if (prev && prev.nickname === clean) {
+        if (nextAt > prev.at) srvMap.set(pk, { nickname: clean, at: nextAt })
+        return
+      }
+      srvMap.set(pk, { nickname: clean, at: nextAt })
+      const view = activeViewRef.current
+      if (view.type === 'server' && view.serverId === serverId) {
+        setServerNickCacheVersion((v) => v + 1)
+      }
+    },
+    []
+  )
+
+  const ensureServerNickCacheSeeded = useCallback((server: ServerSummary) => {
+    const chanSig = server.channels
+      .map((c) => c.id)
+      .sort()
+      .join(',')
+    if (seededServerNickSigRef.current.get(server.id) === chanSig) return
+    seededServerNickSigRef.current.set(server.id, chanSig)
+
+    let srvMap = serverNickCacheRef.current.get(server.id)
+    if (!srvMap) {
+      srvMap = new Map()
+      serverNickCacheRef.current.set(server.id, srvMap)
+    }
+    const bannedSet = new Set(server.bannedPubkeys.map((p) => p.toLowerCase()))
+    for (const ch of server.channels) {
+      const cached = loadServerChannelMessages(server.id, ch.id)
+      for (const m of cached) {
+        if (m.isSystem || m.isBlockedPlaceholder) continue
+        const pk = m.pubkey.toLowerCase()
+        if (!/^[0-9a-f]{64}$/.test(pk)) continue
+        if (blockedSetRef.current.has(pk) || bannedSet.has(pk)) continue
+        const clean = pickNonAnonName(m.nickname)
+        if (!clean) continue
+        const prev = srvMap.get(pk)
+        if (!prev || m.createdAt >= prev.at) {
+          srvMap.set(pk, { nickname: clean, at: m.createdAt })
+        }
+      }
+    }
+  }, [])
+
   const resolveGroupMemberHandle = useCallback(
     (pk: string, v2State?: SecureGroupStateV2 | null, nicknameHint?: string): string => {
       const cleanPk = pk.trim().toLowerCase()
@@ -1608,14 +1692,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const stateNick = v2State?.members
         .find((m) => m.pubkey.toLowerCase() === cleanPk)
         ?.nicknameHint?.trim()
+      const crossChanNick = v2State
+        ? serverNickCacheRef.current.get(v2State.id)?.get(cleanPk)?.nickname
+        : undefined
       const nick =
-        nicknameHint?.trim() ||
-        stateNick ||
-        presenceTracker.getNickname(cleanPk)?.trim() ||
-        (cleanPk === myPk ? identityManager.getNickname().trim() : '')
+        pickNonAnonName(
+          cleanPk === myPk ? identityManager.getNickname() : undefined,
+          nicknameHint,
+          presenceTracker.getNickname(cleanPk),
+          crossChanNick,
+          getProfileName?.(cleanPk),
+          stateNick
+        ) ?? ''
       return formatDisplayHandle(nick, cleanPk)
     },
-    [identityManager, presenceTracker]
+    [getProfileName, identityManager, presenceTracker]
   )
 
   const emitGroupMembershipNotice = useCallback(
@@ -3047,6 +3138,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             if (parsed.serverId !== serverSnapshot.id || parsed.channelId !== chanId) return
             if (blockedSetRef.current.has(pk) || bannedSet.has(pk)) return
             onIngestEventTagsRef.current?.(pk, ev.tags)
+            if (!parsed.isSystem && !parsed.isBlockedPlaceholder) {
+              recordServerNickname(serverSnapshot.id, pk, parsed.nickname, parsed.createdAt)
+            }
 
             updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
               if (prev.some((m) => m.id === parsed.id)) {
@@ -3277,6 +3371,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const pk = parsed.pubkey.toLowerCase()
       if (ownPubkeysRef.current.has(pk) || blockedSetRef.current.has(pk)) return
       if (srv.bannedPubkeys.some((b) => b.toLowerCase() === pk)) return
+      if (!parsed.isBlockedPlaceholder) {
+        recordServerNickname(srv.id, pk, parsed.nickname, parsed.createdAt)
+      }
       if (strictWhitelistRef.current && !trustedSetRef.current.has(pk)) return
 
       const view = activeViewRef.current
@@ -3427,7 +3524,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       for (const t of timers) window.clearTimeout(t)
       for (const u of unsubs) u()
     }
-  }, [pool, bgWatchKey, identityManager, presenceTracker, incrementServerChannelUnread, getEffectiveEpochHistory])
+  }, [pool, bgWatchKey, identityManager, presenceTracker, incrementServerChannelUnread, getEffectiveEpochHistory, recordServerNickname])
 
   // Apply ban list + tombstones + blocked list + Trusted Peers Only mode + live v2 role badges
   const { visibleMessages, hiddenByTrustCount } = useMemo(() => {
@@ -3509,10 +3606,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         myPerms.invite ||
         myPerms.rotateKeys
 
+      void serverNickCacheVersion
+      ensureServerNickCacheSeeded(activeServer)
+      const crossChanMap = serverNickCacheRef.current.get(activeServer.id)
+
       const msgNickByPk = new Map<string, string>()
       for (const m of rawMessages) {
-        if (!m.isSystem && !m.isBlockedPlaceholder && m.nickname) {
-          msgNickByPk.set(m.pubkey.toLowerCase(), m.nickname)
+        if (!m.isSystem && !m.isBlockedPlaceholder) {
+          const clean = pickNonAnonName(m.nickname)
+          if (clean) {
+            msgNickByPk.set(m.pubkey.toLowerCase(), clean)
+          }
         }
       }
 
@@ -3526,11 +3630,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const roleRank = roleDef?.rank ?? 0
         const memberMuted = isMemberMuted(state, pk, nowSec)
         const nick =
-          (ownPubkeys.has(pk) ? identityManager.getNickname() : undefined) ||
-          presenceTracker.getNickname(pk) ||
-          msgNickByPk.get(pk) ||
-          rec.nicknameHint ||
-          `anon${pk.slice(-4)}`
+          pickNonAnonName(
+            ownPubkeys.has(pk) ? identityManager.getNickname() : undefined,
+            presenceTracker.getNickname(pk),
+            msgNickByPk.get(pk),
+            crossChanMap?.get(pk)?.nickname,
+            getProfileName?.(pk),
+            rec.nicknameHint
+          ) ?? `anon${pk.slice(-4)}`
         roster.push({
           pubkey: pk,
           npub: encodeNpubSafe(pk),
@@ -3556,7 +3663,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const pk = rawBan.toLowerCase()
         if (seenPks.has(pk)) continue
         seenPks.add(pk)
-        const nick = presenceTracker.getNickname(pk) || msgNickByPk.get(pk) || `anon${pk.slice(-4)}`
+        const nick =
+          pickNonAnonName(
+            presenceTracker.getNickname(pk),
+            msgNickByPk.get(pk),
+            crossChanMap?.get(pk)?.nickname,
+            getProfileName?.(pk)
+          ) ?? `anon${pk.slice(-4)}`
         roster.push({
           pubkey: pk,
           npub: encodeNpubSafe(pk),
@@ -3591,6 +3704,20 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
     }
 
+    void serverNickCacheVersion
+    ensureServerNickCacheSeeded(activeServer)
+    const crossChanMap = serverNickCacheRef.current.get(activeServer.id)
+
+    const legacyMsgNickByPk = new Map<string, string>()
+    for (const m of rawMessages) {
+      if (!m.isSystem && !m.isBlockedPlaceholder) {
+        const clean = pickNonAnonName(m.nickname)
+        if (clean) {
+          legacyMsgNickByPk.set(m.pubkey.toLowerCase(), clean)
+        }
+      }
+    }
+
     const rawFounderPk = (activeServer.founderPubkey ?? '').trim().toLowerCase()
     const isFounder =
       (!rawFounderPk && activeServer.kind === 'virtual') ||
@@ -3619,10 +3746,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (!/^[0-9a-f]{64}$/.test(pk)) return
       const existing = memberMap.get(pk)
       const knownNick =
-        patch?.nickname ||
-        existing?.nickname ||
-        presenceTracker.getNickname(pk) ||
-        (ownPubkeys.has(pk) ? identityManager.getNickname() : `anon${pk.slice(-4)}`)
+        pickNonAnonName(
+          ownPubkeys.has(pk) ? identityManager.getNickname() : undefined,
+          patch?.nickname,
+          existing?.nickname,
+          presenceTracker.getNickname(pk),
+          legacyMsgNickByPk.get(pk),
+          crossChanMap?.get(pk)?.nickname,
+          getProfileName?.(pk)
+        ) ?? `anon${pk.slice(-4)}`
       const roles = Array.from(new Set([...(existing?.roles ?? []), ...(patch?.roles ?? [])]))
       memberMap.set(pk, {
         pubkey: pk,
@@ -3677,7 +3809,33 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       canModerate: modPower,
       members: list,
     }
-  }, [activeServer, rawMessages, ownPubkeys, trustedSet, identityManager, presenceTracker])
+  }, [
+    activeServer,
+    rawMessages,
+    ownPubkeys,
+    trustedSet,
+    identityManager,
+    presenceTracker,
+    getProfileName,
+    serverNickCacheVersion,
+    ensureServerNickCacheSeeded,
+  ])
+
+  const activeServerMemberPkSig = useMemo(
+    () =>
+      activeServer
+        ? members
+            .map((m) => m.pubkey)
+            .sort()
+            .join('|')
+        : '',
+    [activeServer, members]
+  )
+
+  useEffect(() => {
+    if (!activeServer?.id || !activeServerMemberPkSig || !ensureProfilePictures) return
+    ensureProfilePictures(activeServerMemberPkSig.split('|').filter(Boolean))
+  }, [activeServer?.id, activeServerMemberPkSig, ensureProfilePictures])
 
   useLayoutEffect(() => {
     membersRef.current = {
@@ -7267,6 +7425,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const pk = (raw.pubkey || '').toLowerCase()
         if (!/^[0-9a-f]{64}$/.test(pk)) continue
         if (blockedSetRef.current.has(pk) || bannedSet.has(pk)) continue
+        if (!raw.isSystem && !raw.isBlockedPlaceholder) {
+          recordServerNickname(serverId, pk, raw.nickname, raw.createdAt)
+        }
         validIncoming.push({
           ...raw,
           pubkey: pk,
@@ -7319,7 +7480,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       )
       return addedCount
     },
-    [updateServerChannelMessages]
+    [recordServerNickname, updateServerChannelMessages]
   )
 
   const resetAllServers = useCallback(() => {
@@ -7335,6 +7496,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     emittedMembershipNoticeRef.current.clear()
     emittedAuditIdsRef.current.clear()
     seenV2JoinEventIdsRef.current.clear()
+    serverNickCacheRef.current.clear()
+    seededServerNickSigRef.current.clear()
+    setServerNickCacheVersion(0)
     revokeAllOptimisticVoiceUrls()
     inFlightSendCountRef.current = 0
     setSending(false)

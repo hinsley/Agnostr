@@ -3235,6 +3235,85 @@ export function useAgnostrEngine(): AgnostrEngine {
     zapsIngestEventTagsRef.current = zapsEngine.ingestEventTags
   }, [zapsEngine.ingestEventTags])
 
+  const setNicknameRef = useRef<(nick: string) => void>(() => {})
+  const handleAgoraProfileNameSaved = useCallback((name: string) => {
+    setNicknameRef.current(name)
+  }, [])
+  const handleIncomingAgora = useCallback((input: NotifyAgoraInput) => {
+    notifyAgoraRef.current(input)
+  }, [])
+
+  // Agora — Lazy-activated Nostr public social engine (NIP-01/02/10/18/19/25/27/36/50/51/57/65/92)
+  const agoraEngine = useAgora({
+    relayPool: pool,
+    identityManager,
+    masterPubkey: identity.masterPubkey,
+    blockedSet,
+    customRelays,
+    blossomServers,
+    pushToast,
+    onDiscoverProfileLud16: zapsEngine.ingestPeerLightningAddress,
+    onOwnProfileLoaded: zapsEngine.ingestOwnProfileRaw,
+    onProfileNameSaved: handleAgoraProfileNameSaved,
+    onNotifyAgora: handleIncomingAgora,
+    onNotifyPushPoke: handlePushPoke,
+  })
+
+  // Verified kind: 0 profile pictures strictly keyed by exact pubkey
+  const getProfilePicture = useCallback(
+    (pubkey: string): string | undefined => {
+      if (typeof pubkey !== 'string') return undefined
+      const pk = pubkey.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(pk)) return undefined
+      const raw = agoraEngine.profilesByPubkey[pk]?.picture
+      if (typeof raw !== 'string') return undefined
+      const trimmed = raw.trim()
+      if (!trimmed || !/^https:\/\//i.test(trimmed)) return undefined
+      try {
+        const parsed = new URL(trimmed)
+        return parsed.protocol === 'https:' ? parsed.toString() : undefined
+      } catch {
+        return undefined
+      }
+    },
+    [agoraEngine.profilesByPubkey]
+  )
+
+  // Verified non-anon kind: 0 profile display names strictly keyed by exact pubkey
+  const getProfileName = useCallback(
+    (pubkey: string): string | undefined => {
+      if (typeof pubkey !== 'string') return undefined
+      const pk = pubkey.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(pk)) return undefined
+      const prof = agoraEngine.profilesByPubkey[pk]
+      if (!prof) return undefined
+      const candidates = [prof.displayName, prof.name]
+      for (const raw of candidates) {
+        if (typeof raw !== 'string') continue
+        const clean = raw.trim().slice(0, 32)
+        if (clean && !isAutoAnonNickname(clean)) return clean
+      }
+      return undefined
+    },
+    [agoraEngine.profilesByPubkey]
+  )
+
+  const ensureAgoraProfiles = agoraEngine.ensureProfiles
+  const ensureProfilePictures = useCallback(
+    (pubkeys: readonly string[]) => {
+      const valid: string[] = []
+      for (const raw of pubkeys) {
+        if (typeof raw !== 'string') continue
+        const pk = raw.trim().toLowerCase()
+        if (/^[0-9a-f]{64}$/.test(pk)) valid.push(pk)
+      }
+      if (valid.length > 0) {
+        ensureAgoraProfiles(valid)
+      }
+    },
+    [ensureAgoraProfiles]
+  )
+
   // Group Servers (Instant Virtual Public/E2EE + NIP-29 Relay Communities)
   const {
     engine: serversEngine,
@@ -3260,21 +3339,82 @@ export function useAgnostrEngine(): AgnostrEngine {
     onSeedMemoTranscript: handleSeedMemoTranscript,
     onSeedVoiceBlob: handleSeedVoiceBlob,
     onNotifyPushPoke: handlePushPoke,
+    getProfileName,
+    ensureProfilePictures,
     sendDirectMessage,
     pushToast,
   })
+
+  // Upgrade anon channel peers with fetched kind: 0 profile names when available
+  const resolvedPeers = useMemo(
+    () =>
+      peers.map((p) => {
+        if (!isAutoAnonNickname(p.nickname)) return p
+        const profName = getProfileName(p.pubkey)
+        if (!profName) return p
+        return {
+          ...p,
+          nickname: profName,
+          displayHandle: formatDisplayHandle(profName, p.pubkey),
+        }
+      }),
+    [peers, getProfileName]
+  )
+
+  // Eagerly fetch kind: 0 profiles on channel/group navigation (even if UserListPane is collapsed)
+  const activePeersPkSig = useMemo(
+    () =>
+      peers
+        .map((p) => p.pubkey.toLowerCase())
+        .sort()
+        .join('|'),
+    [peers]
+  )
+  const activeGroupMembersPkSig = useMemo(
+    () =>
+      serversEngine.members
+        .map((m) => m.pubkey.toLowerCase())
+        .sort()
+        .join('|'),
+    [serversEngine.members]
+  )
+  useEffect(() => {
+    const toFetch: string[] = []
+    if (activeView.type === 'channel' && activePeersPkSig) {
+      toFetch.push(...activePeersPkSig.split('|').filter(Boolean))
+    } else if (activeView.type === 'server' && activeGroupMembersPkSig) {
+      toFetch.push(...activeGroupMembersPkSig.split('|').filter(Boolean))
+    } else if (activeView.type === 'dm' && activeView.peerPubkey) {
+      toFetch.push(activeView.peerPubkey.toLowerCase())
+    }
+    if (toFetch.length > 0) {
+      ensureProfilePictures(toFetch)
+    }
+  }, [activeView, activePeersPkSig, activeGroupMembersPkSig, ensureProfilePictures])
 
   // P2P WebRTC Voice & Video Calls (1-on-1 DM Calls + Server Group Calls up to 6)
   const getCallPeerNickname = useCallback(
     (pk: string): string | undefined => {
       const lower = pk.toLowerCase()
+      const pick = (raw?: string | null): string | undefined => {
+        const c = raw?.trim().slice(0, 32)
+        return c && !isAutoAnonNickname(c) ? c : undefined
+      }
       const dm = dmThreads.find((t) => t.peerPubkey === lower)
-      if (dm?.peerNickname) return dm.peerNickname
       const trusted = trustedPubkeys.find((t) => t.pubkey === lower)
-      if (trusted?.label) return trusted.label
-      return presenceTracker.getNickname(lower) ?? undefined
+      const member = serversEngine.members.find((m) => m.pubkey === lower)
+      return (
+        pick(dm?.peerNickname) ??
+        pick(trusted?.label) ??
+        pick(presenceTracker.getNickname(lower)) ??
+        pick(member?.nickname) ??
+        getProfileName(lower) ??
+        dm?.peerNickname ??
+        presenceTracker.getNickname(lower) ??
+        undefined
+      )
     },
-    [dmThreads, trustedPubkeys, presenceTracker]
+    [dmThreads, trustedPubkeys, presenceTracker, serversEngine.members, getProfileName]
   )
 
   const checkExplicitlyTrusted = useCallback(
@@ -3521,30 +3661,6 @@ export function useAgnostrEngine(): AgnostrEngine {
     pushToast,
   })
 
-  const setNicknameRef = useRef<(nick: string) => void>(() => {})
-  const handleAgoraProfileNameSaved = useCallback((name: string) => {
-    setNicknameRef.current(name)
-  }, [])
-  const handleIncomingAgora = useCallback((input: NotifyAgoraInput) => {
-    notifyAgoraRef.current(input)
-  }, [])
-
-  // Agora — Lazy-activated Nostr public social engine (NIP-01/02/10/18/19/25/27/36/50/51/57/65/92)
-  const agoraEngine = useAgora({
-    relayPool: pool,
-    identityManager,
-    masterPubkey: identity.masterPubkey,
-    blockedSet,
-    customRelays,
-    blossomServers,
-    pushToast,
-    onDiscoverProfileLud16: zapsEngine.ingestPeerLightningAddress,
-    onOwnProfileLoaded: zapsEngine.ingestOwnProfileRaw,
-    onProfileNameSaved: handleAgoraProfileNameSaved,
-    onNotifyAgora: handleIncomingAgora,
-    onNotifyPushPoke: handlePushPoke,
-  })
-
   // Aggregate — E2EE P2P WebRTC remote desktop over Nostr NIP-44 signaling
   const aggregateEngine = useAggregate({
     relayPool: pool,
@@ -3554,26 +3670,6 @@ export function useAgnostrEngine(): AgnostrEngine {
     turnConfig: callsEngine.turnConfig,
     pushToast,
   })
-
-  // Verified kind: 0 profile pictures strictly keyed by exact pubkey
-  const getProfilePicture = useCallback(
-    (pubkey: string): string | undefined => {
-      if (typeof pubkey !== 'string') return undefined
-      const pk = pubkey.trim().toLowerCase()
-      if (!/^[0-9a-f]{64}$/.test(pk)) return undefined
-      const raw = agoraEngine.profilesByPubkey[pk]?.picture
-      if (typeof raw !== 'string') return undefined
-      const trimmed = raw.trim()
-      if (!trimmed || !/^https:\/\//i.test(trimmed)) return undefined
-      try {
-        const parsed = new URL(trimmed)
-        return parsed.protocol === 'https:' ? parsed.toString() : undefined
-      } catch {
-        return undefined
-      }
-    },
-    [agoraEngine.profilesByPubkey]
-  )
 
   const myMasterPkLower = identity.masterPubkey.toLowerCase()
   const hasLoadedOwnAgoraProfile = Boolean(agoraEngine.profilesByPubkey[myMasterPkLower])
@@ -3733,22 +3829,6 @@ export function useAgnostrEngine(): AgnostrEngine {
       }
     },
     [identityManager, pushToast]
-  )
-
-  const ensureAgoraProfiles = agoraEngine.ensureProfiles
-  const ensureProfilePictures = useCallback(
-    (pubkeys: readonly string[]) => {
-      const valid: string[] = []
-      for (const raw of pubkeys) {
-        if (typeof raw !== 'string') continue
-        const pk = raw.trim().toLowerCase()
-        if (/^[0-9a-f]{64}$/.test(pk)) valid.push(pk)
-      }
-      if (valid.length > 0) {
-        ensureAgoraProfiles(valid)
-      }
-    },
-    [ensureAgoraProfiles]
   )
 
   const uploadAgoraMedia = agoraEngine.uploadMedia
@@ -5152,7 +5232,8 @@ export function useAgnostrEngine(): AgnostrEngine {
       const fromDm = pickReal(dmThreads.find((t) => t.peerPubkey === entry.pubkey)?.peerNickname)
       const fromPresence = pickReal(presenceTracker.getNickname(entry.pubkey))
       const fromServer = pickReal(serversEngine.members.find((m) => m.pubkey === entry.pubkey)?.nickname)
-      const best = fromDm || fromPresence || fromServer
+      const fromProfile = pickReal(getProfileName(entry.pubkey))
+      const best = fromDm || fromPresence || fromServer || fromProfile
       if (best && (!currentReal || currentReal !== best)) {
         updates.set(entry.pubkey, best)
       }
@@ -5169,7 +5250,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       if (changed) saveTrustedPubkeys(next)
       return changed ? next : prev
     })
-  }, [trustedPubkeys, dmThreads, serversEngine.members, presenceTracker])
+  }, [trustedPubkeys, dmThreads, serversEngine.members, presenceTracker, getProfileName])
 
   // Upgrade active DM threads still showing generic `agnonXXXX` / `anonXXXX` from already-in-memory sources (zero extra storage)
   useEffect(() => {
@@ -5183,6 +5264,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         amailEngine.contacts.find((c) => c.pubkey.toLowerCase() === pk)?.nickname,
         serversEngine.members.find((m) => m.pubkey.toLowerCase() === pk)?.nickname,
         presenceTracker.getNickname(pk),
+        getProfileName(pk),
       ]
       for (const raw of candidates) {
         const clean = raw?.trim().slice(0, 32)
@@ -5202,6 +5284,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     serversEngine.members,
     peers,
     presenceTracker,
+    getProfileName,
     applySyncedDmPeerNames,
   ])
 
@@ -7384,8 +7467,18 @@ export function useAgnostrEngine(): AgnostrEngine {
 
     messages: visibleMessages,
     nearby,
-    peers,
-    readRoomPeers: () => presenceTracker.getPeers(activeGeohash, ownPubkeys, blockedSet),
+    peers: resolvedPeers,
+    readRoomPeers: () =>
+      presenceTracker.getPeers(activeGeohash, ownPubkeys, blockedSet).map((p) => {
+        if (!isAutoAnonNickname(p.nickname)) return p
+        const profName = getProfileName(p.pubkey)
+        if (!profName) return p
+        return {
+          ...p,
+          nickname: profName,
+          displayHandle: formatDisplayHandle(profName, p.pubkey),
+        }
+      }),
     presence,
     locationNotes,
     channelHistoryEpoch,
@@ -7477,6 +7570,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     identity,
     profiles: profilesEngine,
     getProfilePicture,
+    getProfileName,
     ensureProfilePictures,
     updateMyProfilePicture,
     settings,

@@ -70,6 +70,17 @@ interface UserListGroup {
   items: NormalizedUserItem[]
 }
 
+function pickBestNickname(...candidates: Array<string | null | undefined>): string {
+  let fallback = ''
+  for (const raw of candidates) {
+    const clean = raw?.trim() ?? ''
+    if (!clean) continue
+    if (!fallback) fallback = clean
+    if (!isAutoAnonNickname(clean)) return clean
+  }
+  return fallback
+}
+
 function comparePeerPriority(
   a: Pick<NormalizedUserItem, 'isSelf' | 'isBlocked' | 'isTrusted' | 'isAgnostrClient' | 'nickname'>,
   b: Pick<NormalizedUserItem, 'isSelf' | 'isBlocked' | 'isTrusted' | 'isAgnostrClient' | 'nickname'>,
@@ -103,8 +114,11 @@ export function UserListPane({
   const {
     activeView,
     activeGeohash,
+    identity,
+    peers,
     servers,
     peerNotes,
+    getProfileName,
     ensureProfilePictures,
   } = engine
   const activeServer = servers.activeServer
@@ -128,18 +142,37 @@ export function UserListPane({
     if (roomRoster?.type === 'server') {
       const staff: NormalizedUserItem[] = []
       const regulars: NormalizedUserItem[] = []
-      const liveV2MembersByPk =
-        activeServer?.protocolVersion === 2
-          ? new Map(servers.members.map((member) => [member.pubkey.toLowerCase(), member]))
-          : null
+      const liveMembersByPk = new Map(
+        servers.members.map((member) => [member.pubkey.toLowerCase(), member]),
+      )
 
       for (const entry of roomRoster.members) {
         const { member: sampledMember, known, isOnline, isBlocked, isTrusted, clientName } = entry
         const pk = sampledMember.pubkey.toLowerCase()
-        const liveMember = liveV2MembersByPk?.get(pk)
+        const liveMember = liveMembersByPk.get(pk)
+        const bestNick = sampledMember.isSelf
+          ? pickBestNickname(
+              identity.nickname,
+              liveMember?.nickname,
+              getProfileName(pk),
+              sampledMember.nickname,
+            )
+          : pickBestNickname(
+              liveMember?.nickname,
+              getProfileName(pk),
+              sampledMember.nickname,
+              known?.nickname,
+            )
+        const resolvedNick = bestNick || sampledMember.nickname
+        const resolvedHandle =
+          resolvedNick !== sampledMember.nickname || !sampledMember.displayHandle
+            ? formatHandle(resolvedNick, pk).full
+            : sampledMember.displayHandle
         const m = liveMember
           ? {
               ...sampledMember,
+              nickname: resolvedNick,
+              displayHandle: resolvedHandle,
               roleId: liveMember.roleId,
               roleName: liveMember.roleName,
               roleColor: liveMember.roleColor,
@@ -150,7 +183,11 @@ export function UserListPane({
               mutedUntil: liveMember.mutedUntil,
               isBanned: liveMember.isBanned,
             }
-          : sampledMember
+          : {
+              ...sampledMember,
+              nickname: resolvedNick,
+              displayHandle: resolvedHandle,
+            }
         if (m.isBanned) continue
         const isAgnostr = entry.isAgnostrClient
         const memberLastSeenAt = entry.lastSeenAt
@@ -165,8 +202,8 @@ export function UserListPane({
         const peerInfo: PeerInfo = known
           ? {
               ...known,
-              nickname: m.nickname || known.nickname,
-              displayHandle: m.displayHandle || known.displayHandle,
+              nickname: resolvedNick || known.nickname,
+              displayHandle: resolvedHandle || known.displayHandle,
               lastSeenAt: memberLastSeenAt,
               isSelf: m.isSelf,
               isBlocked,
@@ -177,8 +214,8 @@ export function UserListPane({
           : {
               pubkey: pk,
               npub: m.npub,
-              nickname: m.nickname,
-              displayHandle: m.displayHandle,
+              nickname: resolvedNick,
+              displayHandle: resolvedHandle,
               lastSeenAt: memberLastSeenAt,
               isOnline,
               isSelf: m.isSelf,
@@ -195,8 +232,8 @@ export function UserListPane({
         const item: NormalizedUserItem = {
           pubkey: pk,
           npub: m.npub,
-          nickname: m.nickname,
-          displayHandle: m.displayHandle,
+          nickname: resolvedNick,
+          displayHandle: resolvedHandle,
           lastSeenAt: memberLastSeenAt,
           isSelf: m.isSelf,
           isOnline,
@@ -239,7 +276,7 @@ export function UserListPane({
     }
 
     if (dmEngine) {
-      const { activeDmThread, identity } = dmEngine
+      const { activeDmThread, identity: dmIdentity } = dmEngine
       const nowSec = Math.floor(Date.now() / 1000)
       const items: NormalizedUserItem[] = []
       if (activeDmThread) {
@@ -251,12 +288,22 @@ export function UserListPane({
         const isTrusted = dmEngine.isExplicitlyTrusted(peerPk)
         const isOnline = Boolean(knownPeer?.isOnline)
         const peerLastSeenAt = getPeerLastActivity(peerPk, knownPeer, activeDmThread.messages)
+        const resolvedPeerNick =
+          pickBestNickname(
+            activeDmThread.peerNickname,
+            getProfileName(peerPk),
+            knownPeer?.nickname,
+          ) || activeDmThread.peerNickname
+        const resolvedPeerHandle =
+          resolvedPeerNick !== activeDmThread.peerNickname || !activeDmThread.peerDisplayHandle
+            ? formatHandle(resolvedPeerNick, peerPk).full
+            : activeDmThread.peerDisplayHandle
 
         const peerInfo: PeerInfo = knownPeer
           ? {
               ...knownPeer,
-              nickname: activeDmThread.peerNickname || knownPeer.nickname,
-              displayHandle: activeDmThread.peerDisplayHandle || knownPeer.displayHandle,
+              nickname: resolvedPeerNick || knownPeer.nickname,
+              displayHandle: resolvedPeerHandle || knownPeer.displayHandle,
               lastSeenAt: peerLastSeenAt,
               isBlocked,
               isTrusted,
@@ -266,8 +313,8 @@ export function UserListPane({
           : {
               pubkey: peerPk,
               npub: activeDmThread.peerNpub,
-              nickname: activeDmThread.peerNickname,
-              displayHandle: activeDmThread.peerDisplayHandle,
+              nickname: resolvedPeerNick,
+              displayHandle: resolvedPeerHandle,
               lastSeenAt: peerLastSeenAt,
               isOnline,
               isSelf: false,
@@ -284,8 +331,8 @@ export function UserListPane({
         items.push({
           pubkey: peerPk,
           npub: activeDmThread.peerNpub,
-          nickname: activeDmThread.peerNickname,
-          displayHandle: activeDmThread.peerDisplayHandle,
+          nickname: resolvedPeerNick,
+          displayHandle: resolvedPeerHandle,
           lastSeenAt: peerLastSeenAt,
           isSelf: false,
           isOnline,
@@ -297,11 +344,11 @@ export function UserListPane({
         })
       }
 
-      const selfPk = identity.masterPubkey.toLowerCase()
-      const knownSelf = dmEngine.getPeerByPubkey(selfPk) ?? dmEngine.getPeerByPubkey(identity.activePubkey)
+      const selfPk = dmIdentity.masterPubkey.toLowerCase()
+      const knownSelf = dmEngine.getPeerByPubkey(selfPk) ?? dmEngine.getPeerByPubkey(dmIdentity.activePubkey)
       const selfIsAgnostr = Boolean(knownSelf?.isAgnostrClient ?? dmEngine.broadcastClientTag)
       const selfClientName = knownSelf?.clientName ?? (selfIsAgnostr ? 'agnostr' : undefined)
-      const selfHandle = formatHandle(identity.nickname, selfPk)
+      const selfHandle = formatHandle(dmIdentity.nickname, selfPk)
       const selfPeerInfo: PeerInfo = knownSelf
         ? {
             ...knownSelf,
@@ -312,8 +359,8 @@ export function UserListPane({
           }
         : {
             pubkey: selfPk,
-            npub: identity.masterNpub,
-            nickname: identity.nickname,
+            npub: dmIdentity.masterNpub,
+            nickname: dmIdentity.nickname,
             displayHandle: selfHandle.full,
             lastSeenAt: nowSec,
             isOnline: true,
@@ -330,8 +377,8 @@ export function UserListPane({
 
       items.push({
         pubkey: selfPk,
-        npub: identity.masterNpub,
-        nickname: identity.nickname,
+        npub: dmIdentity.masterNpub,
+        nickname: dmIdentity.nickname,
         displayHandle: selfHandle.full,
         lastSeenAt: nowSec,
         isSelf: true,
@@ -350,13 +397,29 @@ export function UserListPane({
     // Bitchat channel (`activeView.type === 'channel'`)
     const online: NormalizedUserItem[] = []
     const offline: NormalizedUserItem[] = []
+    const livePeersByPk = new Map(peers.map((peer) => [peer.pubkey.toLowerCase(), peer]))
 
     for (const p of roomRoster?.type === 'channel' ? roomRoster.peers : []) {
+      const pk = p.pubkey.toLowerCase()
+      const livePeer = livePeersByPk.get(pk)
+      const resolvedNick =
+        (p.isSelf
+          ? pickBestNickname(identity.nickname, livePeer?.nickname, getProfileName(pk), p.nickname)
+          : pickBestNickname(livePeer?.nickname, getProfileName(pk), p.nickname)) || p.nickname
+      const resolvedHandle =
+        resolvedNick !== p.nickname || !p.displayHandle
+          ? formatHandle(resolvedNick, pk).full
+          : p.displayHandle
+      const resolvedPeerInfo: PeerInfo =
+        resolvedNick !== p.nickname || resolvedHandle !== p.displayHandle
+          ? { ...p, nickname: resolvedNick, displayHandle: resolvedHandle }
+          : p
+
       const item: NormalizedUserItem = {
-        pubkey: p.pubkey,
+        pubkey: pk,
         npub: p.npub,
-        nickname: p.nickname,
-        displayHandle: p.displayHandle,
+        nickname: resolvedNick,
+        displayHandle: resolvedHandle,
         lastSeenAt: p.lastSeenAt,
         isSelf: p.isSelf,
         isOnline: p.isOnline,
@@ -365,7 +428,7 @@ export function UserListPane({
         isBlocked: p.isBlocked,
         isTrusted: Boolean(p.isTrusted),
         roleBadge: p.isSelf ? 'You' : undefined,
-        peerInfo: p,
+        peerInfo: resolvedPeerInfo,
       }
 
       if (p.isOnline) online.push(item)
@@ -390,7 +453,7 @@ export function UserListPane({
     if (online.length > 0) out.push({ id: 'online', label: 'Online', items: online })
     if (offline.length > 0) out.push({ id: 'offline', label: 'Offline', items: offline })
     return out
-  }, [activeServer?.protocolVersion, dmEngine, roomRoster, servers.members])
+  }, [dmEngine, getProfileName, identity.nickname, peers, roomRoster, servers.members])
 
   const visiblePubkeys = useMemo(() => {
     const pks: string[] = []
