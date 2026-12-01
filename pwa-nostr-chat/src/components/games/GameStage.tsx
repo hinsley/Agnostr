@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   CircleDot,
   Crown,
+  Eye,
   Gamepad2,
   Minimize2,
   Maximize2,
+  Paintbrush,
   Phone,
   Spade,
   X,
@@ -16,13 +18,26 @@ import type {
   GameEngine,
   GameKind,
 } from '../../types/games.ts'
-import { parseChessSessionState, parseGoSessionState, parsePokerSessionState } from './gameStageState'
+import {
+  parseChessSessionState,
+  parseGoSessionState,
+  parseMafiaSessionState,
+  parsePokerSessionState,
+  parseQuickdrawSessionState,
+} from './gameStageState'
 import { formatBitchatChannelLabel } from '../../lib/bitchatChannel.ts'
 import { useBackHandler } from '../../hooks/useBackNavigation.ts'
 import type { SoundCue } from '../../utils/sound.ts'
 import { ChessBoardView } from './ChessBoardView.tsx'
 import { GoBoardView } from './GoBoardView.tsx'
 import { PokerTableView } from './PokerTableView.tsx'
+
+const MafiaTableView = lazy(() =>
+  import('./MafiaTableView.tsx').then((m) => ({ default: m.MafiaTableView })),
+)
+const QuickdrawTableView = lazy(() =>
+  import('./QuickdrawTableView.tsx').then((m) => ({ default: m.QuickdrawTableView })),
+)
 
 export interface GameStageProps {
   engine: AgnostrEngine
@@ -47,6 +62,8 @@ function renderGameIcon(kind: GameKind, size = 15) {
   if (kind === 'chess') return <Crown size={size} />
   if (kind === 'go') return <CircleDot size={size} />
   if (kind === 'poker') return <Spade size={size} />
+  if (kind === 'mafia') return <Eye size={size} />
+  if (kind === 'quickdraw') return <Paintbrush size={size} />
   return <Gamepad2 size={size} />
 }
 
@@ -151,6 +168,112 @@ function computeSessionMeta(
     }
   }
 
+  if (session.kind === 'mafia') {
+    const mfState = parseMafiaSessionState(session)
+    const localPk = session.localPubkey.trim().toLowerCase()
+    const isFinished = session.status === 'finished' || mfState?.phase === 'finished'
+    const me = mfState?.players.find((p) => p.pubkey.toLowerCase() === localPk)
+    const myRole =
+      session.mySecret && mfState && session.mySecret.roundId === mfState.roundId
+        ? session.mySecret.role
+        : null
+    const needsDayVote = Boolean(
+      !isFinished &&
+        mfState?.phase === 'day' &&
+        me?.alive &&
+        !mfState.dayVotes[localPk],
+    )
+    const needsNightAction = Boolean(
+      !isFinished &&
+        mfState?.phase === 'night' &&
+        me?.alive &&
+        (myRole === 'mafia' || myRole === 'doctor' || myRole === 'detective') &&
+        !session.myNightTarget,
+    )
+    const isMyTurn = needsDayVote || needsNightAction
+    const statusLabel = isFinished
+      ? mfState?.winner === 'mafia'
+        ? 'Mafia Wins'
+        : 'Town Wins'
+      : !mfState
+        ? 'Connecting…'
+        : mfState.phase === 'lobby'
+          ? `Lobby · ${mfState.players.length}/${mfState.config.maxPlayers}`
+          : mfState.phase === 'night'
+            ? `Night ${mfState.dayNumber}`
+            : `Day ${mfState.dayNumber}`
+    const headerStatus = isFinished
+      ? 'Finished'
+      : !mfState
+        ? 'Connecting…'
+        : needsDayVote
+          ? 'Your vote'
+          : needsNightAction
+            ? 'Your turn'
+            : null
+    const subtitle = mfState
+      ? `${scopeLabel} · ${mfState.players.length} ${mfState.players.length === 1 ? 'player' : 'players'}`
+      : scopeLabel
+    return {
+      title: 'Mafia',
+      scopeLabel,
+      subtitle,
+      statusLabel,
+      headerStatus,
+      isMyTurn,
+      isFinished,
+      isWaiting: false,
+    }
+  }
+
+  if (session.kind === 'quickdraw') {
+    const qdState = parseQuickdrawSessionState(session)
+    const localPk = session.localPubkey.trim().toLowerCase()
+    const isFinished = session.status === 'finished' || qdState?.phase === 'finished'
+    const isDrawer = Boolean(qdState?.drawerPubkey && qdState.drawerPubkey.toLowerCase() === localPk)
+    const isMyTurn = Boolean(
+      !isFinished &&
+        qdState &&
+        isDrawer &&
+        (qdState.phase === 'choosing' || qdState.phase === 'drawing'),
+    )
+    const statusLabel = isFinished
+      ? 'Finished'
+      : !qdState
+        ? 'Connecting…'
+        : qdState.phase === 'lobby'
+          ? `Lobby · ${qdState.players.length}/${qdState.config.maxPlayers}`
+          : isMyTurn
+            ? qdState.phase === 'choosing'
+              ? 'Pick a word'
+              : 'Your turn to draw'
+            : `Round ${Math.max(1, qdState.round)}/${qdState.totalRounds}`
+    const headerStatus = isFinished
+      ? 'Finished'
+      : !qdState
+        ? 'Connecting…'
+        : isMyTurn
+          ? qdState.phase === 'choosing'
+            ? 'Pick word'
+            : 'Drawing'
+          : null
+    const subtitle = qdState
+      ? qdState.phase === 'lobby'
+        ? `${scopeLabel} · ${qdState.players.length}/${qdState.config.maxPlayers}`
+        : `${scopeLabel} · R${Math.max(1, qdState.round)}/${qdState.totalRounds}`
+      : scopeLabel
+    return {
+      title: 'Quickdraw',
+      scopeLabel,
+      subtitle,
+      statusLabel,
+      headerStatus,
+      isMyTurn,
+      isFinished,
+      isWaiting: false,
+    }
+  }
+
   const pkState = parsePokerSessionState(session)
   const localPk = session.localPubkey.trim().toLowerCase()
   const isFinished = session.status === 'finished' || pkState?.phase === 'finished'
@@ -248,16 +371,37 @@ export function GameStage({
     setConfirmClose(false)
   }, [focusedKey, showBoard, compact])
 
-  // Prefetch kind:0 profile pictures for local user, DM opponent, and all seated Poker players
-  const focusedPokerSeatPubkeysKey = useMemo(() => {
-    if (!focusedSession || focusedSession.kind !== 'poker') return ''
-    const pkState = parsePokerSessionState(focusedSession)
-    if (!pkState) return ''
-    return pkState.seats
-      .map((s) => s.pubkey.trim().toLowerCase())
-      .filter(Boolean)
-      .sort()
-      .join(',')
+  // Prefetch kind:0 profile pictures for local user, DM opponent, and all seated room game players
+  const focusedRoomSeatPubkeysKey = useMemo(() => {
+    if (!focusedSession) return ''
+    if (focusedSession.kind === 'poker') {
+      const pkState = parsePokerSessionState(focusedSession)
+      if (!pkState) return ''
+      return pkState.seats
+        .map((s) => s.pubkey.trim().toLowerCase())
+        .filter(Boolean)
+        .sort()
+        .join(',')
+    }
+    if (focusedSession.kind === 'mafia') {
+      const mfState = parseMafiaSessionState(focusedSession)
+      if (!mfState) return ''
+      return mfState.players
+        .map((p) => p.pubkey.trim().toLowerCase())
+        .filter(Boolean)
+        .sort()
+        .join(',')
+    }
+    if (focusedSession.kind === 'quickdraw') {
+      const qdState = parseQuickdrawSessionState(focusedSession)
+      if (!qdState) return ''
+      return qdState.players
+        .map((p) => p.pubkey.trim().toLowerCase())
+        .filter(Boolean)
+        .sort()
+        .join(',')
+    }
+    return ''
   }, [focusedSession])
 
   const hasFocusedSession = Boolean(focusedSession)
@@ -271,8 +415,8 @@ export function GameStage({
     const pks: string[] = []
     if (myMasterPubkey) pks.push(myMasterPubkey)
     if (focusedOpponentPubkey) pks.push(focusedOpponentPubkey)
-    if (focusedPokerSeatPubkeysKey) {
-      for (const pk of focusedPokerSeatPubkeysKey.split(',')) {
+    if (focusedRoomSeatPubkeysKey) {
+      for (const pk of focusedRoomSeatPubkeysKey.split(',')) {
         if (pk) pks.push(pk)
       }
     }
@@ -283,7 +427,7 @@ export function GameStage({
     hasFocusedSession,
     myMasterPubkey,
     focusedOpponentPubkey,
-    focusedPokerSeatPubkeysKey,
+    focusedRoomSeatPubkeysKey,
     ensureProfilePictures,
   ])
 
@@ -314,8 +458,36 @@ export function GameStage({
   let visibleBoard: React.ReactNode = null
   if (showBoard && focusedSession) {
     const meta = computeSessionMeta(focusedSession, engine)
-    const watchingPoker = focusedSession.kind === 'poker' &&
-      !parsePokerSessionState(focusedSession)?.seats.some((seat) => seat.pubkey === focusedSession.localPubkey)
+    const focusedLocalPk = focusedSession.localPubkey.trim().toLowerCase()
+    const isRoomGame =
+      focusedSession.kind === 'poker' ||
+      focusedSession.kind === 'mafia' ||
+      focusedSession.kind === 'quickdraw'
+    const isSeatedInFocusedRoomGame =
+      focusedSession.kind === 'poker'
+        ? Boolean(
+            parsePokerSessionState(focusedSession)?.seats.some(
+              (seat) => seat.pubkey.toLowerCase() === focusedLocalPk,
+            ),
+          )
+        : focusedSession.kind === 'mafia'
+          ? Boolean(
+              parseMafiaSessionState(focusedSession)?.players.some(
+                (p) => p.pubkey.toLowerCase() === focusedLocalPk,
+              ),
+            )
+          : focusedSession.kind === 'quickdraw'
+            ? Boolean(
+                parseQuickdrawSessionState(focusedSession)?.players.some(
+                  (p) => p.pubkey.toLowerCase() === focusedLocalPk,
+                ),
+              )
+            : true
+    const watchingRoomGame = isRoomGame && !isSeatedInFocusedRoomGame
+
+    const resolveAvatar = (pk: string) =>
+      engine.getProfilePicture(pk) ??
+      (pk.trim().toLowerCase() === focusedLocalPk ? myAvatarUrl : undefined)
 
     const handleResize = () => {
       onPlaySound?.('click')
@@ -328,6 +500,10 @@ export function GameStage({
       setConfirmClose(false)
       if (focusedSession.kind === 'poker') {
         void games.leavePokerTable(focusedSession.scopeKey)
+      } else if (focusedSession.kind === 'mafia') {
+        void games.leaveMafiaGame(focusedSession.scopeKey)
+      } else if (focusedSession.kind === 'quickdraw') {
+        void games.leaveQuickdrawGame(focusedSession.scopeKey)
       } else {
         void games.endGame(focusedSession.scopeKey)
       }
@@ -415,11 +591,96 @@ export function GameStage({
           }}
         />
       )
+    } else if (focusedSession.kind === 'mafia') {
+      const mafiaState = parseMafiaSessionState(focusedSession)
+      boardBody = mafiaState ? (
+        <Suspense fallback={<div className="ag-game-loading-state">Loading Mafia…</div>}>
+          <MafiaTableView
+            session={focusedSession}
+            publicState={mafiaState}
+            compact={compact}
+            isSeated={isSeatedInFocusedRoomGame}
+            onJoin={() => {
+              void games.joinMafiaGame(
+                focusedSession.scope,
+                focusedSession.targetId,
+                focusedSession.gameId,
+              )
+            }}
+            onLeave={() => {
+              void games.leaveMafiaGame(focusedSession.scopeKey)
+            }}
+            onStart={() => {
+              void games.startMafiaGame(focusedSession.scopeKey)
+            }}
+            onNightAction={(targetPubkey) => {
+              void games.submitMafiaNightAction(focusedSession.scopeKey, targetPubkey)
+            }}
+            onDayVote={(targetPubkey) => {
+              void games.submitMafiaDayVote(focusedSession.scopeKey, targetPubkey)
+            }}
+            onAdvancePhase={() => {
+              void games.advanceMafiaPhase(focusedSession.scopeKey)
+            }}
+            onRestart={() => {
+              void games.restartMafiaGame(focusedSession.scopeKey)
+            }}
+            resolveAvatar={resolveAvatar}
+            onPlaySound={onPlaySound}
+          />
+        </Suspense>
+      ) : (
+        <div className="ag-game-loading-state">Syncing Mafia state…</div>
+      )
+    } else if (focusedSession.kind === 'quickdraw') {
+      const quickdrawState = parseQuickdrawSessionState(focusedSession)
+      boardBody = quickdrawState ? (
+        <Suspense fallback={<div className="ag-game-loading-state">Loading Quickdraw…</div>}>
+          <QuickdrawTableView
+            session={focusedSession}
+            publicState={quickdrawState}
+            compact={compact}
+            isSeated={isSeatedInFocusedRoomGame}
+            onJoin={() => {
+              void games.joinQuickdrawGame(
+                focusedSession.scope,
+                focusedSession.targetId,
+                focusedSession.gameId,
+              )
+            }}
+            onLeave={() => {
+              void games.leaveQuickdrawGame(focusedSession.scopeKey)
+            }}
+            onStart={() => {
+              void games.startQuickdrawGame(focusedSession.scopeKey)
+            }}
+            onChooseWord={(choiceIndex) => {
+              void games.chooseQuickdrawWord(focusedSession.scopeKey, choiceIndex)
+            }}
+            onStroke={(stroke) => {
+              void games.sendQuickdrawStroke(focusedSession.scopeKey, stroke)
+            }}
+            onCanvasOp={(op) => {
+              void games.sendQuickdrawCanvasOp(focusedSession.scopeKey, op)
+            }}
+            onGuess={(guess) => {
+              void games.submitQuickdrawGuess(focusedSession.scopeKey, guess)
+            }}
+            onRestart={() => {
+              void games.restartQuickdrawGame(focusedSession.scopeKey)
+            }}
+            resolveAvatar={resolveAvatar}
+            onPlaySound={onPlaySound}
+          />
+        </Suspense>
+      ) : (
+        <div className="ag-game-loading-state">Syncing Quickdraw state…</div>
+      )
     } else {
       const pokerState = parsePokerSessionState(focusedSession)
       const myHoleCards =
         pokerState &&
-        !watchingPoker &&
+        !watchingRoomGame &&
         focusedSession.myHoleCards &&
         focusedSession.myHoleHandNumber === pokerState.handNumber
           ? focusedSession.myHoleCards
@@ -432,12 +693,7 @@ export function GameStage({
           myPubkey={focusedSession.localPubkey}
           myHoleCards={myHoleCards}
           isHost={focusedSession.isHost}
-          getAvatarUrl={(pk) =>
-            engine.getProfilePicture(pk) ??
-            (pk.trim().toLowerCase() === focusedSession.localPubkey.trim().toLowerCase()
-              ? myAvatarUrl
-              : undefined)
-          }
+          getAvatarUrl={resolveAvatar}
           onJoinSeat={() => {
             onPlaySound?.('click')
             void games.joinPokerTable(
@@ -490,7 +746,7 @@ export function GameStage({
           </div>
 
           <div className="ag-game-stage-head-actions">
-            {watchingPoker && !meta.isFinished && <span className="ag-game-status-pill">Watching</span>}
+            {watchingRoomGame && !meta.isFinished && <span className="ag-game-status-pill">Watching</span>}
             {meta.headerStatus && (
               <span
                 className={`ag-game-status-pill${meta.isMyTurn ? ' is-my-turn' : ''}${
@@ -531,7 +787,11 @@ export function GameStage({
                   className="ag-game-head-btn is-danger"
                   onClick={handleCloseImmediate}
                 >
-                  {focusedSession.kind === 'poker' ? 'Leave table' : 'End'}
+                  {focusedSession.kind === 'poker'
+                    ? 'Leave table'
+                    : isRoomGame
+                      ? 'Leave game'
+                      : 'End'}
                 </button>
                 <button
                   type="button"
@@ -546,7 +806,7 @@ export function GameStage({
                 type="button"
                 className="ag-game-head-btn icon-only"
                 onClick={() => {
-                  if (meta.isFinished || watchingPoker) {
+                  if (meta.isFinished || watchingRoomGame) {
                     handleCloseImmediate()
                   } else {
                     onPlaySound?.('click')
@@ -554,13 +814,23 @@ export function GameStage({
                   }
                 }}
                 title={
-                  meta.isFinished || watchingPoker
+                  meta.isFinished || watchingRoomGame
                     ? 'Close game'
                     : focusedSession.kind === 'poker'
                       ? 'Leave table'
-                      : 'End game'
+                      : isRoomGame
+                        ? 'Leave game'
+                        : 'End game'
                 }
-                aria-label={meta.isFinished || watchingPoker ? 'Close game' : focusedSession.kind === 'poker' ? 'Leave table' : 'End game'}
+                aria-label={
+                  meta.isFinished || watchingRoomGame
+                    ? 'Close game'
+                    : focusedSession.kind === 'poker'
+                      ? 'Leave table'
+                      : isRoomGame
+                        ? 'Leave game'
+                        : 'End game'
+                }
               >
                 <X size={15} />
               </button>
@@ -632,6 +902,10 @@ export function GameStage({
                   onPlaySound?.('click')
                   if (pillSession.kind === 'poker') {
                     void games.leavePokerTable(pillSession.scopeKey)
+                  } else if (pillSession.kind === 'mafia') {
+                    void games.leaveMafiaGame(pillSession.scopeKey)
+                  } else if (pillSession.kind === 'quickdraw') {
+                    void games.leaveQuickdrawGame(pillSession.scopeKey)
                   } else {
                     void games.endGame(pillSession.scopeKey)
                   }

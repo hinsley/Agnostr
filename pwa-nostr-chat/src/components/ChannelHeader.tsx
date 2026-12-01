@@ -231,17 +231,30 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
   const inviteHere = Boolean(
     engine.games?.incomingInvites?.some((inv) => inv.scopeKey === gameScopeKey)
   )
-  const pokerTableHere = engine.games?.roomPokerTables?.[gameScopeKey]
-  const hasGameActivityHere = Boolean(activeGameHere || inviteHere || pokerTableHere)
+  const roomGameHere =
+    engine.games?.roomGames?.[gameScopeKey] ??
+    (engine.games?.roomPokerTables?.[gameScopeKey]
+      ? { ...engine.games.roomPokerTables[gameScopeKey], kind: 'poker' as const }
+      : undefined)
+  const hasGameActivityHere = Boolean(activeGameHere || inviteHere || roomGameHere)
   const dmGameTitle = activeGameHere
     ? 'Open active game'
     : inviteHere
       ? 'Incoming game invite'
       : 'Play Go or Chess'
-  const roomGameTitle =
-    activeGameHere ? "Open Texas Hold'em Poker"
-      : pokerTableHere ? 'View poker table'
-        : "Start Texas Hold'em Poker"
+  const roomGameTitle = activeGameHere
+    ? activeGameHere.kind === 'mafia'
+      ? 'Open Mafia'
+      : activeGameHere.kind === 'quickdraw'
+        ? 'Open Quickdraw'
+        : "Open Texas Hold'em Poker"
+    : roomGameHere
+      ? roomGameHere.kind === 'mafia'
+        ? 'View live Mafia'
+        : roomGameHere.kind === 'quickdraw'
+          ? 'View live Quickdraw'
+          : 'View poker table'
+      : 'Play group games'
 
   const [switcherOpen, setSwitcherOpen] = useState(false)
   const [switcherNowMs, setSwitcherNowMs] = useState(() => Date.now())

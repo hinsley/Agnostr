@@ -1,11 +1,17 @@
 import { nip44, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools'
-import type {
-  GameSignalPayload,
-  GoGameConfig,
-  PokerCardRank,
-  PokerCardSuit,
-  PokerGamePhase,
-  PokerWireCard,
+import {
+  MAFIA_SKIP_VOTE_TARGET,
+  type GameSignalPayload,
+  type GoGameConfig,
+  type MafiaInspectionRecord,
+  type MafiaPhase,
+  type MafiaRole,
+  type PokerCardRank,
+  type PokerCardSuit,
+  type PokerGamePhase,
+  type PokerWireCard,
+  type QuickdrawPhase,
+  type QuickdrawStroke,
 } from '../types/games.ts'
 import type { ServerSummary } from '../types/servers.ts'
 import { isValidBitchatChannelKey, normalizeBitchatChannelKey } from './bitchatChannel.ts'
@@ -23,6 +29,9 @@ export const DM_GAME_SIGNAL_TAG = 'agnostr-game-dm-v1'
 /** Isolated `#t` tag for NIP-44 encrypted private Poker hole cards sent strictly to one seat */
 export const POKER_HOLE_SIGNAL_TAG = 'agnostr-game-hole-v1'
 
+/** Isolated `#t` tag for NIP-44 encrypted private room-game secrets (Mafia roles/actions, Quickdraw words/guesses) */
+export const GAME_SECRET_SIGNAL_TAG = 'agnostr-game-secret-v1'
+
 /** Prefix for AES-256-GCM encrypted game signals inside E2EE Private Groups */
 export const E2EE_GAME_PAYLOAD_PREFIX = 'agnostr-game-e2ee-v1:'
 
@@ -32,9 +41,16 @@ export const MAX_GAME_SIGNAL_AGE_SEC = 180
 /** Public Nostr relays verified for ephemeral signaling with `#p` & `#t` echo */
 export const GAME_SIGNALING_RELAYS: readonly string[] = CALL_SIGNALING_RELAYS
 
-/** Supports standard `ServerSummary` (`encryptionKeyB64`) as well as optional `encryptionKeyHex` */
-export type GameServerCryptoInfo = Pick<ServerSummary, 'id' | 'encrypted' | 'encryptionKeyB64'> & {
+/** Supports standard `ServerSummary` (v2 `v2EpochSecretB64`/`v2State.epochHistory`, legacy `encryptionKeyB64`, or `encryptionKeyHex`) */
+export type GameServerCryptoInfo = Pick<
+  ServerSummary,
+  'id' | 'encrypted' | 'encryptionKeyB64' | 'v2EpochSecretB64'
+> & {
   encryptionKeyHex?: string
+  v2State?: {
+    epoch?: number
+    epochHistory?: ReadonlyArray<{ epoch: number; secretB64: string }>
+  }
 }
 
 export type GameSigningKey = SigningKeyMaterial | Uint8Array
@@ -53,8 +69,21 @@ const VALID_POKER_PHASES = new Set<PokerGamePhase>([
 ])
 
 const VALID_POKER_SUITS = new Set<PokerCardSuit>(['s', 'h', 'd', 'c'])
+const VALID_MAFIA_PHASES = new Set<MafiaPhase>(['lobby', 'night', 'day', 'finished'])
+const VALID_MAFIA_ROLES = new Set<MafiaRole>(['mafia', 'doctor', 'detective', 'villager'])
+const VALID_QUICKDRAW_PHASES = new Set<QuickdrawPhase>([
+  'lobby',
+  'choosing',
+  'drawing',
+  'turn_reveal',
+  'finished',
+])
+const VALID_STROKE_COLOR_RE =
+  /^(#[0-9a-f]{3,8}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|[a-z]{3,16})$/i
 const HEX_PUBKEY_RE = /^[0-9a-f]{64}$/i
 const MAX_JSON_BLOB_LEN = 128_000
+const MAX_QUICKDRAW_STROKES = 250
+const MAX_QUICKDRAW_STROKE_COORDS = 240
 
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = ''
@@ -86,14 +115,55 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer
 }
 
-function resolveServerAesKeyBytes(server: GameServerCryptoInfo): Uint8Array | null {
+/**
+ * Returns candidate 32-byte AES-256-GCM keys ordered newest-first:
+ * 1. Current E2EE v2 epoch secret (`v2EpochSecretB64`)
+ * 2. Prior E2EE v2 epoch secrets (`v2State.epochHistory`, descending by `epoch`)
+ * 3. Legacy v1 group keys (`encryptionKeyB64`, `encryptionKeyHex`)
+ */
+function resolveServerAesKeyCandidates(server: GameServerCryptoInfo): Uint8Array[] {
+  const candidates: Uint8Array[] = []
+  const seen = new Set<string>()
+  const pushBytes = (bytes: Uint8Array | null) => {
+    if (!bytes || bytes.length !== 32) return
+    const hex = bytesToHex(bytes)
+    if (seen.has(hex)) return
+    seen.add(hex)
+    candidates.push(bytes)
+  }
+
+  if (server.v2EpochSecretB64) {
+    pushBytes(base64UrlDecode(server.v2EpochSecretB64))
+  }
+  if (server.v2State?.epochHistory && server.v2State.epochHistory.length > 0) {
+    const sorted = [...server.v2State.epochHistory].sort((a, b) => b.epoch - a.epoch)
+    for (const entry of sorted) {
+      if (entry?.secretB64) {
+        pushBytes(base64UrlDecode(entry.secretB64))
+      }
+    }
+  }
   if (server.encryptionKeyB64) {
-    const b64Bytes = base64UrlDecode(server.encryptionKeyB64)
-    if (b64Bytes && b64Bytes.length === 32) return b64Bytes
+    pushBytes(base64UrlDecode(server.encryptionKeyB64))
   }
   if (server.encryptionKeyHex && /^[0-9a-f]{64}$/i.test(server.encryptionKeyHex.trim())) {
-    const hexBytes = hexToBytes(server.encryptionKeyHex.trim())
-    if (hexBytes && hexBytes.length === 32) return hexBytes
+    pushBytes(hexToBytes(server.encryptionKeyHex.trim()))
+  }
+  return candidates
+}
+
+function resolveServerAesKeyBytes(server: GameServerCryptoInfo): Uint8Array | null {
+  return resolveServerAesKeyCandidates(server)[0] ?? null
+}
+
+async function decryptServerGamePayload(
+  server: GameServerCryptoInfo,
+  rawContent: string,
+): Promise<string | null> {
+  const keys = resolveServerAesKeyCandidates(server)
+  for (const keyBytes of keys) {
+    const plaintext = await decryptAesGcmGamePayload(keyBytes, rawContent)
+    if (plaintext !== null) return plaintext
   }
   return null
 }
@@ -292,6 +362,80 @@ function sanitizePokerCard(raw: unknown): PokerWireCard | null {
     rank: rank as PokerCardRank,
     suit: obj.suit as PokerCardSuit,
   }
+}
+
+function asHexPubkey(val: unknown): string | null {
+  if (typeof val !== 'string') return null
+  const clean = val.trim().toLowerCase()
+  return HEX_PUBKEY_RE.test(clean) ? clean : null
+}
+
+function sanitizeWireStroke(raw: unknown): QuickdrawStroke | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const id = asNonEmptyId(obj.id, 64)
+  if (!id) return null
+  if (typeof obj.color !== 'string') return null
+  const color = obj.color.trim()
+  if (!color || color.length > 24 || !VALID_STROKE_COLOR_RE.test(color)) return null
+  const size = asFiniteInt(obj.size, 1, 48)
+  if (size === null) return null
+  if (!Array.isArray(obj.points)) return null
+  if (
+    obj.points.length < 2 ||
+    obj.points.length % 2 !== 0 ||
+    obj.points.length > MAX_QUICKDRAW_STROKE_COORDS
+  ) {
+    return null
+  }
+  const points: number[] = []
+  for (let i = 0; i < obj.points.length; i += 1) {
+    const coord = obj.points[i]
+    if (typeof coord !== 'number' || !Number.isFinite(coord) || coord < 0 || coord > 1000) {
+      return null
+    }
+    points.push(Math.round(coord))
+  }
+  return obj.eraser === true ? { id, color, size, eraser: true, points } : { id, color, size, points }
+}
+
+function sanitizeWireStrokeList(raw: unknown): QuickdrawStroke[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_QUICKDRAW_STROKES) return null
+  const out: QuickdrawStroke[] = []
+  for (const item of raw) {
+    const s = sanitizeWireStroke(item)
+    if (!s) return null
+    out.push(s)
+  }
+  return out
+}
+
+function sanitizeMafiaInspections(raw: unknown): MafiaInspectionRecord[] | undefined {
+  if (!Array.isArray(raw) || raw.length > 32) return undefined
+  const out: MafiaInspectionRecord[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const rec = item as Record<string, unknown>
+    const night = asFiniteInt(rec.night, 1, 100)
+    const targetPubkey = asHexPubkey(rec.targetPubkey)
+    if (night === null || !targetPubkey || typeof rec.isMafia !== 'boolean') return undefined
+    out.push({ night, targetPubkey, isMafia: rec.isMafia })
+  }
+  return out
+}
+
+function sanitizeMafiaTargets(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  const entries = Object.entries(raw as Record<string, unknown>)
+  if (entries.length > 12) return undefined
+  for (const [k, v] of entries) {
+    const actor = asHexPubkey(k)
+    const target = asHexPubkey(v)
+    if (!actor || !target) return undefined
+    out[actor] = target
+  }
+  return out
 }
 
 /**
@@ -558,6 +702,376 @@ export function validateGameSignalPayload(raw: unknown): GameSignalPayload | nul
       return { v: 1, type: 'poker-hole-cards', tableId, handNumber, cards: [c1, c2], ts }
     }
 
+    /* ----------------------------------------------------------------------
+       Mafia Signal Validators
+       ---------------------------------------------------------------------- */
+    case 'mafia-announce': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const scope = obj.scope === 'geo' || obj.scope === 'server' ? obj.scope : null
+      const targetId = asNonEmptyId(obj.targetId, 96)
+      const hostPubkey = asHexPubkey(obj.hostPubkey)
+      const hostDisplayName = asOptionalText(obj.hostDisplayName, 40) ?? 'Host'
+      const seatedCount = asFiniteInt(obj.seatedCount, 1, 12)
+      const maxPlayers = asFiniteInt(obj.maxPlayers, 4, 12)
+      const phase =
+        typeof obj.phase === 'string' && VALID_MAFIA_PHASES.has(obj.phase as MafiaPhase)
+          ? (obj.phase as MafiaPhase)
+          : null
+      const dayNumber = asFiniteInt(obj.dayNumber, 0, 1_000)
+      if (
+        !gameId ||
+        !scope ||
+        !targetId ||
+        !hostPubkey ||
+        seatedCount === null ||
+        maxPlayers === null ||
+        !phase ||
+        dayNumber === null
+      ) {
+        return null
+      }
+      return {
+        v: 1,
+        type: 'mafia-announce',
+        gameId,
+        scope,
+        targetId,
+        hostPubkey,
+        hostDisplayName,
+        seatedCount,
+        maxPlayers,
+        phase,
+        dayNumber,
+        ts,
+      }
+    }
+
+    case 'mafia-state': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const seq = asFiniteInt(obj.seq, 0, 1_000_000)
+      if (!gameId || seq === null) return null
+      if (
+        typeof obj.publicState !== 'string' ||
+        !obj.publicState ||
+        obj.publicState.length > MAX_JSON_BLOB_LEN
+      ) {
+        return null
+      }
+      return { v: 1, type: 'mafia-state', gameId, seq, publicState: obj.publicState, ts }
+    }
+
+    case 'mafia-join': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return {
+        v: 1,
+        type: 'mafia-join',
+        gameId,
+        displayName: asOptionalText(obj.displayName, 40) ?? 'Player',
+        ts,
+      }
+    }
+
+    case 'mafia-leave': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'mafia-leave', gameId, ts }
+    }
+
+    case 'mafia-start': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'mafia-start', gameId, ts }
+    }
+
+    case 'mafia-night-action': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const roundId = asFiniteInt(obj.roundId, 1, 1_000_000)
+      const dayNumber = asFiniteInt(obj.dayNumber, 1, 1_000)
+      const targetPubkey = asHexPubkey(obj.targetPubkey)
+      if (!gameId || roundId === null || dayNumber === null || !targetPubkey) return null
+      return { v: 1, type: 'mafia-night-action', gameId, roundId, dayNumber, targetPubkey, ts }
+    }
+
+    case 'mafia-day-vote': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const roundId = asFiniteInt(obj.roundId, 1, 1_000_000)
+      const dayNumber = asFiniteInt(obj.dayNumber, 1, 1_000)
+      const rawTarget = typeof obj.targetPubkey === 'string' ? obj.targetPubkey.trim() : ''
+      const targetPubkey =
+        rawTarget === MAFIA_SKIP_VOTE_TARGET ? MAFIA_SKIP_VOTE_TARGET : asHexPubkey(rawTarget)
+      if (!gameId || roundId === null || dayNumber === null || !targetPubkey) return null
+      return { v: 1, type: 'mafia-day-vote', gameId, roundId, dayNumber, targetPubkey, ts }
+    }
+
+    case 'mafia-advance': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'mafia-advance', gameId, ts }
+    }
+
+    case 'mafia-restart': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'mafia-restart', gameId, ts }
+    }
+
+    case 'mafia-end': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'mafia-end', gameId, reason: asOptionalText(obj.reason, 120), ts }
+    }
+
+    case 'mafia-role': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const roundId = asFiniteInt(obj.roundId, 1, 1_000_000)
+      const role =
+        typeof obj.role === 'string' && VALID_MAFIA_ROLES.has(obj.role as MafiaRole)
+          ? (obj.role as MafiaRole)
+          : null
+      if (!gameId || roundId === null || !role || !Array.isArray(obj.fellowMafiaPubkeys)) {
+        return null
+      }
+      if (obj.fellowMafiaPubkeys.length > 6) return null
+      const fellowMafiaPubkeys: string[] = []
+      for (const pk of obj.fellowMafiaPubkeys) {
+        const clean = asHexPubkey(pk)
+        if (!clean) return null
+        fellowMafiaPubkeys.push(clean)
+      }
+      const inspections =
+        obj.inspections !== undefined ? sanitizeMafiaInspections(obj.inspections) : undefined
+      if (obj.inspections !== undefined && !inspections) return null
+      const mafiaTargets =
+        obj.mafiaTargets !== undefined ? sanitizeMafiaTargets(obj.mafiaTargets) : undefined
+      if (obj.mafiaTargets !== undefined && !mafiaTargets) return null
+      let lastProtectedPubkey: string | null | undefined
+      if (obj.lastProtectedPubkey === null) {
+        lastProtectedPubkey = null
+      } else if (obj.lastProtectedPubkey !== undefined) {
+        const cleanLast = asHexPubkey(obj.lastProtectedPubkey)
+        if (!cleanLast) return null
+        lastProtectedPubkey = cleanLast
+      }
+      return {
+        v: 1,
+        type: 'mafia-role',
+        gameId,
+        roundId,
+        role,
+        fellowMafiaPubkeys,
+        inspections,
+        mafiaTargets,
+        lastProtectedPubkey,
+        ts,
+      }
+    }
+
+    case 'mafia-inspect-result': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const roundId = asFiniteInt(obj.roundId, 1, 1_000_000)
+      const night = asFiniteInt(obj.night, 1, 1_000)
+      const targetPubkey = asHexPubkey(obj.targetPubkey)
+      if (
+        !gameId ||
+        roundId === null ||
+        night === null ||
+        !targetPubkey ||
+        typeof obj.isMafia !== 'boolean'
+      ) {
+        return null
+      }
+      return {
+        v: 1,
+        type: 'mafia-inspect-result',
+        gameId,
+        roundId,
+        night,
+        targetPubkey,
+        isMafia: obj.isMafia,
+        ts,
+      }
+    }
+
+    /* ----------------------------------------------------------------------
+       Quickdraw Signal Validators
+       ---------------------------------------------------------------------- */
+    case 'quickdraw-announce': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const scope = obj.scope === 'geo' || obj.scope === 'server' ? obj.scope : null
+      const targetId = asNonEmptyId(obj.targetId, 96)
+      const hostPubkey = asHexPubkey(obj.hostPubkey)
+      const hostDisplayName = asOptionalText(obj.hostDisplayName, 40) ?? 'Host'
+      const seatedCount = asFiniteInt(obj.seatedCount, 1, 12)
+      const maxPlayers = asFiniteInt(obj.maxPlayers, 2, 12)
+      const phase =
+        typeof obj.phase === 'string' && VALID_QUICKDRAW_PHASES.has(obj.phase as QuickdrawPhase)
+          ? (obj.phase as QuickdrawPhase)
+          : null
+      const round = asFiniteInt(obj.round, 0, 100)
+      const totalRounds = asFiniteInt(obj.totalRounds, 1, 100)
+      if (
+        !gameId ||
+        !scope ||
+        !targetId ||
+        !hostPubkey ||
+        seatedCount === null ||
+        maxPlayers === null ||
+        !phase ||
+        round === null ||
+        totalRounds === null
+      ) {
+        return null
+      }
+      return {
+        v: 1,
+        type: 'quickdraw-announce',
+        gameId,
+        scope,
+        targetId,
+        hostPubkey,
+        hostDisplayName,
+        seatedCount,
+        maxPlayers,
+        phase,
+        round,
+        totalRounds,
+        ts,
+      }
+    }
+
+    case 'quickdraw-state': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const seq = asFiniteInt(obj.seq, 0, 1_000_000)
+      if (!gameId || seq === null) return null
+      if (
+        typeof obj.publicState !== 'string' ||
+        !obj.publicState ||
+        obj.publicState.length > MAX_JSON_BLOB_LEN
+      ) {
+        return null
+      }
+      let strokes: QuickdrawStroke[] | undefined
+      if (obj.strokes !== undefined) {
+        const cleanStrokes = sanitizeWireStrokeList(obj.strokes)
+        if (!cleanStrokes) return null
+        strokes = cleanStrokes
+      }
+      return {
+        v: 1,
+        type: 'quickdraw-state',
+        gameId,
+        seq,
+        publicState: obj.publicState,
+        strokes,
+        ts,
+      }
+    }
+
+    case 'quickdraw-join': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return {
+        v: 1,
+        type: 'quickdraw-join',
+        gameId,
+        displayName: asOptionalText(obj.displayName, 40) ?? 'Player',
+        ts,
+      }
+    }
+
+    case 'quickdraw-leave': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'quickdraw-leave', gameId, ts }
+    }
+
+    case 'quickdraw-start': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'quickdraw-start', gameId, ts }
+    }
+
+    case 'quickdraw-word-choose': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      const choiceIndex = asFiniteInt(obj.choiceIndex, 0, 5)
+      if (!gameId || turnIndex === null || choiceIndex === null) return null
+      return { v: 1, type: 'quickdraw-word-choose', gameId, turnIndex, choiceIndex, ts }
+    }
+
+    case 'quickdraw-stroke': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      const stroke = sanitizeWireStroke(obj.stroke)
+      if (!gameId || turnIndex === null || !stroke) return null
+      return { v: 1, type: 'quickdraw-stroke', gameId, turnIndex, stroke, ts }
+    }
+
+    case 'quickdraw-canvas-op': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      const op = obj.op === 'undo' || obj.op === 'clear' ? obj.op : null
+      if (!gameId || turnIndex === null || !op) return null
+      return { v: 1, type: 'quickdraw-canvas-op', gameId, turnIndex, op, ts }
+    }
+
+    case 'quickdraw-guess': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      const guess = asOptionalText(obj.guess, 64)
+      if (!gameId || turnIndex === null || !guess) return null
+      return { v: 1, type: 'quickdraw-guess', gameId, turnIndex, guess, ts }
+    }
+
+    case 'quickdraw-restart': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'quickdraw-restart', gameId, ts }
+    }
+
+    case 'quickdraw-end': {
+      const gameId = asNonEmptyId(obj.gameId)
+      if (!gameId) return null
+      return { v: 1, type: 'quickdraw-end', gameId, reason: asOptionalText(obj.reason, 120), ts }
+    }
+
+    case 'quickdraw-word-choices': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      if (!gameId || turnIndex === null) return null
+      let choices: string[] | undefined
+      if (obj.choices !== undefined) {
+        if (!Array.isArray(obj.choices) || obj.choices.length < 1 || obj.choices.length > 6) {
+          return null
+        }
+        choices = []
+        for (const c of obj.choices) {
+          const clean = asOptionalText(c, 48)
+          if (!clean) return null
+          choices.push(clean)
+        }
+      }
+      const chosenWord = asOptionalText(obj.chosenWord, 48)
+      if (!choices && !chosenWord) return null
+      return { v: 1, type: 'quickdraw-word-choices', gameId, turnIndex, choices, chosenWord, ts }
+    }
+
+    case 'quickdraw-stroke-sync': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      const strokes = sanitizeWireStrokeList(obj.strokes)
+      if (!gameId || turnIndex === null || !strokes) return null
+      return { v: 1, type: 'quickdraw-stroke-sync', gameId, turnIndex, strokes, ts }
+    }
+
+    case 'quickdraw-close-hint': {
+      const gameId = asNonEmptyId(obj.gameId)
+      const turnIndex = asFiniteInt(obj.turnIndex, 0, 1_000)
+      if (!gameId || turnIndex === null) return null
+      return { v: 1, type: 'quickdraw-close-hint', gameId, turnIndex, ts }
+    }
+
     default:
       return null
   }
@@ -651,9 +1165,7 @@ export async function parseServerGameSignalEvent(
   if (!verifyEventCached(event)) return null
 
   if (server.encrypted) {
-    const keyBytes = resolveServerAesKeyBytes(server)
-    if (!keyBytes) return null
-    const plaintext = await decryptAesGcmGamePayload(keyBytes, event.content)
+    const plaintext = await decryptServerGamePayload(server, event.content)
     if (!plaintext) return null
     try {
       const parsed: unknown = JSON.parse(plaintext)
@@ -722,9 +1234,7 @@ export async function parsePokerRosterEvidence(
     if (!verifyEvent(ev)) return null
     let content = ev.content
     if (server?.encrypted) {
-      const key = resolveServerAesKeyBytes(server)
-      if (!key) return null
-      const plain = await decryptAesGcmGamePayload(key, content)
+      const plain = await decryptServerGamePayload(server, content)
       if (!plain) return null
       content = plain
     }

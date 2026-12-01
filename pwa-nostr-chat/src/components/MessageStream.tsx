@@ -277,6 +277,10 @@ export interface MessageStreamProps {
   canEditMessage?: (message: ServerMessage) => boolean
   canDeleteMessage?: (message: ServerMessage) => boolean
   onEditMessage?: (message: ServerMessage, nextContent: string) => Promise<boolean>
+  editingMessageId?: string | null
+  onSetEditingMessageId?: (messageId: string | null) => void
+  onStepEditMessage?: (currentMessageId: string, direction: 'prev' | 'next') => void
+  onFinishEdit?: () => void
   onInspectPeer: (peer: PeerInfo) => void
   onStartDm?: (pubkey: string, nickname?: string) => void
   onMentionPeer?: (handle: string) => void
@@ -399,6 +403,10 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
   canEditMessage,
   canDeleteMessage,
   onEditMessage,
+  editingMessageId = null,
+  onSetEditingMessageId,
+  onStepEditMessage,
+  onFinishEdit,
   onInspectPeer,
   onStartDm,
   onMentionPeer,
@@ -447,6 +455,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
   const pageRequestRef = useRef<object | null>(null)
   const readingAnchorRef = useRef<ReadingAnchor | null>(null)
   const lastPublicSearchIdRef = useRef<string | null>(null)
+  const lastScrolledEditIdRef = useRef<string | null>(null)
   const [viewportRange, setViewportRange] = useState<[number, number]>([0, -1])
   const [showJumpBtn, setShowJumpBtn] = useState(false)
   const [unseenBelow, setUnseenBelow] = useState(0)
@@ -1341,6 +1350,68 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
       scrollMessageIntoContainer(el, true)
     }
   }, [activeSearchMessageId, displayMessages, hiddenEarlierCount, isBitchat, jumpToPublicMessage, scrollMessageIntoContainer])
+
+  // Ensure the active inline-edited message is mounted (expanding renderLimit if older) and scrolled into view.
+  useEffect(() => {
+    if (!editingMessageId) {
+      lastScrolledEditIdRef.current = null
+      return
+    }
+    if (lastScrolledEditIdRef.current === editingMessageId) return
+    const idx = displayMessages.findIndex((m) => m.id === editingMessageId)
+    if (idx !== -1 && idx < hiddenEarlierCount) {
+      const needed = displayMessages.length - idx + 12
+      setRenderLimit((curr) => Math.max(curr, needed))
+      return
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const container = scrollRef.current
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(editingMessageId)
+          : editingMessageId.replace(/["\\]/g, '\\$&')
+      const el =
+        container?.querySelector<HTMLElement>(`[data-message-id="${escapedId}"]`) ??
+        document.getElementById(`msg-${editingMessageId}`)
+      if (!el) return
+      lastScrolledEditIdRef.current = editingMessageId
+      if (container) {
+        const containerRect = container.getBoundingClientRect()
+        const targetRect = el.getBoundingClientRect()
+        const fullyVisible =
+          targetRect.top >= containerRect.top + 8 &&
+          targetRect.bottom <= containerRect.bottom - 8
+        if (!fullyVisible) {
+          scrollMessageIntoContainer(el, true)
+        }
+      } else {
+        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      }
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [editingMessageId, displayMessages, hiddenEarlierCount, scrollMessageIntoContainer])
+
+  const handleStartEditRow = useCallback(
+    (messageId: string) => {
+      onSetEditingMessageId?.(messageId)
+    },
+    [onSetEditingMessageId]
+  )
+
+  const handleEndEditRow = useCallback(() => {
+    if (onFinishEdit) {
+      onFinishEdit()
+    } else {
+      onSetEditingMessageId?.(null)
+    }
+  }, [onFinishEdit, onSetEditingMessageId])
+
+  const handleStepEditRow = useCallback(
+    (messageId: string, direction: 'prev' | 'next') => {
+      onStepEditMessage?.(messageId, direction)
+    },
+    [onStepEditMessage]
+  )
 
   // Fulfill deferred reply-quote jumps after expanding the message window
   useEffect(() => {
@@ -2768,6 +2839,22 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       editedAt={serverMsg?.editedAt}
                       editedByModerator={serverMsg?.editedByModerator}
                       canEdit={canEditThisRow}
+                      isEditing={
+                        onSetEditingMessageId !== undefined
+                          ? canEditThisRow && editingMessageId === msg.id
+                          : undefined
+                      }
+                      onStartEdit={
+                        canEditThisRow && onSetEditingMessageId ? handleStartEditRow : undefined
+                      }
+                      onEndEdit={
+                        canEditThisRow && (onFinishEdit || onSetEditingMessageId)
+                          ? handleEndEditRow
+                          : undefined
+                      }
+                      onStepEdit={
+                        canEditThisRow && onStepEditMessage ? handleStepEditRow : undefined
+                      }
                       onEditMessage={
                         canEditThisRow && serverMsg
                           ? (_geoMsg, nextContent) =>

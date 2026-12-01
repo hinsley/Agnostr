@@ -265,6 +265,142 @@ function formatReplyAuthorLabel(nickname?: string, pubkey?: string): string {
   return 'Reply'
 }
 
+interface InlineMessageEditorProps {
+  initialContent: string
+  onCommit: (nextContent: string) => Promise<boolean> | boolean | void
+  onCancel: () => void
+  onStepEdit?: (direction: 'prev' | 'next') => void
+}
+
+const InlineMessageEditor: React.FC<InlineMessageEditorProps> = ({
+  initialContent,
+  onCommit,
+  onCancel,
+  onStepEdit,
+}) => {
+  const [editDraft, setEditDraft] = useState(initialContent)
+  const [savingEdit, setSavingEdit] = useState(false)
+  const editInputRef = useRef<HTMLTextAreaElement | null>(null)
+
+  useLayoutEffect(() => {
+    const el = editInputRef.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    el.setSelectionRange(el.value.length, el.value.length)
+    const rafId = window.requestAnimationFrame(() => {
+      const current = editInputRef.current
+      if (!current || document.activeElement === current) return
+      current.focus({ preventScroll: true })
+      current.setSelectionRange(current.value.length, current.value.length)
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [])
+
+  const handleCommit = useCallback(async () => {
+    if (savingEdit) return
+    const trimmed = editDraft.trim()
+    if (!trimmed) return
+    if (trimmed === initialContent.trim()) {
+      onCancel()
+      return
+    }
+    setSavingEdit(true)
+    try {
+      const res = await onCommit(trimmed)
+      if (res !== false) {
+        onCancel()
+        return
+      }
+      setSavingEdit(false)
+    } catch {
+      setSavingEdit(false)
+    }
+  }, [editDraft, initialContent, onCancel, onCommit, savingEdit])
+
+  return (
+    <div
+      className="ag-msg-edit-box"
+      onClick={(e) => e.stopPropagation()}
+      data-no-swipe="true"
+    >
+      <textarea
+        ref={editInputRef}
+        className="ag-msg-edit-input"
+        rows={2}
+        value={editDraft}
+        disabled={savingEdit}
+        aria-label="Edit message text"
+        onChange={(e) => setEditDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            onCancel()
+            return
+          }
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault()
+            void handleCommit()
+            return
+          }
+          if (
+            !savingEdit &&
+            onStepEdit &&
+            !e.altKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.shiftKey &&
+            (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+          ) {
+            const selStart = e.currentTarget.selectionStart ?? 0
+            const selEnd = e.currentTarget.selectionEnd ?? 0
+            const unmodified = editDraft === initialContent
+            const singleLine = !editDraft.includes('\n')
+            if (e.key === 'ArrowUp') {
+              const atFirstLine =
+                selStart === selEnd && !editDraft.slice(0, selStart).includes('\n')
+              if (unmodified || singleLine || atFirstLine) {
+                e.preventDefault()
+                onStepEdit('prev')
+              }
+            } else {
+              const atLastLine =
+                selStart === selEnd && !editDraft.slice(selEnd).includes('\n')
+              if (unmodified || singleLine || atLastLine) {
+                e.preventDefault()
+                onStepEdit('next')
+              }
+            }
+          }
+        }}
+      />
+      <div className="ag-msg-edit-actions">
+        <span className="ag-msg-edit-hint">
+          {onStepEdit ? 'Enter to save · Esc to cancel · ↑/↓ switch' : 'Enter to save · Esc to cancel'}
+        </span>
+        <div className="ag-msg-edit-btns">
+          <button
+            type="button"
+            className="ag-btn ag-btn-ghost ag-btn-xs"
+            disabled={savingEdit}
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="ag-btn ag-btn-primary ag-btn-xs"
+            disabled={savingEdit || !editDraft.trim()}
+            onClick={() => void handleCommit()}
+          >
+            {savingEdit ? <Loader2 size={11} className="ag-spin" /> : 'Save'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export interface MessageV2MemberModeration {
   roles: Array<{ id: string; name: string; color: string; rank: number }>
   currentRoleId?: string
@@ -320,6 +456,10 @@ export interface MessageItemProps {
   resolveReactorName?: (pubkey: string) => string
   onDelete?: (message: GeoMessage) => void
   canEdit?: boolean
+  isEditing?: boolean
+  onStartEdit?: (messageId: string) => void
+  onEndEdit?: () => void
+  onStepEdit?: (messageId: string, direction: 'prev' | 'next') => void
   onEditMessage?: (message: GeoMessage, nextContent: string) => Promise<boolean> | boolean | void
   roleBadge?: { id: string; name: string; color: string }
   v2MemberModeration?: MessageV2MemberModeration
@@ -398,6 +538,10 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     resolveReactorName,
     onDelete,
     canEdit = false,
+    isEditing,
+    onStartEdit,
+    onEndEdit,
+    onStepEdit,
     onEditMessage,
     v2MemberModeration,
     editedAt,
@@ -449,10 +593,8 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     const [confirmDeleteMsgId, setConfirmDeleteMsgId] = useState<string | null>(null)
     const confirmDeleteTimerRef = useRef<number | null>(null)
     const confirmDelete = confirmDeleteMsgId === message.id
-    const [editing, setEditing] = useState(false)
-    const [editDraft, setEditDraft] = useState('')
-    const [savingEdit, setSavingEdit] = useState(false)
-    const editInputRef = useRef<HTMLTextAreaElement | null>(null)
+    const [localEditing, setLocalEditing] = useState(false)
+    const editing = isEditing !== undefined ? isEditing : localEditing
     const quickPickerWrapRef = useRef<HTMLDivElement | null>(null)
     const reactBtnRef = useRef<HTMLButtonElement | null>(null)
     const quickPopoverRef = useRef<HTMLDivElement | null>(null)
@@ -661,42 +803,34 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
 
     const handleStartEdit = useCallback(() => {
       if (!canEdit || !onEditMessage) return
-      setEditDraft(message.content)
-      setEditing(true)
+      if (onStartEdit) {
+        onStartEdit(message.id)
+      } else {
+        setLocalEditing(true)
+      }
       onToggleActions(null)
-      requestAnimationFrame(() => {
-        const el = editInputRef.current
-        if (el) {
-          el.focus({ preventScroll: true })
-          el.setSelectionRange(el.value.length, el.value.length)
-        }
-      })
-    }, [canEdit, onEditMessage, message.content, onToggleActions])
+    }, [canEdit, onEditMessage, onStartEdit, message.id, onToggleActions])
 
     const handleCancelEdit = useCallback(() => {
-      setEditing(false)
-      setEditDraft('')
-      setSavingEdit(false)
-    }, [])
+      if (onEndEdit) {
+        onEndEdit()
+      } else {
+        setLocalEditing(false)
+      }
+    }, [onEndEdit])
 
-    const handleCommitEdit = useCallback(async () => {
-      if (!onEditMessage || savingEdit) return
-      const trimmed = editDraft.trim()
-      if (!trimmed) return
-      if (trimmed === message.content.trim()) {
-        setEditing(false)
-        return
-      }
-      setSavingEdit(true)
-      try {
-        const res = await onEditMessage(message, trimmed)
-        if (res !== false) {
-          setEditing(false)
-        }
-      } finally {
-        setSavingEdit(false)
-      }
-    }, [editDraft, message, onEditMessage, savingEdit])
+    const handleCommitEdit = useCallback(
+      (nextContent: string) => {
+        if (!onEditMessage) return false
+        return onEditMessage(message, nextContent)
+      },
+      [message, onEditMessage]
+    )
+
+    const handleStepEdit = useMemo(
+      () => (onStepEdit ? (direction: 'prev' | 'next') => onStepEdit(message.id, direction) : undefined),
+      [message.id, onStepEdit]
+    )
 
     useEffect(() => {
       if (!hoveredReaction && !hoveredZap) return
@@ -1648,6 +1782,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     return (
       <article
         id={isOriginalColumn ? `msg-${message.id}-orig` : `msg-${message.id}`}
+        data-message-id={isOriginalColumn ? undefined : message.id}
         className={rowClasses}
         onClick={handleRowClick}
         onContextMenu={handleContextMenu}
@@ -1789,51 +1924,13 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
 
           {/* Inline Edit Box OR Full-Width Message Text Body */}
           {editing && canEdit ? (
-            <div
-              className="ag-msg-edit-box"
-              onClick={(e) => e.stopPropagation()}
-              data-no-swipe="true"
-            >
-              <textarea
-                ref={editInputRef}
-                className="ag-msg-edit-input"
-                rows={2}
-                value={editDraft}
-                disabled={savingEdit}
-                aria-label="Edit message text"
-                onChange={(e) => setEditDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.preventDefault()
-                    handleCancelEdit()
-                  } else if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    void handleCommitEdit()
-                  }
-                }}
-              />
-              <div className="ag-msg-edit-actions">
-                <span className="ag-msg-edit-hint">Enter to save · Esc to cancel</span>
-                <div className="ag-msg-edit-btns">
-                  <button
-                    type="button"
-                    className="ag-btn ag-btn-ghost ag-btn-xs"
-                    disabled={savingEdit}
-                    onClick={handleCancelEdit}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="ag-btn ag-btn-primary ag-btn-xs"
-                    disabled={savingEdit || !editDraft.trim()}
-                    onClick={() => void handleCommitEdit()}
-                  >
-                    {savingEdit ? <Loader2 size={11} className="ag-spin" /> : 'Save'}
-                  </button>
-                </div>
-              </div>
-            </div>
+            <InlineMessageEditor
+              key={message.id}
+              initialContent={message.content}
+              onCommit={handleCommitEdit}
+              onCancel={handleCancelEdit}
+              onStepEdit={handleStepEdit}
+            />
           ) : (
             (visibleContent.length > 0 ||
               translationStatus === 'loading' ||

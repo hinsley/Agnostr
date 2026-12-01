@@ -11,10 +11,12 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  Eye,
   Gamepad2,
   Loader2,
   Lock,
   MessageCircle,
+  Paintbrush,
   Phone,
   QrCode,
   RefreshCw,
@@ -35,6 +37,8 @@ import { useMobileViewport } from './hooks/useMobileViewport'
 import { usePwa } from './hooks/usePwa'
 import { useRoomRoster } from './hooks/useRoomRoster'
 import { doesContentMentionUser } from './lib/bitchatProtocol'
+import { isUnconfirmed } from './lib/chatDelivery'
+import { isStuckMediaPlaceholder } from './lib/storage'
 import {
   formatBitchatChannelLabel,
   parseQuickTuneInput,
@@ -58,7 +62,9 @@ import {
   type ChessSetupOptions,
   type GameScope,
   type GoSetupOptions,
+  type MafiaSetupOptions,
   type PokerSetupOptions,
+  type QuickdrawSetupOptions,
 } from './types/games'
 import type { ServerMessage, ServerSummary } from './types/servers'
 import type { WalletInitialIntent, ZapTarget } from './types/wallet'
@@ -309,6 +315,8 @@ export function App() {
   const [externalDraftToken, setExternalDraftToken] = useState<{ id: number; text: string } | null>(
     null
   )
+  const [editTarget, setEditTarget] = useState<{ scopeKey: string; messageId: string } | null>(null)
+  const [composerFocusToken, setComposerFocusToken] = useState(0)
   const [panicFlash, setPanicFlash] = useState(false)
 
   // Subtle startup safety-filter loading/ready floating popup state
@@ -457,12 +465,12 @@ export function App() {
   const incomingGameInviteHere = currentGameScopeKey
     ? (engine.games.incomingInvites.find((inv) => inv.scopeKey === currentGameScopeKey) ?? null)
     : null
-  const livePokerTableHere =
+  const liveRoomGameHere =
     currentGameScope !== 'dm' && currentGameScopeKey
-      ? (engine.games.roomPokerTables[currentGameScopeKey] ?? null)
+      ? (engine.games.roomGames[currentGameScopeKey] ?? null)
       : null
-  const showLivePokerBanner = Boolean(
-    livePokerTableHere && !hasActiveGameInCurrentScope
+  const showLiveRoomGameBanner = Boolean(
+    liveRoomGameHere && !hasActiveGameInCurrentScope
   )
   const hasAnyActiveGame = Object.keys(engine.games.activeGamesByScope).length > 0
   const isDmGameStageOpen = Boolean(
@@ -533,13 +541,27 @@ export function App() {
       return
     }
     if (currentGameScope !== 'dm') {
-      const liveTable = engine.games.roomPokerTables[currentGameScopeKey]
-      if (liveTable) {
-        void engine.games.watchPokerTable(
-          currentGameScope,
-          currentGameTargetId,
-          liveTable.tableId
-        )
+      const liveGame = engine.games.roomGames[currentGameScopeKey]
+      if (liveGame) {
+        if (liveGame.kind === 'poker') {
+          void engine.games.watchPokerTable(
+            currentGameScope,
+            currentGameTargetId,
+            liveGame.tableId
+          )
+        } else if (liveGame.kind === 'mafia') {
+          void engine.games.watchMafiaGame(
+            currentGameScope,
+            currentGameTargetId,
+            liveGame.gameId
+          )
+        } else {
+          void engine.games.watchQuickdrawGame(
+            currentGameScope,
+            currentGameTargetId,
+            liveGame.gameId
+          )
+        }
         return
       }
     }
@@ -572,6 +594,26 @@ export function App() {
       bitchatAudio.play('click')
       setGameSetupOpen(false)
       void engine.games.createPokerTable(currentGameScope, currentGameTargetId, opts)
+    },
+    [currentGameScope, currentGameTargetId, engine.games]
+  )
+
+  const handleStartMafiaFromModal = useCallback(
+    (opts: MafiaSetupOptions) => {
+      if (currentGameScope === 'dm' || !currentGameTargetId) return
+      bitchatAudio.play('click')
+      setGameSetupOpen(false)
+      void engine.games.createMafiaGame(currentGameScope, currentGameTargetId, opts)
+    },
+    [currentGameScope, currentGameTargetId, engine.games]
+  )
+
+  const handleStartQuickdrawFromModal = useCallback(
+    (opts: QuickdrawSetupOptions) => {
+      if (currentGameScope === 'dm' || !currentGameTargetId) return
+      bitchatAudio.play('click')
+      setGameSetupOpen(false)
+      void engine.games.createQuickdrawGame(currentGameScope, currentGameTargetId, opts)
     },
     [currentGameScope, currentGameTargetId, engine.games]
   )
@@ -1050,6 +1092,110 @@ export function App() {
       ? searchMatchIds[Math.min(searchMatchIdx, searchMatchIds.length - 1)]
       : null
 
+  const activeEditScopeKey =
+    workspace !== 'chat'
+      ? `ws:${workspace}`
+      : isBitchatGlobe || isBitchatMesh || isPeopleEmptyStage
+        ? `stage:${listTab}:${bitchatView}`
+        : engine.activeView.type === 'server'
+          ? `srv:${engine.activeView.serverId}:${engine.activeView.channelId}`
+          : engine.activeView.type === 'dm'
+            ? `dm:${engine.activeView.peerPubkey}`
+            : `ch:${engine.activeGeohash}`
+
+  useEffect(() => {
+    setEditTarget(null)
+  }, [activeEditScopeKey])
+
+  const editableMessageIds = useMemo(() => {
+    if (
+      workspace !== 'chat' ||
+      !isServer ||
+      !activeServer ||
+      !activeChannel ||
+      activeServer.protocolVersion !== 2 ||
+      !activeServer.v2State
+    ) {
+      return [] as string[]
+    }
+    const ids: string[] = []
+    for (const sm of engine.servers.messages) {
+      if (isStuckMediaPlaceholder(sm)) continue
+      if (sm.serverId !== activeServer.id || sm.channelId !== activeChannel.id) continue
+      if (sm.isSystem || sm.isBlockedPlaceholder || isUnconfirmed(sm)) continue
+      if (!engine.servers.canEditMessage(sm)) continue
+      ids.push(sm.id)
+    }
+    return ids
+  }, [workspace, isServer, activeServer, activeChannel, engine.servers])
+
+  const editingMessageId =
+    editTarget &&
+    editTarget.scopeKey === activeEditScopeKey &&
+    editableMessageIds.includes(editTarget.messageId)
+      ? editTarget.messageId
+      : null
+
+  const handleSetEditingMessageId = useCallback(
+    (messageId: string | null) => {
+      if (!messageId) {
+        setEditTarget(null)
+        return
+      }
+      setEditTarget({ scopeKey: activeEditScopeKey, messageId })
+    },
+    [activeEditScopeKey]
+  )
+
+  const handleFinishEdit = useCallback(() => {
+    setEditTarget(null)
+    setComposerFocusToken((t) => t + 1)
+  }, [])
+
+  const handleStepEditMessage = useCallback(
+    (currentMessageId: string, direction: 'prev' | 'next') => {
+      if (editableMessageIds.length === 0) {
+        setEditTarget(null)
+        setComposerFocusToken((t) => t + 1)
+        return
+      }
+      const idx = editableMessageIds.indexOf(currentMessageId)
+      if (idx === -1) {
+        if (direction === 'prev') {
+          const latestId = editableMessageIds[editableMessageIds.length - 1]
+          setEditTarget({ scopeKey: activeEditScopeKey, messageId: latestId })
+        } else {
+          setEditTarget(null)
+          setComposerFocusToken((t) => t + 1)
+        }
+        return
+      }
+      if (direction === 'prev') {
+        if (idx > 0) {
+          setEditTarget({ scopeKey: activeEditScopeKey, messageId: editableMessageIds[idx - 1] })
+        }
+        return
+      }
+      if (idx < editableMessageIds.length - 1) {
+        setEditTarget({ scopeKey: activeEditScopeKey, messageId: editableMessageIds[idx + 1] })
+      } else {
+        setEditTarget(null)
+        setComposerFocusToken((t) => t + 1)
+      }
+    },
+    [activeEditScopeKey, editableMessageIds]
+  )
+
+  const handleEditPreviousFromComposer = useCallback(() => {
+    if (editingMessageId) {
+      handleStepEditMessage(editingMessageId, 'prev')
+      return
+    }
+    if (editableMessageIds.length === 0) return
+    const latestId = editableMessageIds[editableMessageIds.length - 1]
+    setEditTarget({ scopeKey: activeEditScopeKey, messageId: latestId })
+  }, [activeEditScopeKey, editableMessageIds, editingMessageId, handleStepEditMessage])
+
   const closeServerHub = useCallback(() => {
     setServerHubState((prev) => ({ ...prev, open: false }))
     if (engine.servers.pendingInvite) {
@@ -1148,6 +1294,8 @@ export function App() {
         } else if (searchOpen) {
           setSearchOpen(false)
           setSearchQuery('')
+        } else if (editingMessageId) {
+          handleFinishEdit()
         }
       }
     }
@@ -1176,6 +1324,8 @@ export function App() {
     mobileUserListOpen,
     roomInfoOpen,
     searchOpen,
+    editingMessageId,
+    handleFinishEdit,
   ])
 
   const playSound = useCallback((cue: SoundCue) => {
@@ -2273,7 +2423,9 @@ export function App() {
   const handleOpenGameChat = useCallback((session: ActiveGameSession) => {
     if (session.scope === 'geo') handleTuneChannel(session.targetId)
     else if (session.scope === 'server') handleSelectServer(session.targetId)
-    else if (session.kind !== 'poker') handleOpenDm(session.opponentPubkey, session.opponentDisplayName)
+    else if (session.kind === 'chess' || session.kind === 'go') {
+      handleOpenDm(session.opponentPubkey, session.opponentDisplayName)
+    }
   }, [handleOpenDm, handleSelectServer, handleTuneChannel])
 
   const handleCloseDmThread = useCallback(
@@ -3142,27 +3294,71 @@ export function App() {
                     </div>
                   )}
 
-                  {/* Viewing a room table never takes a seat or joins a call. */}
-                  {showLivePokerBanner && livePokerTableHere && currentGameScope !== 'dm' && (
+                  {/* Viewing a room game never takes a seat or joins a call. */}
+                  {showLiveRoomGameBanner && liveRoomGameHere && currentGameScope !== 'dm' && (
                     <div
-                      className="ag-game-banner is-poker"
+                      className={`ag-game-banner is-${liveRoomGameHere.kind}`}
                       role="region"
-                      aria-label="Live poker table"
+                      aria-label={
+                        liveRoomGameHere.kind === 'poker'
+                          ? 'Live poker table'
+                          : liveRoomGameHere.kind === 'mafia'
+                            ? 'Live Mafia game'
+                            : 'Live Quickdraw game'
+                      }
                     >
                       <div className="ag-game-banner-left">
                         <span className="ag-game-banner-icon" aria-hidden="true">
-                          <Spade size={14} />
+                          {liveRoomGameHere.kind === 'poker' ? (
+                            <Spade size={14} />
+                          ) : liveRoomGameHere.kind === 'mafia' ? (
+                            <Eye size={14} />
+                          ) : (
+                            <Paintbrush size={14} />
+                          )}
                         </span>
                         <span className="ag-game-banner-text truncate">
-                          <strong>Texas Hold&apos;em Poker</strong> ·{' '}
-                          <span className="mono">
-                            {livePokerTableHere.seatedCount}/{livePokerTableHere.maxSeats}
-                          </span>{' '}
-                          seated ·{' '}
-                          <span className="mono">
-                            {livePokerTableHere.fixedBuyIn.toLocaleString()}
-                          </span>{' '}
-                          buy-in
+                          {liveRoomGameHere.kind === 'poker' ? (
+                            <>
+                              <strong>Texas Hold&apos;em Poker</strong> ·{' '}
+                              <span className="mono">
+                                {liveRoomGameHere.seatedCount}/{liveRoomGameHere.maxSeats}
+                              </span>{' '}
+                              seated ·{' '}
+                              <span className="mono">
+                                {liveRoomGameHere.fixedBuyIn.toLocaleString()}
+                              </span>{' '}
+                              buy-in
+                            </>
+                          ) : liveRoomGameHere.kind === 'mafia' ? (
+                            <>
+                              <strong>Mafia</strong> ·{' '}
+                              <span className="mono">
+                                {liveRoomGameHere.seatedCount}/{liveRoomGameHere.maxPlayers}
+                              </span>{' '}
+                              players ·{' '}
+                              {liveRoomGameHere.phase === 'lobby'
+                                ? 'Lobby'
+                                : liveRoomGameHere.phase === 'night'
+                                  ? `Night ${liveRoomGameHere.dayNumber}`
+                                  : liveRoomGameHere.phase === 'day'
+                                    ? `Day ${liveRoomGameHere.dayNumber}`
+                                    : 'Finished'}
+                            </>
+                          ) : (
+                            <>
+                              <strong>Quickdraw</strong> ·{' '}
+                              <span className="mono">
+                                {liveRoomGameHere.seatedCount}/{liveRoomGameHere.maxPlayers}
+                              </span>{' '}
+                              players ·{' '}
+                              {liveRoomGameHere.phase === 'lobby'
+                                ? 'Lobby'
+                                : liveRoomGameHere.phase === 'finished'
+                                  ? 'Finished'
+                                  : `Round ${Math.max(1, liveRoomGameHere.round)}/${liveRoomGameHere.totalRounds}`}
+                            </>
+                          )}
                         </span>
                       </div>
                       <div className="ag-game-banner-actions">
@@ -3171,14 +3367,28 @@ export function App() {
                           className="ag-game-banner-btn primary"
                           onClick={() => {
                             playSound('click')
-                            void engine.games.watchPokerTable(
-                              currentGameScope,
-                              livePokerTableHere.targetId,
-                              livePokerTableHere.tableId
-                            )
+                            if (liveRoomGameHere.kind === 'poker') {
+                              void engine.games.watchPokerTable(
+                                currentGameScope,
+                                liveRoomGameHere.targetId,
+                                liveRoomGameHere.tableId
+                              )
+                            } else if (liveRoomGameHere.kind === 'mafia') {
+                              void engine.games.watchMafiaGame(
+                                currentGameScope,
+                                liveRoomGameHere.targetId,
+                                liveRoomGameHere.gameId
+                              )
+                            } else {
+                              void engine.games.watchQuickdrawGame(
+                                currentGameScope,
+                                liveRoomGameHere.targetId,
+                                liveRoomGameHere.gameId
+                              )
+                            }
                           }}
                         >
-                          View table
+                          {liveRoomGameHere.kind === 'poker' ? 'View table' : 'View game'}
                         </button>
                       </div>
                     </div>
@@ -3222,6 +3432,10 @@ export function App() {
                       canEditMessage={engine.servers.canEditMessage}
                       canDeleteMessage={engine.servers.canDeleteMessage}
                       onEditMessage={engine.servers.editMessage}
+                      editingMessageId={editingMessageId}
+                      onSetEditingMessageId={handleSetEditingMessageId}
+                      onStepEditMessage={handleStepEditMessage}
+                      onFinishEdit={handleFinishEdit}
                       onInspectPeer={setInspectedPeer}
                       onStartDm={handleOpenDm}
                       onMentionPeer={handleMentionPeer}
@@ -3239,12 +3453,14 @@ export function App() {
                   <Composer
                     engine={engine}
                     externalDraftToken={externalDraftToken}
+                    focusToken={composerFocusToken}
                     isMutedInActiveServer={engine.servers.isMutedInActiveServer}
                     canSendMessage={
                       engine.activeView.type !== 'server' ||
                       engine.servers.myPermissions.sendMessages
                     }
                     onSent={(isEncrypted) => bitchatAudio.play(isEncrypted ? 'dm' : 'send')}
+                    onEditPreviousMessage={handleEditPreviousFromComposer}
                   />
                 </main>
 
@@ -3857,6 +4073,8 @@ export function App() {
             onStartChess={handleStartChessFromModal}
             onStartGo={handleStartGoFromModal}
             onStartPoker={handleStartPokerFromModal}
+            onStartMafia={handleStartMafiaFromModal}
+            onStartQuickdraw={handleStartQuickdrawFromModal}
             onResumeExisting={handleResumeExistingGame}
           />
         </Suspense>

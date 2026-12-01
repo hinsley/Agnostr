@@ -1,4 +1,12 @@
-import type { ActiveChessSession, ActiveGoSession, ActivePokerSession } from '../../types/games'
+import type {
+  ActiveChessSession,
+  ActiveGoSession,
+  ActiveMafiaSession,
+  ActivePokerSession,
+  ActiveQuickdrawSession,
+  MafiaPublicState,
+  QuickdrawPublicState,
+} from '../../types/games'
 import {
   createInitialChessState,
   deserializeChessState,
@@ -32,6 +40,42 @@ export function parsePokerSessionState(session: ActivePokerSession): PokerPublic
   try {
     const parsed = JSON.parse(session.publicStateJson) as PokerPublicState
     if (parsed && Array.isArray(parsed.seats) && typeof parsed.tableId === 'string') {
+      return parsed
+    }
+  } catch {
+    // ignore malformed state
+  }
+  return null
+}
+
+export function parseMafiaSessionState(session: ActiveMafiaSession): MafiaPublicState | null {
+  try {
+    const parsed = JSON.parse(session.publicStateJson) as MafiaPublicState
+    if (
+      parsed &&
+      typeof parsed.gameId === 'string' &&
+      Array.isArray(parsed.players) &&
+      typeof parsed.phase === 'string'
+    ) {
+      return parsed
+    }
+  } catch {
+    // ignore malformed state
+  }
+  return null
+}
+
+export function parseQuickdrawSessionState(
+  session: ActiveQuickdrawSession,
+): QuickdrawPublicState | null {
+  try {
+    const parsed = JSON.parse(session.publicStateJson) as QuickdrawPublicState
+    if (
+      parsed &&
+      typeof parsed.gameId === 'string' &&
+      Array.isArray(parsed.players) &&
+      typeof parsed.phase === 'string'
+    ) {
       return parsed
     }
   } catch {

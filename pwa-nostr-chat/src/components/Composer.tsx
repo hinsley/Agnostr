@@ -62,9 +62,11 @@ function isMobileCameraCaptureDevice(): boolean {
 export interface ComposerProps {
   engine: AgnostrEngine
   externalDraftToken: { id: number; text: string } | null
+  focusToken?: number
   isMutedInActiveServer?: boolean
   canSendMessage?: boolean
   onSent?: (isDm: boolean) => void
+  onEditPreviousMessage?: () => void
 }
 
 interface MentionCandidate {
@@ -82,15 +84,15 @@ type AutocompleteMode =
 export const Composer: React.FC<ComposerProps> = ({
   engine,
   externalDraftToken,
+  focusToken,
   isMutedInActiveServer,
   canSendMessage,
   onSent,
+  onEditPreviousMessage,
 }) => {
   const [draft, setDraft] = useState('')
   const [cursorPos, setCursorPos] = useState(0)
   const [selectedIndex, setSelectedIndex] = useState(0)
-  const [history, setHistory] = useState<string[]>([])
-  const [historyIdx, setHistoryIdx] = useState(-1)
   const [voiceMode, setVoiceMode] = useState(false)
   const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [cameraModalOpen, setCameraModalOpen] = useState(false)
@@ -187,6 +189,13 @@ export const Composer: React.FC<ComposerProps> = ({
   useEffect(() => {
     if (engine.dmReplyingTo) textareaRef.current?.focus({ preventScroll: true })
   }, [engine.dmReplyingTo])
+  useLayoutEffect(() => {
+    if (!focusToken) return
+    const el = textareaRef.current
+    if (!el || el.disabled) return
+    el.focus({ preventScroll: true })
+    el.setSelectionRange(el.value.length, el.value.length)
+  }, [focusToken])
   const activeTargetKey = isDm
     ? `dm:${dmThread?.peerPubkey ?? ''}`
     : isServer
@@ -655,10 +664,6 @@ export const Composer: React.FC<ComposerProps> = ({
       const stagedFile = detachPendingTorrentFile() ?? stagedTorrentSnapshot
       const caption = trimmed || undefined
       const submitDmContext = dmContext
-      if (trimmed) {
-        setHistory((prev) => [trimmed, ...prev.filter((x) => x !== trimmed)].slice(0, 30))
-        setHistoryIdx(-1)
-      }
       setDraft('')
       setCursorPos(0)
       restoreFocusSynchronously()
@@ -684,10 +689,6 @@ export const Composer: React.FC<ComposerProps> = ({
     if (stagedSnapshot) {
       const staged = detachPendingImage() ?? stagedSnapshot
       const caption = trimmed || undefined
-      if (trimmed) {
-        setHistory((prev) => [trimmed, ...prev.filter((x) => x !== trimmed)].slice(0, 30))
-        setHistoryIdx(-1)
-      }
       setDraft('')
       setCursorPos(0)
       restoreFocusSynchronously()
@@ -730,8 +731,6 @@ export const Composer: React.FC<ComposerProps> = ({
       return
     }
 
-    setHistory((prev) => [trimmed, ...prev.filter((x) => x !== trimmed)].slice(0, 30))
-    setHistoryIdx(-1)
     setDraft('')
     setCursorPos(0)
     restoreFocusSynchronously()
@@ -924,15 +923,19 @@ export const Composer: React.FC<ComposerProps> = ({
       return
     }
 
-    if (e.key === 'ArrowUp' && draft.length === 0 && history.length > 0) {
+    if (
+      e.key === 'ArrowUp' &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      autocomplete.type === 'none' &&
+      draft.length === 0 &&
+      !pendingImage &&
+      !pendingTorrentFile
+    ) {
       e.preventDefault()
-      const nextIdx = Math.min(historyIdx + 1, history.length - 1)
-      setHistoryIdx(nextIdx)
-      const recalled = history[nextIdx]
-      if (recalled) {
-        setDraft(recalled)
-        setCursorPos(recalled.length)
-      }
+      onEditPreviousMessage?.()
       return
     }
 
@@ -1145,8 +1148,6 @@ export const Composer: React.FC<ComposerProps> = ({
 
     void sendPromise.then((ok) => {
       if (ok) {
-        setHistory((prev) => [trimmed, ...prev.filter((x) => x !== trimmed)].slice(0, 30))
-        setHistoryIdx(-1)
         onSent?.(submitIsViolet)
       }
     })
