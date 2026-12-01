@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { Filter, VerifiedEvent } from 'nostr-tools'
 import type { ActiveView, DmThread, TypingPeer } from '../types/protocol.ts'
 import type { Nip29Member, ServerSummary } from '../types/servers.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   getTopicSlug,
   isTopicChannel,
@@ -49,6 +48,7 @@ export interface UseTypingIndicatorsOptions {
   trustedSet: Set<string>
   strictWhitelistMode: boolean
   enabled: boolean
+  bitchatEnabled?: boolean
   identityVersion: number
 }
 
@@ -156,6 +156,7 @@ export function useTypingIndicators(
     trustedSet,
     strictWhitelistMode,
     enabled,
+    bitchatEnabled = false,
     identityVersion,
   } = options
 
@@ -164,13 +165,13 @@ export function useTypingIndicators(
   const scopeKey = useMemo(() => computeScopeKey(activeView), [activeView])
 
   const activeRelays = useMemo<string[]>(() => {
-    if (activeView.type === 'channel') return BITCHAT_ENABLED ? Array.from(new Set(channelRelays)) : []
+    if (activeView.type === 'channel') return bitchatEnabled ? Array.from(new Set(channelRelays)) : []
     if (activeView.type === 'server') {
       if (!activeServer || activeServer.id !== activeView.serverId) return []
       return buildGroupTypingRelays(activeServer, dmRelays)
     }
     return Array.from(new Set(dmRelays))
-  }, [activeView, activeServer, channelRelays, dmRelays])
+  }, [activeView, activeServer, bitchatEnabled, channelRelays, dmRelays])
 
   const activeRelaysKey = useMemo(() => activeRelays.join(','), [activeRelays])
 
@@ -185,6 +186,7 @@ export function useTypingIndicators(
   const trustedSetRef = useRef<Set<string>>(trustedSet)
   const strictWhitelistRef = useRef<boolean>(strictWhitelistMode)
   const enabledRef = useRef<boolean>(enabled)
+  const bitchatEnabledRef = useRef<boolean>(bitchatEnabled)
 
   const subSeqRef = useRef<number>(0)
   const sentTypingInScopeRef = useRef<boolean>(false)
@@ -209,6 +211,7 @@ export function useTypingIndicators(
     trustedSetRef.current = trustedSet
     strictWhitelistRef.current = strictWhitelistMode
     enabledRef.current = enabled
+    bitchatEnabledRef.current = bitchatEnabled
     currentScopeSnapshotRef.current = {
       scopeKey,
       view: activeView,
@@ -228,6 +231,7 @@ export function useTypingIndicators(
     trustedSet,
     strictWhitelistMode,
     enabled,
+    bitchatEnabled,
   ])
 
   const clearIdleStopTimer = useCallback(() => {
@@ -306,7 +310,7 @@ export function useTypingIndicators(
       if (relays.length === 0) return
 
       const view = scope.view
-      if (!BITCHAT_ENABLED && view.type === 'channel') return
+      if (!bitchatEnabledRef.current && view.type === 'channel') return
       const signer: SigningKeyMaterial =
         view.type === 'channel'
           ? identityManager.getKeyMaterialForGeohash(view.geohash)
@@ -468,7 +472,7 @@ export function useTypingIndicators(
     }
 
     const view = activeViewRef.current
-    if (!BITCHAT_ENABLED && view.type === 'channel') {
+    if (!bitchatEnabled && view.type === 'channel') {
       return sendStopOnCleanup
     }
     const relays = [...activeRelaysRef.current]
@@ -597,6 +601,7 @@ export function useTypingIndicators(
     }
   }, [
     pool,
+    bitchatEnabled,
     scopeKey,
     activeRelaysKey,
     identityVersion,

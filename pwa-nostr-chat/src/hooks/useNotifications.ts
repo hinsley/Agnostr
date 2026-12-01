@@ -14,7 +14,6 @@ import type {
 import type { ActiveView, DmThread, ToastLevel } from '../types/protocol.ts'
 import type { ServerMessage, ServerSummary } from '../types/servers.ts'
 import { doesContentMentionUser } from '../lib/bitchatProtocol.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   formatBitchatChannelHash,
   formatBitchatChannelLabel,
@@ -130,6 +129,7 @@ export interface UseNotificationsParams {
   ownGeoCallPubkeys: Set<string>
   relayUrls: string[]
   pinnedGeohashes: string[]
+  bitchatEnabled?: boolean
   aliasPubkeys?: string[]
   canAutoSign?: boolean
   signEvent: (tmpl: EventTemplate) => Promise<VerifiedEvent>
@@ -186,6 +186,7 @@ export function useNotifications(
     ownGeoCallPubkeys,
     relayUrls,
     pinnedGeohashes,
+    bitchatEnabled = false,
     aliasPubkeys = [],
     canAutoSign = false,
     signEvent,
@@ -224,9 +225,18 @@ export function useNotifications(
       const parsed = parseNotifyHash(window.location.hash || '')
       if (parsed) {
         try {
-          window.history.replaceState(window.history.state, '', formatBitchatChannelHash(activeGeohash))
+          const cleanUrl = bitchatEnabled
+            ? formatBitchatChannelHash(activeGeohash)
+            : `${window.location.pathname}${window.location.search}`
+          window.history.replaceState(window.history.state, '', cleanUrl)
         } catch {
           // Ignore
+        }
+        if (
+          !bitchatEnabled &&
+          (parsed.payload.category === 'geo-message' || parsed.payload.category === 'geo-call')
+        ) {
+          return null
         }
       }
       return parsed
@@ -293,6 +303,8 @@ export function useNotifications(
   relayUrlsRef.current = relayUrls
   const pinnedGeohashesRef = useRef(pinnedGeohashes)
   pinnedGeohashesRef.current = pinnedGeohashes
+  const bitchatEnabledRef = useRef<boolean>(bitchatEnabled)
+  bitchatEnabledRef.current = bitchatEnabled
   const normalizedAliasPubkeys = useMemo(() => {
     const master = masterPubkey.toLowerCase()
     return Array.from(
@@ -513,6 +525,12 @@ export function useNotifications(
       if (data.type !== 'AGNOSTR_NOTIFICATION_ACTION' || !data.payload) {
         return
       }
+      if (
+        !bitchatEnabledRef.current &&
+        (data.payload.category === 'geo-message' || data.payload.category === 'geo-call')
+      ) {
+        return
+      }
       const rawAction = data.action
       const action: PendingNotificationAction['action'] =
         rawAction === 'answer' ||
@@ -530,9 +548,17 @@ export function useNotifications(
     const onHashChange = () => {
       const parsed = parseNotifyHash(window.location.hash || '')
       if (parsed) {
-        setPendingAction(parsed)
+        if (
+          bitchatEnabledRef.current ||
+          (parsed.payload.category !== 'geo-message' && parsed.payload.category !== 'geo-call')
+        ) {
+          setPendingAction(parsed)
+        }
         try {
-          window.history.replaceState(window.history.state, '', formatBitchatChannelHash(activeGeohash))
+          const cleanUrl = bitchatEnabledRef.current
+            ? formatBitchatChannelHash(activeGeohash)
+            : `${window.location.pathname}${window.location.search}`
+          window.history.replaceState(window.history.state, '', cleanUrl)
         } catch {
           // Ignore
         }
@@ -924,7 +950,10 @@ export function useNotifications(
 
   // 5b. Live Bitchat Group Call Joins across active & pinned Bitchat rooms
   useEffect(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) {
+      seenGeoRosterKeysRef.current = new Set()
+      return
+    }
     const nextKeys = new Set<string>()
     const cfg = settingsRef.current
 
@@ -993,6 +1022,7 @@ export function useNotifications(
 
     seenGeoRosterKeysRef.current = nextKeys
   }, [
+    bitchatEnabled,
     geoCallRosters,
     activeCallGeohash,
     canSendOsNotification,
@@ -1003,7 +1033,7 @@ export function useNotifications(
   // 6. Live Bitchat Messages & /drop Location Notes (invoked directly from live relay callbacks in useAgnostrEngine)
   const notifyGeoMessage = useCallback(
     (input: NotifyGeoMessageInput) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       const cfg = settingsRef.current
       if (!cfg.enabled) return
       if (cfg.geoMessages === 'off') return
@@ -1087,7 +1117,7 @@ export function useNotifications(
 
   const notifyLocationNote = useCallback(
     (input: NotifyLocationNoteInput) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       const cfg = settingsRef.current
       if (!cfg.enabled) return
       if (cfg.geoMessages !== 'all') return
@@ -1351,7 +1381,7 @@ export function useNotifications(
   )
 
   const publicPinnedRoomFallbackAvailable =
-    BITCHAT_ENABLED &&
+    bitchatEnabled &&
     canUsePublicPinnedRoomFallback({
       canAutoSign,
       geoMessages: settings.geoMessages,
@@ -1463,12 +1493,12 @@ export function useNotifications(
             pubkey,
             aliasPubkeys: aliasPubkeysRef.current,
             relays: relayUrlsRef.current,
-            geohashes: BITCHAT_ENABLED ? pinnedGeohashesRef.current : [],
+            geohashes: bitchatEnabledRef.current ? pinnedGeohashesRef.current : [],
             serverIds: joinedServersRef.current.map((s) => s.id),
-            settings: BITCHAT_ENABLED
+            settings: bitchatEnabledRef.current
               ? settingsRef.current
               : { ...settingsRef.current, geoMessages: 'off', publicPinnedRoomFallback: false },
-            publicPinnedRoomFallback: BITCHAT_ENABLED && publicPinnedRoomFallbackRef.current,
+            publicPinnedRoomFallback: bitchatEnabledRef.current && publicPinnedRoomFallbackRef.current,
             replaceSubscription: opts.replaceSubscription,
             signEvent: (tmpl) => {
               if (!remainsCurrent()) return Promise.reject(new Error('Push account changed.'))
@@ -1790,7 +1820,7 @@ export function useNotifications(
   }, [registerBridgeInternal, requestPermission])
 
   const pokeRecipients = useCallback((payload: PushPokePayload): void => {
-    if (!BITCHAT_ENABLED && (payload.category === 'geo-message' || payload.category === 'geo-call')) {
+    if (!bitchatEnabledRef.current && (payload.category === 'geo-message' || payload.category === 'geo-call')) {
       return
     }
     const permitted = () => canAutoSignRef.current || settingsRef.current.extensionPushPokes
@@ -1845,18 +1875,19 @@ export function useNotifications(
       dmCallRinging: settings.dmCallRinging,
       serverMessages: settings.serverMessages,
       serverCalls: settings.serverCalls,
-      geoMessages: BITCHAT_ENABLED ? settings.geoMessages : 'off',
-      publicPinnedRoomFallback: BITCHAT_ENABLED && publicPinnedRoomFallback,
+      geoMessages: bitchatEnabled ? settings.geoMessages : 'off',
+      publicPinnedRoomFallback: bitchatEnabled && publicPinnedRoomFallback,
       agoraRepliesMentions: settings.agoraRepliesMentions,
       agoraReactionsReposts: settings.agoraReactionsReposts,
       agoraZaps: settings.agoraZaps,
       agoraFollows: settings.agoraFollows,
       showPreviews: settings.showPreviews,
       relays: [...relayUrls].slice(0, 12).sort(),
-      geohashes: BITCHAT_ENABLED ? [...pinnedGeohashes].sort() : [],
+      geohashes: bitchatEnabled ? [...pinnedGeohashes].sort() : [],
       servers: joinedServers.map((s) => s.id).sort(),
     })
   }, [
+    bitchatEnabled,
     joinedServers,
     masterPubkey,
     normalizedAliasPubkeys,

@@ -51,7 +51,6 @@ import type { ServerHubTab } from './ServerHubModal'
 import type { ServerSettingsTab } from './ServerSettingsModal'
 import type { SettingsTab } from './SettingsModal'
 import { useContextMenu, type ContextMenuItem } from './ContextMenu'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import { encodeNpubSafe } from '../lib/identity'
 import {
   buildBitchatChannelShareUrl,
@@ -1430,11 +1429,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       {activeTab !== 'servers' && (
         <div className="ag-conv-header">
           <span className="ag-conv-section-title">
-            {BITCHAT_ENABLED && activeTab === 'bitchat' ? 'Bitchat' : 'People'}
+            {engine.bitchatEnabled && activeTab === 'bitchat' ? 'Bitchat' : 'People'}
           </span>
 
           <div className="ag-conv-header-actions">
-            {BITCHAT_ENABLED && activeTab === 'bitchat' && (
+            {engine.bitchatEnabled && activeTab === 'bitchat' && (
               <>
                 <button
                   type="button"
@@ -1840,7 +1839,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       ) : (
         <div className="ag-conv-scroll">
           {/* ================= BITCHAT TAB ================= */}
-          {BITCHAT_ENABLED && activeTab === 'bitchat' && (
+          {engine.bitchatEnabled && activeTab === 'bitchat' && (
             <div className="ag-conv-section-stack">
               <div className="ag-bitchat-quickbar">
                 <form className="ag-jump-form" onSubmit={handleQuickTune}>

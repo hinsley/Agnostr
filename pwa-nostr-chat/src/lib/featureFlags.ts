@@ -1,10 +1,15 @@
 /**
- * Master feature flag for the public Bitchat protocol (geohash `kind: 20000`,
- * topic `kind: 23333`, geohash presence `kind: 20001`, location dead-drop notes,
- * Bitchat room calls/games/typing, BLE Bitchat mesh, and Bitchat UI surfaces).
+ * Default value for the runtime `settings.bitchatEnabled` opt-in setting.
  *
- * When `false`, all Bitchat code is preserved cleanly behind this flag while
- * completely disabling Bitchat receiving, sending, relay subscriptions,
- * discovery, notifications, and UI entry points.
+ * Strictly `false` by default: Bitchat receiving, sending, relay subscriptions,
+ * discovery, BLE mesh, notifications, and UI remain completely OFF until the
+ * user explicitly enables Bitchat in Settings (and tear down immediately if
+ * turned back OFF).
  */
-export const BITCHAT_ENABLED = false
+export const DEFAULT_BITCHAT_ENABLED = false
+
+/**
+ * Legacy static default alias kept for gradual migration; runtime code reads
+ * `settings.bitchatEnabled` / `engine.bitchatEnabled`.
+ */
+export const BITCHAT_ENABLED = DEFAULT_BITCHAT_ENABLED

@@ -10,7 +10,6 @@ import {
   Users,
   Wallet,
 } from 'lucide-react'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import type { ActiveWorkspace } from './AppRail'
 import type { ListTab } from './ConversationList'
 
@@ -18,6 +17,7 @@ export interface MobileTabBarProps {
   workspace: ActiveWorkspace
   activeTab: ListTab
   agoraUnread?: number
+  bitchatEnabled?: boolean
   bitchatUnread?: number
   bitchatMentions?: number
   dmUnread: number
@@ -44,6 +44,7 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   workspace,
   activeTab,
   agoraUnread = 0,
+  bitchatEnabled = false,
   bitchatUnread = 0,
   bitchatMentions = 0,
   dmUnread,
@@ -149,34 +150,34 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">Agora</span>
       </button>
 
-      {/* 2. Bitchat / Globe */}
+      {/* 2. Globe (3D Solar System & optional Bitchat) */}
       <button
         type="button"
         data-mtab-id="bitchat"
         className={`ag-mtab-btn ${isBitchatActive ? 'active' : ''}`}
         onClick={() => onSelectTab('bitchat')}
         aria-current={isBitchatActive ? 'page' : undefined}
-        aria-label={BITCHAT_ENABLED ? undefined : 'Globe'}
+        aria-label="Globe"
       >
         <span className="ag-mtab-icon-wrap">
           <Globe size={19} strokeWidth={isBitchatActive ? 2.15 : 1.75} />
-          {BITCHAT_ENABLED && bitchatMentions > 0 ? (
+          {bitchatEnabled && bitchatMentions > 0 ? (
             <span
               className="ag-mtab-badge ping tabular"
-              aria-label={`${bitchatMentions} Bitchat pings`}
+              aria-label={`${bitchatMentions} Globe pings`}
             >
               {formatBadgeCount(bitchatMentions)}
             </span>
-          ) : BITCHAT_ENABLED && bitchatUnread > 0 ? (
+          ) : bitchatEnabled && bitchatUnread > 0 ? (
             <span
               className="ag-mtab-badge unread tabular"
-              aria-label={`${bitchatUnread} unread Bitchat messages`}
+              aria-label={`${bitchatUnread} unread Globe messages`}
             >
               {formatBadgeCount(bitchatUnread)}
             </span>
           ) : null}
         </span>
-        <span className="ag-mtab-label">{BITCHAT_ENABLED ? 'Bitchat' : 'Globe'}</span>
+        <span className="ag-mtab-label">Globe</span>
       </button>
 
       {/* 3. People */}

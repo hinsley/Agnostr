@@ -14,7 +14,6 @@ import {
   X,
 } from 'lucide-react'
 import { useBackHandler } from '../hooks/useBackNavigation'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import type { SoundCue } from '../utils/sound'
 import { AgnostrLogo } from './AgnostrLogo'
 import type { ActiveWorkspace } from './AppRail'
@@ -28,6 +27,7 @@ export interface SuiteLauncherProps {
   mapActive: boolean
   settingsActive: boolean
   agoraUnread?: number
+  bitchatEnabled?: boolean
   bitchatUnread?: number
   bitchatMentions?: number
   dmUnread?: number
@@ -75,6 +75,7 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
   mapActive,
   settingsActive,
   agoraUnread = 0,
+  bitchatEnabled = false,
   bitchatUnread = 0,
   bitchatMentions = 0,
   dmUnread = 0,
@@ -140,18 +141,18 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
     },
     {
       id: 'bitchat',
-      name: BITCHAT_ENABLED ? 'Bitchat' : 'Globe',
-      subtitle: BITCHAT_ENABLED ? 'Geohash & topics' : '3D Solar System & Earth',
+      name: 'Globe',
+      subtitle: bitchatEnabled ? '3D Globe & Bitchat' : '3D Solar System & Earth',
       shortcut: 'Alt+2',
       active: isBitchatActive,
-      badgeCount: BITCHAT_ENABLED
+      badgeCount: bitchatEnabled
         ? bitchatMentions > 0
           ? bitchatMentions
           : bitchatUnread > 0
             ? bitchatUnread
             : undefined
         : undefined,
-      badgeKind: BITCHAT_ENABLED
+      badgeKind: bitchatEnabled
         ? bitchatMentions > 0
           ? 'ping'
           : bitchatUnread > 0
@@ -295,7 +296,7 @@ export const SuiteLauncher: React.FC<SuiteLauncherProps> = ({
         <div className="ag-suite-divider" aria-hidden="true" />
 
         <div className="ag-suite-footer" role="group" aria-label="Suite utilities">
-          {BITCHAT_ENABLED && (
+          {bitchatEnabled && (
             <button
               type="button"
               className={`ag-suite-util-btn ${mapActive ? 'active' : ''}`}

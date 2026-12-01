@@ -33,8 +33,7 @@ import type { ServerSettingsTab } from './ServerSettingsModal'
 import type { LightboxImagePayload } from './ImageLightboxModal'
 import { AvatarImg } from './AvatarImg'
 import { MessageItem, type MessageV2MemberModeration } from './MessageItem'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
-import { doesContentMentionUser, extractNymquoteReply } from '../lib/bitchatProtocol'
+import { doesContentMentionUser, extractNymquoteReply, isEmoteContent } from '../lib/bitchatProtocol'
 import {
   formatBitchatChannelLabel,
   getChannelBodyName,
@@ -767,7 +766,13 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
           isOwn: sm.isOwn,
           isSystem: sm.isSystem,
           isBlockedPlaceholder: sm.isBlockedPlaceholder,
-          isEmote: sm.isEmote,
+          isEmote: Boolean(
+            sm.isEmote ||
+              (!sm.decryptFailed &&
+                !sm.isSystem &&
+                !sm.isBlockedPlaceholder &&
+                isEmoteContent(sm.content))
+          ),
           isTeleported: false,
           isMeshBridge: false,
           powBits: sm.powBits,
@@ -822,6 +827,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
           createdAt: dm.createdAt,
           tags: [],
           isOwn,
+          isEmote: isEmoteContent(dm.content),
           isTeleported: false,
           isMeshBridge: false,
           powBits: 0,
@@ -2868,7 +2874,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       }
                       onDelete={canDeleteThisRow ? handleDeleteServerMessage : undefined}
                       onInspectAuthor={handleInspectAuthor}
-                      onTuneGeohash={BITCHAT_ENABLED ? onTuneChannel : undefined}
+                      onTuneGeohash={engine.bitchatEnabled ? onTuneChannel : undefined}
                       onClickMention={onClickMention}
                       onJumpToMessage={handleJumpToMessage}
                       onCopyText={() => engine.pushToast('info', 'Copied to clipboard')}

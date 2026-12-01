@@ -1,5 +1,4 @@
 import { isNativeAndroidBuild } from '../lib/appPlatform.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { useNearbyRuntime } from './useNearbyRuntime.ts'
 import { isGatewayGeohash, isTorrentBridgeEvent } from '../lib/nearby/gatewayPolicy.ts'
 import {
@@ -500,8 +499,8 @@ function backfillReplyReferences(list: GeoMessage[]): GeoMessage[] {
   return changed ? next : list
 }
 
-function readInitialGeohash(): string {
-  if (!BITCHAT_ENABLED) return DEFAULT_GEOHASH
+function readInitialGeohash(bitchatEnabled: boolean): string {
+  if (!bitchatEnabled) return DEFAULT_GEOHASH
   if (typeof window !== 'undefined') {
     const parsed = parseBitchatChannelHash(window.location.hash || '')
     if (parsed) return parsed
@@ -596,6 +595,9 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Persistent app settings
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings())
+  const bitchatEnabled = settings.bitchatEnabled
+  const bitchatEnabledRef = useRef<boolean>(bitchatEnabled)
+  bitchatEnabledRef.current = bitchatEnabled
 
   // Single long-lived IdentityManager, PresenceTracker, and RelayPool
   const identityManagerRef = useRef<IdentityManager | null>(null)
@@ -652,9 +654,9 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [pool])
 
   // Active navigation state
-  const [activeGeohash, setActiveGeohash] = useState<string>(() => readInitialGeohash())
+  const [activeGeohash, setActiveGeohash] = useState<string>(() => readInitialGeohash(bitchatEnabled))
   const [activeView, setActiveView] = useState<ActiveView>(() => {
-    if (!BITCHAT_ENABLED) {
+    if (!bitchatEnabled) {
       const initialDms = loadDmThreads(identityManager.getMasterKeyMaterial().pubkey)
       return {
         type: 'dm',
@@ -663,7 +665,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     }
     return {
       type: 'channel',
-      geohash: readInitialGeohash(),
+      geohash: readInitialGeohash(true),
     }
   })
   const [identityVersion, setIdentityVersion] = useState(0)
@@ -735,7 +737,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Sync URL hash <-> activeGeohash (preserve #invite=..., #notify=..., and #dm=... deep links until consumed)
   useEffect(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) return
     saveActiveGeohash(activeGeohash)
     try {
       const rawHash = (window.location.hash || '').replace(/^#/, '').trim()
@@ -761,10 +763,10 @@ export function useAgnostrEngine(): AgnostrEngine {
     } catch {
       // Ignore
     }
-  }, [activeGeohash])
+  }, [bitchatEnabled, activeGeohash])
 
   useEffect(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) return
     const onHashChange = () => {
       const rawHash = (window.location.hash || '').replace(/^#/, '').trim()
       const lowerHash = rawHash.toLowerCase()
@@ -790,7 +792,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     }
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
-  }, [])
+  }, [bitchatEnabled])
 
   // Geo-relay directory (bundled live-verified + optional live Bitchat CSV refresh)
   const [geoDirectory, setGeoDirectory] = useState<GeoRelayEntry[]>(() => {
@@ -800,7 +802,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   const [customRelays, setCustomRelays] = useState<string[]>(() => loadCustomRelays())
 
   useEffect(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) return
     if (loadGeoDirectoryCache()) return
     let cancelled = false
     void fetchBitchatGeoRelays().then((remote) => {
@@ -811,7 +813,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [bitchatEnabled])
 
   const relaySelection = useMemo(
     () =>
@@ -828,7 +830,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     items: GeoMessage[]
   }>(() => ({
     channelKey: activeGeohash,
-    items: BITCHAT_ENABLED
+    items: bitchatEnabled
       ? backfillReplyReferences(
           foldInlineReactionsInMessages(loadChannelMessages(activeGeohash), ownPubkeys)
         )
@@ -852,6 +854,8 @@ export function useAgnostrEngine(): AgnostrEngine {
   const [replyingTo, setReplyingTo] = useState<GeoMessage | null>(null)
 
   const [pinnedChannels, setPinnedChannels] = useState<PinnedChannel[]>(() => loadPinnedChannels())
+  const pinnedChannelsRef = useRef<PinnedChannel[]>(pinnedChannels)
+  pinnedChannelsRef.current = pinnedChannels
   const [geoUnreadCounts, setGeoUnreadCounts] = useState<Record<string, number>>({})
   const [geoMentionCounts, setGeoMentionCounts] = useState<Record<string, number>>({})
   const [recentChannels, setRecentChannels] = useState<string[]>(() => {
@@ -868,7 +872,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Synchronously derive current channel slices on render frame 0 (zero 1-frame stale bleed)
   const messages = useMemo(() => {
-    if (!BITCHAT_ENABLED) return []
+    if (!bitchatEnabled) return []
     const raw =
       channelMessagesState.channelKey === activeGeohash
         ? channelMessagesState.items
@@ -881,7 +885,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       if (m.isBlockedPlaceholder) return blockedSet.has(pk)
       return !blockedSet.has(pk)
     })
-  }, [channelMessagesState, activeGeohash, blockedSet, ownPubkeys])
+  }, [bitchatEnabled, channelMessagesState, activeGeohash, blockedSet, ownPubkeys])
 
   const peers = useMemo(
     () => (peersState.channelKey === activeGeohash ? peersState.items : []),
@@ -1141,7 +1145,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     getRoomEvents: getPulseRoomEvents,
     clearRoomMessages,
     clearPulse,
-  } = useGlobalPulse(pool, BITCHAT_ENABLED, {
+  } = useGlobalPulse(pool, bitchatEnabled, {
     blockedSet,
     trustedSet,
     ownPubkeys,
@@ -1154,7 +1158,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   // Authoritative per-channel latest visible Bitchat message previews (geo + topic)
   // Cold-boot skips any channel with 0 persisted messages so stale/evicted rooms never show ghost previews.
   const [channelPreviews, setChannelPreviews] = useState<Record<string, BitchatChannelPreview>>(() => {
-    if (!BITCHAT_ENABLED) return {}
+    if (!bitchatEnabled) return {}
     const initial: Record<string, BitchatChannelPreview> = {}
     const keys = Array.from(
       new Set([
@@ -1190,7 +1194,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       },
       options?: { force?: boolean; preferExistingOnTie?: boolean }
     ) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       const ghKey = geohash.trim().toLowerCase()
       const pk = entry.senderPubkey.trim().toLowerCase()
       const cleanPreview = entry.preview.trim().slice(0, 96)
@@ -1815,12 +1819,12 @@ export function useAgnostrEngine(): AgnostrEngine {
     selectedGeohash: () => activeGeohashRef.current,
     canBridge: () => navigator.onLine && pool.getTelemetrySnapshot().some(relay => relay.status === 'connected'),
     publish: async (event, geohash) => {
-      if (!BITCHAT_ENABLED || !pool || !isGatewayGeohash(geohash)) return false
+      if (!bitchatEnabledRef.current || !pool || !isGatewayGeohash(geohash)) return false
       const relayUrls = selectRelaysForGeohash(geohash, geoDirectory, customRelays, 5).channelRelays
       return (await pool.publish(relayUrls, event)).acceptedRelays.length > 0
     },
     receive: (event, geohash) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       if (activeGeohashRef.current !== geohash || blockedSetRef.current.has(event.pubkey)) return
       const message = parseRetainedPulseEvent(geohash, event, (id) =>
         messagesChannelRef.current === geohash ? messagesRef.current.find(m => m.id === id) : undefined)
@@ -1851,13 +1855,14 @@ export function useAgnostrEngine(): AgnostrEngine {
         }
       }
     },
-  }, identity.masterPubkey, identity.nickname)
+  }, identity.masterPubkey, identity.nickname, bitchatEnabled)
   const nearbyRef = useRef(nearby)
   nearbyRef.current = nearby
 
   // Live-bridge PULSE_RELAYS events straight into the active Bitchat room when channelRelays miss them
   useLayoutEffect(() => {
     onLivePulseRoomEventRef.current = (roomKey, ev) => {
+      if (!bitchatEnabledRef.current) return
       const gh = activeGeohashRef.current
       if (!gh || roomKey.trim().toLowerCase() !== gh.toLowerCase()) return
 
@@ -2034,13 +2039,15 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Periodic peer online-window refresh (every 15s) & immediate update when trust/block changes
   useEffect(() => {
+    if (!bitchatEnabled) return
     refreshPeers(activeGeohash)
     const timer = window.setInterval(() => refreshPeers(activeGeohash), 15_000)
     return () => window.clearInterval(timer)
-  }, [activeGeohash, blockedSet, trustedSet, ownPubkeys, refreshPeers])
+  }, [bitchatEnabled, activeGeohash, blockedSet, trustedSet, ownPubkeys, refreshPeers])
 
   // Record self in presence tracker for active geohash
   useEffect(() => {
+    if (!bitchatEnabled) return
     presenceTracker.setSelfAgnostrFlag(identity.activePubkey, settings.broadcastClientTag)
     presenceTracker.recordActivity({
       geohash: activeGeohash,
@@ -2053,6 +2060,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     })
     refreshPeers(activeGeohash)
   }, [
+    bitchatEnabled,
     activeGeohash,
     identity.activePubkey,
     identity.nickname,
@@ -2064,7 +2072,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Active Bitchat channel subscription (geohash: kind 20000/20001/20007; topic: kind 23333/20007 #d)
   useEffect(() => {
-    if (!BITCHAT_ENABLED) {
+    if (!bitchatEnabled) {
       setChannelMessagesState({ channelKey: activeGeohash, items: [] })
       setPeersState({ channelKey: activeGeohash, items: [] })
       return
@@ -2686,6 +2694,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       unsub()
     }
   }, [
+    bitchatEnabled,
     pool,
     activeGeohash,
     relaySelection.channelRelays,
@@ -2707,7 +2716,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Location dead-drop notes subscription (kind 1 + NIP-40 expiration — geohash channels only)
   useEffect(() => {
-    if (!BITCHAT_ENABLED) {
+    if (!bitchatEnabled) {
       setLocationNotesState({ channelKey: activeGeohash, items: [] })
       return
     }
@@ -2783,20 +2792,20 @@ export function useAgnostrEngine(): AgnostrEngine {
       window.clearTimeout(noteEoseFallback)
       unsub()
     }
-  }, [pool, activeGeohash, relaySelection.dmRelays, notesRefreshNonce, applyObservedClientHint])
+  }, [bitchatEnabled, pool, activeGeohash, relaySelection.dmRelays, notesRefreshNonce, applyObservedClientHint])
 
   // Background unread watcher for pinned channels (excluding activeGeohash, which has its own live subscription).
   // Depend on a stable sorted primitive key so unread/mention increments NEVER tear down & re-subscribe!
   const watchedPinnedKey = useMemo(
     () =>
-      BITCHAT_ENABLED
+      bitchatEnabled
         ? pinnedChannels
             .map((p) => p.geohash)
             .filter((g) => g !== activeGeohash)
             .sort()
             .join(',')
         : '',
-    [pinnedChannels, activeGeohash]
+    [bitchatEnabled, pinnedChannels, activeGeohash]
   )
 
   const watchedPinnedRelaysKey = useMemo(() => {
@@ -2836,7 +2845,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [watchedPinnedKey, geoDirectory, customRelays])
 
   useEffect(() => {
-    if (!BITCHAT_ENABLED || !pool || !watchedPinnedKey || !watchedPinnedRelaysKey) return
+    if (!bitchatEnabled || !pool || !watchedPinnedKey || !watchedPinnedRelaysKey) return
     const watchedChannels = watchedPinnedKey.split(',').filter(Boolean)
     const watchRelays = watchedPinnedRelaysKey.split(',').filter(Boolean)
     if (watchedChannels.length === 0 || watchRelays.length === 0) return
@@ -3100,6 +3109,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       unsub()
     }
   }, [
+    bitchatEnabled,
     pool,
     watchedPinnedKey,
     watchedPinnedRelaysKey,
@@ -3114,7 +3124,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Privacy-safe kind 20001 presence heartbeat (strictly precision <= 5 per GeohashPresenceSpec.md)
   useEffect(() => {
-    if (!BITCHAT_ENABLED || !pool) return
+    if (!bitchatEnabled || !pool) return
     const rawPresenceKey = isTopicChannel(activeGeohash)
       ? activeGeohash
       : (getChannelRawGeohash(activeGeohash) ?? activeGeohash)
@@ -3154,6 +3164,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       if (timerId !== null) window.clearTimeout(timerId)
     }
   }, [
+    bitchatEnabled,
     pool,
     activeGeohash,
     settings.presenceEnabled,
@@ -3214,6 +3225,8 @@ export function useAgnostrEngine(): AgnostrEngine {
     () => (activeDmPeer ? visibleDmThreads.find((t) => t.peerPubkey === activeDmPeer.toLowerCase()) ?? null : null),
     [activeDmPeer, visibleDmThreads]
   )
+  const visibleDmThreadsRef = useRef(visibleDmThreads)
+  visibleDmThreadsRef.current = visibleDmThreads
 
   // The public channel composer must never see a private reply target.
   const [dmReply, setDmReply] = useState<{ peer: string; message: GeoMessage } | null>(null)
@@ -3253,7 +3266,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       Array.from(
         new Set([
           ...relaySelectionRef.current.dmRelays,
-          ...(BITCHAT_ENABLED ? relaySelectionRef.current.channelRelays : []),
+          ...(bitchatEnabledRef.current ? relaySelectionRef.current.channelRelays : []),
           ...activeServerRelaysRef.current,
         ])
       ),
@@ -3463,8 +3476,8 @@ export function useAgnostrEngine(): AgnostrEngine {
   )
 
   const pinnedGeohashList = useMemo(
-    () => (BITCHAT_ENABLED ? pinnedChannels.map((p) => p.geohash) : []),
-    [pinnedChannels]
+    () => (bitchatEnabled ? pinnedChannels.map((p) => p.geohash) : []),
+    [bitchatEnabled, pinnedChannels]
   )
 
   // Ephemeral typing indicators across active Bitchat channels, Groups (E2EE & NIP-29), and 1-on-1 DMs
@@ -3488,6 +3501,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     trustedSet,
     strictWhitelistMode: settings.strictWhitelistMode,
     enabled: settings.typingIndicatorsEnabled,
+    bitchatEnabled,
     identityVersion,
   })
 
@@ -3572,6 +3586,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     servers: serversEngine.joinedServers,
     activeGeohash,
     pinnedGeohashes: pinnedGeohashList,
+    bitchatEnabled,
     identityVersion,
     blockedSet,
     trustedSet,
@@ -3588,6 +3603,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     identityManager,
     servers: serversEngine.joinedServers,
     activeGeohash,
+    bitchatEnabled,
     identityVersion,
     blockedSet,
     getPeerNickname: getCallPeerNickname,
@@ -3634,10 +3650,10 @@ export function useAgnostrEngine(): AgnostrEngine {
           ...customRelays,
           ...activeServerRelays,
           ...relaySelection.dmRelays,
-          ...(BITCHAT_ENABLED ? relaySelection.channelRelays : []),
+          ...(bitchatEnabled ? relaySelection.channelRelays : []),
         ])
       ),
-    [customRelays, activeServerRelays, relaySelection.dmRelays, relaySelection.channelRelays]
+    [bitchatEnabled, customRelays, activeServerRelays, relaySelection.dmRelays, relaySelection.channelRelays]
   )
 
   useLayoutEffect(() => {
@@ -3944,7 +3960,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           ...CALL_SIGNALING_RELAYS,
           ...CORE_DM_RELAYS,
           ...relaySelectionRef.current.dmRelays,
-          ...(BITCHAT_ENABLED ? relaySelectionRef.current.channelRelays : []),
+          ...(bitchatEnabledRef.current ? relaySelectionRef.current.channelRelays : []),
         ])
       ),
     []
@@ -4092,7 +4108,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   const handleMergeSyncedBitchatMessages = useCallback(
     (channelKey: string, incoming: GeoMessage[]): number => {
-      if (!BITCHAT_ENABLED) return 0
+      if (!bitchatEnabledRef.current) return 0
       const gh = normalizeBitchatChannelKey(channelKey)
       if (!gh || incoming.length === 0) return 0
 
@@ -4271,9 +4287,9 @@ export function useAgnostrEngine(): AgnostrEngine {
   useEffect(() => {
     if (!pool) return
     const keepUrls = new Set<string>([
-      ...(BITCHAT_ENABLED ? relaySelection.channelRelays : []),
+      ...(bitchatEnabled ? relaySelection.channelRelays : []),
       ...relaySelection.dmRelays,
-      ...(BITCHAT_ENABLED ? relaySelection.pulseRelays : []),
+      ...(bitchatEnabled ? relaySelection.pulseRelays : []),
       ...activeServerRelays,
       ...callSignalingRelays,
     ])
@@ -4284,7 +4300,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       }
     }
     pool.syncMetadata(combinedMeta, keepUrls)
-  }, [pool, relaySelection, activeServerRelays, callSignalingRelays])
+  }, [bitchatEnabled, pool, relaySelection, activeServerRelays, callSignalingRelays])
 
   // Wire NIP-42 AUTH responder onto RelayPool (auto-signs for NIP-29 relays)
   useEffect(() => {
@@ -4310,10 +4326,10 @@ export function useAgnostrEngine(): AgnostrEngine {
       : (getChannelRawGeohash(activeGeohash) ?? activeGeohash)
     return presenceTracker.getSummary(
       rawPresenceKey,
-      peers,
-      settings.presenceEnabled && identity.signMode !== 'extension'
+      bitchatEnabled ? peers : [],
+      bitchatEnabled && settings.presenceEnabled && identity.signMode !== 'extension'
     )
-  }, [presenceTracker, activeGeohash, peers, settings.presenceEnabled, identity.signMode])
+  }, [bitchatEnabled, presenceTracker, activeGeohash, peers, settings.presenceEnabled, identity.signMode])
 
   // Channel navigation & pins
   useEffect(() => {
@@ -4329,7 +4345,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [activeGeohash, clearGeoUnread])
 
   const applyTunedChannel = useCallback((channelKey: string) => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabledRef.current) return
     activeGeohashRef.current = channelKey
     setActiveGeohash(channelKey)
     setActiveView({ type: 'channel', geohash: channelKey })
@@ -4343,7 +4359,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [clearGeoUnread])
 
   const tuneBitchatChannel = useCallback((channelKeyOrInput: string): boolean => {
-    if (!BITCHAT_ENABLED) return false
+    if (!bitchatEnabledRef.current) return false
     const direct = normalizeBitchatChannelKey(channelKeyOrInput)
     if (direct) {
       applyTunedChannel(direct)
@@ -4363,7 +4379,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [applyTunedChannel, pushToast])
 
   const tuneTopicChannel = useCallback((rawSlug: string): boolean => {
-    if (!BITCHAT_ENABLED) return false
+    if (!bitchatEnabledRef.current) return false
     const topicKey = makeTopicChannelKey(rawSlug)
     if (!topicKey) {
       pushToast(
@@ -4384,7 +4400,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   const locateMe = useCallback(async (): Promise<string | null> => {
     const gh = await rawLocateMe()
     if (gh) {
-      if (BITCHAT_ENABLED) {
+      if (bitchatEnabledRef.current) {
         tuneGeohash(gh)
         pushToast('success', `GPS locked to #${gh}`, 'Broadcasting local channel signal (not teleported).')
       } else {
@@ -4406,7 +4422,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   const togglePinChannel = useCallback(
     (geohash: string, label?: string) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       const gh = normalizeBitchatChannelKey(geohash)
       if (!gh) return
       setPinnedChannels((prev) => {
@@ -4431,7 +4447,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   )
 
   const reorderPinnedChannels = useCallback((fromIndex: number, toIndex: number) => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabledRef.current) return
     setPinnedChannels((prev) => {
       if (
         fromIndex < 0 ||
@@ -4467,7 +4483,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       replyOverride?: GeoMessage | null,
       onPublishedId?: (id: string) => void
     ): Promise<boolean> => {
-      if (!BITCHAT_ENABLED) return false
+      if (!bitchatEnabledRef.current) return false
       const content = rawText.trim()
       if (!content || !pool) return false
 
@@ -4811,7 +4827,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   const sendReaction = useCallback(
     async (message: GeoMessage, emoji: string): Promise<void> => {
-      if (!BITCHAT_ENABLED || !pool || message.isSystem) return
+      if (!bitchatEnabledRef.current || !pool || message.isSystem) return
       const cleanEmoji = emoji.trim()
       if (!cleanEmoji) return
 
@@ -4878,7 +4894,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   const postLocationNote = useCallback(
     async (rawContent: string): Promise<boolean> => {
-      if (!BITCHAT_ENABLED) return false
+      if (!bitchatEnabledRef.current) return false
       const content = rawContent.trim()
       if (!content || !pool) return false
       const gh = activeGeohashRef.current
@@ -4926,21 +4942,24 @@ export function useAgnostrEngine(): AgnostrEngine {
   )
 
   const refreshLocationNotes = useCallback(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabledRef.current) return
     setNotesRefreshNonce((n) => n + 1)
   }, [])
 
   const clearCurrentTimeline = useCallback(() => {
-    if (activeView.type === 'dm') {
-      clearThread(activeView.peerPubkey)
+    const view = activeViewRef.current
+    if (view.type === 'dm') {
+      if (!view.peerPubkey) return
+      clearThread(view.peerPubkey)
       pushToast('info', 'DM cleared', 'Local conversation messages cleared.')
       return
     }
-    if (activeView.type === 'server') {
+    if (view.type === 'server') {
       serversEngine.clearChannelCache()
       pushToast('info', 'Channel cleared', 'Local group channel cache cleared.')
       return
     }
+    if (!bitchatEnabledRef.current) return
     const gh = activeGeohashRef.current
     const ghKey = gh.toLowerCase()
     setChannelMessagesState({ channelKey: gh, items: [] })
@@ -4954,7 +4973,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       return next
     })
     clearRoomMessages(ghKey)
-  }, [activeView, clearThread, serversEngine, clearRoomMessages, identityManager, pushToast])
+  }, [clearThread, serversEngine, clearRoomMessages, identityManager, pushToast])
 
   // Moderation
   const isPeerBlocked = useCallback((pubkey: string) => blockedSet.has(pubkey.toLowerCase()), [blockedSet])
@@ -5697,7 +5716,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         }
       }
 
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabledRef.current) {
         revokeVoicePreviewUrl(recorded)
         return false
       }
@@ -6197,7 +6216,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         activeViewRef.current.type === 'dm' &&
         activeViewRef.current.peerPubkey.toLowerCase() === pk
       ) {
-        if (BITCHAT_ENABLED) {
+        if (bitchatEnabledRef.current) {
           setActiveView({ type: 'channel', geohash: activeGeohash })
         } else {
           const nextPeer =
@@ -6215,16 +6234,16 @@ export function useAgnostrEngine(): AgnostrEngine {
       Array.from(
         new Set([
           ...relaySelection.dmRelays,
-          ...(BITCHAT_ENABLED ? relaySelection.channelRelays : []),
+          ...(bitchatEnabled ? relaySelection.channelRelays : []),
           ...callSignalingRelays,
         ])
       ),
-    [relaySelection.dmRelays, relaySelection.channelRelays, callSignalingRelays]
+    [bitchatEnabled, relaySelection.dmRelays, relaySelection.channelRelays, callSignalingRelays]
   )
   const ownGeoCallPubkeys = useMemo(() => {
     void identityVersion
     const set = new Set<string>()
-    if (!BITCHAT_ENABLED) return set
+    if (!bitchatEnabled) return set
     const hashes = new Set<string>([activeGeohash, ...pinnedGeohashList])
     if (callsEngine.activeCall?.mode === 'geo' && callsEngine.activeCall.geohash) {
       hashes.add(callsEngine.activeCall.geohash)
@@ -6235,11 +6254,11 @@ export function useAgnostrEngine(): AgnostrEngine {
       }
     }
     return set
-  }, [identityManager, identityVersion, activeGeohash, pinnedGeohashList, callsEngine.activeCall])
+  }, [bitchatEnabled, identityManager, identityVersion, activeGeohash, pinnedGeohashList, callsEngine.activeCall])
 
   const notificationAliasPubkeys = useMemo(() => {
     void identityVersion
-    if (!BITCHAT_ENABLED) return []
+    if (!bitchatEnabled) return []
     const masterPk = identity.masterPubkey.toLowerCase()
     const out: string[] = []
     const seen = new Set<string>()
@@ -6259,7 +6278,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       if (out.length >= 16) break
     }
     return out
-  }, [identityManager, identityVersion, identity.masterPubkey, activeGeohash, pinnedGeohashList])
+  }, [bitchatEnabled, identityManager, identityVersion, identity.masterPubkey, activeGeohash, pinnedGeohashList])
 
   const signNotificationEvent = useCallback(
     (tmpl: Parameters<IdentityManager['signEvent']>[0]) =>
@@ -6304,6 +6323,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     ownGeoCallPubkeys,
     relayUrls: notificationRelayUrls,
     pinnedGeohashes: pinnedGeohashList,
+    bitchatEnabled,
     canAutoSign: identityManager.getMasterKeyMaterial().mode === 'local',
     signEvent: signNotificationEvent,
     pushToast,
@@ -6347,6 +6367,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     activeProfileId: myMasterPkLower,
     notificationsEnabled: notificationsEngine.settings.enabled,
     soundEnabled: settings.soundEnabled,
+    bitchatEnabled,
     onSwitchProfile: switchProfile,
     pushToast,
   })
@@ -6455,7 +6476,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         }
       }
 
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabledRef.current) {
         revokeImagePreviewUrl(image)
         return false
       }
@@ -6796,7 +6817,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         }
       }
 
-      if (!BITCHAT_ENABLED) return false
+      if (!bitchatEnabledRef.current) return false
 
       const gh = activeGeohashRef.current
       const targetRelays = [...relaySelectionRef.current.channelRelays]
@@ -7221,8 +7242,92 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [identityManager, pushToast])
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    if (typeof patch.bitchatEnabled === 'boolean') {
+      bitchatEnabledRef.current = patch.bitchatEnabled
+    }
     setSettings((prev) => ({ ...prev, ...patch }))
   }, [])
+
+  const setBitchatEnabled = useCallback(
+    (enabled: boolean) => {
+      bitchatEnabledRef.current = enabled
+      updateSettings({ bitchatEnabled: enabled })
+    },
+    [updateSettings]
+  )
+
+  // Live runtime Bitchat ON -> OFF teardown and OFF -> ON activation
+  const prevBitchatEnabledRef = useRef<boolean>(bitchatEnabled)
+  useEffect(() => {
+    const prev = prevBitchatEnabledRef.current
+    prevBitchatEnabledRef.current = bitchatEnabled
+    if (prev === bitchatEnabled) return
+
+    if (!bitchatEnabled) {
+      bitchatSendQueueRef.current.clearAll()
+      activeChannelGenRef.current += 1
+      geoSeenIdsRef.current.clear()
+      reactionActionTsRef.current.clear()
+      seenInlineReactionIdsRef.current.clear()
+      pendingInlineReactionsRef.current.clear()
+      geoUnreadItemsRef.current = {}
+      geoUnreadCountsRef.current = {}
+      setGeoUnreadCounts({})
+      geoMentionCountsRef.current = {}
+      setGeoMentionCounts({})
+      replyingToRef.current = null
+      setReplyingTo(null)
+      setUnreadDividerId(null)
+      setLocalBitchatSend(null)
+      setChannelMessagesState({ channelKey: activeGeohashRef.current, items: [] })
+      setPeersState({ channelKey: activeGeohashRef.current, items: [] })
+      setLocationNotesState({ channelKey: activeGeohashRef.current, items: [] })
+      setChannelPreviews({})
+      presenceTracker.clear()
+      clearPulse()
+
+      if (activeViewRef.current.type === 'channel') {
+        const fallbackPeer = visibleDmThreadsRef.current[0]?.peerPubkey ?? ''
+        setActiveView({ type: 'dm', peerPubkey: fallbackPeer })
+      }
+
+      try {
+        if (typeof window !== 'undefined' && parseBitchatChannelHash(window.location.hash || '')) {
+          window.history.replaceState(
+            window.history.state,
+            '',
+            `${window.location.pathname}${window.location.search}`
+          )
+        }
+      } catch {
+        // Ignore
+      }
+      return
+    }
+
+    // Live OFF -> ON activation: hydrate channel previews from localStorage
+    const gh = activeGeohashRef.current
+    const hydratedPreviews: Record<string, BitchatChannelPreview> = {}
+    const keys = Array.from(
+      new Set([
+        gh.toLowerCase(),
+        ...pinnedChannelsRef.current.map((p) => p.geohash.toLowerCase()),
+      ])
+    )
+    for (const key of keys) {
+      const storedMsgs = loadChannelMessages(key)
+      if (storedMsgs.length === 0) continue
+      const latest = extractLatestVisiblePreview(
+        storedMsgs,
+        blockedSetRef.current,
+        trustedSetRef.current,
+        ownPubkeysRef.current,
+        strictWhitelistRef.current
+      )
+      if (latest) hydratedPreviews[key] = latest
+    }
+    setChannelPreviews(hydratedPreviews)
+  }, [bitchatEnabled, presenceTracker, clearPulse])
 
   const setTheme = useCallback(
     (theme: ThemeId) => {
@@ -7354,6 +7459,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     )
     void snapshotCurrentProfileToVault(freshPk)
 
+    bitchatEnabledRef.current = DEFAULT_SETTINGS.bitchatEnabled
     setSettings(DEFAULT_SETTINGS)
     setPinnedChannels([])
     geoSeenIdsRef.current.clear()
@@ -7385,7 +7491,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     setUnreadDividerId(null)
     setActiveGeohash(DEFAULT_GEOHASH)
     setActiveView(
-      BITCHAT_ENABLED
+      DEFAULT_SETTINGS.bitchatEnabled
         ? { type: 'channel', geohash: DEFAULT_GEOHASH }
         : { type: 'dm', peerPubkey: '' }
     )
@@ -7425,7 +7531,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   // Unified composer submit (commands, DMs, public messages)
   const addSystemMessage = useCallback(
     (text: string) => {
-      if (!BITCHAT_ENABLED || activeViewRef.current.type !== 'channel') {
+      if (!bitchatEnabledRef.current || activeViewRef.current.type !== 'channel') {
         pushToast('info', 'Command', text)
         return
       }
@@ -7482,6 +7588,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
       if (trimmed.startsWith('/')) {
         return await executeSlashCommand(trimmed, {
+          bitchatEnabled,
           nickname: identityManager.getNickname(),
           activeGeohash,
           peers,
@@ -7525,6 +7632,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       return await sendPublicContent(trimmed, undefined, handlePublishedId)
     },
     [
+      bitchatEnabled,
       identityManager,
       activeGeohash,
       peers,
@@ -7570,7 +7678,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   // Authoritatively sync active channel's exact bottom visible message to BOTH
   // channelPreviews and Global Pulse so the sidebar preview ALWAYS matches MessageStream 1:1.
   useEffect(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) return
     const ghKey = activeGeohash.toLowerCase()
     const latest = extractLatestVisiblePreview(
       visibleMessages,
@@ -7601,6 +7709,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       isAuthoritative: true,
     })
   }, [
+    bitchatEnabled,
     activeGeohash,
     visibleMessages,
     blockedSet,
@@ -7616,7 +7725,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   useEffect(() => {
     const source =
       activeView.type === 'channel'
-        ? BITCHAT_ENABLED
+        ? bitchatEnabled
           ? visibleMessages
           : []
         : activeView.type === 'server'
@@ -7633,7 +7742,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     if (ids.length > 0) {
       watchZapEventIds(ids)
     }
-  }, [activeView.type, visibleMessages, serversEngine.messages, watchZapEventIds])
+  }, [bitchatEnabled, activeView.type, visibleMessages, serversEngine.messages, watchZapEventIds])
 
   const hiddenByWhitelistCount = settings.strictWhitelistMode
     ? Math.max(0, messages.length - visibleMessages.length)
@@ -7668,6 +7777,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     () => Object.values(geoMentionCounts).reduce((sum, n) => sum + n, 0),
     [geoMentionCounts]
   )
+  const visibleCommands = useMemo(() => getVisibleSlashCommands(bitchatEnabled), [bitchatEnabled])
 
   return {
     activeView,
@@ -7677,11 +7787,11 @@ export function useAgnostrEngine(): AgnostrEngine {
     location: effectiveLocation,
     quickCities: QUICK_CITIES,
 
-    messages: BITCHAT_ENABLED ? visibleMessages : [],
+    messages: bitchatEnabled ? visibleMessages : [],
     nearby,
-    peers: BITCHAT_ENABLED ? resolvedPeers : [],
+    peers: bitchatEnabled ? resolvedPeers : [],
     readRoomPeers: () =>
-      BITCHAT_ENABLED
+      bitchatEnabledRef.current
         ? presenceTracker.getPeers(activeGeohash, ownPubkeys, blockedSet).map((p) => {
             if (!isAutoAnonNickname(p.nickname)) return p
             const profName = getProfileName(p.pubkey)
@@ -7694,22 +7804,22 @@ export function useAgnostrEngine(): AgnostrEngine {
           })
         : [],
     presence,
-    locationNotes: BITCHAT_ENABLED ? locationNotes : [],
+    locationNotes: bitchatEnabled ? locationNotes : [],
     channelHistoryEpoch,
-    localBitchatSend: BITCHAT_ENABLED ? localBitchatSend : null,
-    unreadDividerId: BITCHAT_ENABLED ? unreadDividerId : null,
+    localBitchatSend: bitchatEnabled ? localBitchatSend : null,
+    unreadDividerId: bitchatEnabled ? unreadDividerId : null,
     sending,
-    replyingTo: BITCHAT_ENABLED ? replyingTo : null,
+    replyingTo: bitchatEnabled ? replyingTo : null,
     setReplyingTo,
 
-    pulseRooms: BITCHAT_ENABLED ? pulseRooms : [],
-    channelPreviews: BITCHAT_ENABLED ? channelPreviews : {},
-    pinnedChannels: BITCHAT_ENABLED ? pinnedChannels : [],
-    recentChannels: BITCHAT_ENABLED ? recentChannels : [],
-    unreadCounts: BITCHAT_ENABLED ? geoUnreadCounts : {},
-    mentionCounts: BITCHAT_ENABLED ? geoMentionCounts : {},
-    totalGeoUnread: BITCHAT_ENABLED ? totalGeoUnread : 0,
-    totalGeoMentions: BITCHAT_ENABLED ? totalGeoMentions : 0,
+    pulseRooms: bitchatEnabled ? pulseRooms : [],
+    channelPreviews: bitchatEnabled ? channelPreviews : {},
+    pinnedChannels: bitchatEnabled ? pinnedChannels : [],
+    recentChannels: bitchatEnabled ? recentChannels : [],
+    unreadCounts: bitchatEnabled ? geoUnreadCounts : {},
+    mentionCounts: bitchatEnabled ? geoMentionCounts : {},
+    totalGeoUnread: bitchatEnabled ? totalGeoUnread : 0,
+    totalGeoMentions: bitchatEnabled ? totalGeoMentions : 0,
     isChannelPinned,
     togglePinChannel,
     reorderPinnedChannels,
@@ -7788,6 +7898,8 @@ export function useAgnostrEngine(): AgnostrEngine {
     ensureProfilePictures,
     updateMyProfilePicture,
     settings,
+    bitchatEnabled,
+    setBitchatEnabled,
     broadcastClientTag: settings.broadcastClientTag,
     setBroadcastClientTag,
     typingPeers,
@@ -7817,7 +7929,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     aggregate: aggregateEngine,
     notifications: notificationsEngine,
 
-    commands: getVisibleSlashCommands(),
+    commands: visibleCommands,
     exportTranscript,
     toasts,
     pushToast,

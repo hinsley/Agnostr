@@ -5,7 +5,6 @@ import {
   isUnconfirmed,
   publishChatWire,
 } from '../lib/chatDelivery.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
 import type {
@@ -4584,15 +4583,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       setJoinedServers((prev) => prev.filter((s) => s.id !== serverId))
       if (activeView.type === 'server' && activeView.serverId === serverId) {
-        setActiveView(
-          BITCHAT_ENABLED
-            ? { type: 'channel', geohash: activeGeohash }
-            : { type: 'dm', peerPubkey: '' }
-        )
+        setActiveView({ type: 'dm', peerPubkey: '' })
       }
       pushToast('info', `Left "${target.name}"`, 'Removed from your groups rail.')
     },
-    [pool, identityManager, activeView, setActiveView, activeGeohash, pushToast]
+    [pool, identityManager, activeView, setActiveView, pushToast]
   )
 
   // Messaging (text + voice + image + reactions + delete)
@@ -4782,6 +4777,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           createdAt: signedCreatedAt,
           tags: signed.tags,
           isOwn: true,
+          isEmote: isEmoteContent(body),
           encrypted: true,
           powBits: 0,
           replyTo:
@@ -5101,6 +5097,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         createdAt: nowSec,
         tags: [],
         isOwn: true,
+        isEmote: isEmoteContent(text),
         encrypted: server.encrypted,
         powBits: 0,
         replyTo:
@@ -7469,14 +7466,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         activeViewRef.current.type === 'server' &&
         !nextIds.has(activeViewRef.current.serverId)
       ) {
-        setActiveView(
-          BITCHAT_ENABLED
-            ? { type: 'channel', geohash: activeGeohash }
-            : { type: 'dm', peerPubkey: '' }
-        )
+        setActiveView({ type: 'dm', peerPubkey: '' })
       }
     },
-    [activeGeohash, setActiveView, recordExtraEpochSecret, syncActiveChannelMessagesWithV2State]
+    [setActiveView, recordExtraEpochSecret, syncActiveChannelMessagesWithV2State]
   )
 
   const mergeSyncedServerMessages = useCallback(

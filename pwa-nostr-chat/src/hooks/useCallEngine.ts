@@ -16,7 +16,6 @@ import type { PushPokePayload } from '../types/notifications.ts'
 import type { ToastLevel } from '../types/protocol.ts'
 import type { ServerSummary } from '../types/servers.ts'
 import { verifyEventCached } from '../lib/bitchatProtocol.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   CallRecorderController,
   DEFAULT_RECORDING_QUALITY,
@@ -77,6 +76,7 @@ const MAX_OUTGOING_PUSH_POKES = 3
 const DM_MAX_PARTICIPANTS = 2
 const ROSTER_SWEEP_INTERVAL_MS = 5_000
 const MAX_SEEN_SIGNALS = 600
+const EMPTY_GEO_CALL_ROSTERS: Record<string, GeoCallPresence[]> = {}
 
 interface MediaDevicesWithAudioOutput extends MediaDevices {
   selectAudioOutput?: (options?: { deviceId?: string }) => Promise<MediaDeviceInfo>
@@ -104,6 +104,7 @@ export interface UseCallEngineParams {
   servers: ServerSummary[]
   activeGeohash: string
   pinnedGeohashes: string[]
+  bitchatEnabled?: boolean
   identityVersion: number
   blockedSet: Set<string>
   trustedSet: Set<string>
@@ -129,6 +130,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
     servers,
     activeGeohash,
     pinnedGeohashes,
+    bitchatEnabled = false,
     identityVersion,
     blockedSet,
     trustedSet,
@@ -207,6 +209,9 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
 
   const geoRostersRef = useRef<Record<string, GeoCallPresence[]>>(geoCallRosters)
   geoRostersRef.current = geoCallRosters
+
+  const bitchatEnabledRef = useRef<boolean>(bitchatEnabled)
+  bitchatEnabledRef.current = bitchatEnabled
 
   const meshRef = useRef<WebRtcMesh | null>(null)
   const activeGeoMaterialRef = useRef<SigningKeyMaterial | null>(null)
@@ -516,7 +521,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       payload: GeoCallSignalPayload,
       materialOverride?: SigningKeyMaterial
     ): Promise<void> => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       const currentPool = poolRef.current
       if (!currentPool) return
       try {
@@ -1706,7 +1711,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
   // Join a Bitchat Group Voice/Video Call (geohash or kind:23333 topic; hard cap: 6 participants; ALWAYS signed with HMAC-derived per-channel identity)
   const joinGeoCall = useCallback(
     async (rawGeohash: string, media: CallMediaType): Promise<boolean> => {
-      if (!BITCHAT_ENABLED) return false
+      if (!bitchatEnabledRef.current) return false
       if (!isValidBitchatChannelKey(rawGeohash)) {
         pushToastRef.current('warning', 'Invalid Bitchat channel', 'Tune to a valid geohash or topic channel first.')
         return false
@@ -2447,7 +2452,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
   // Zero RTCPeerConnections or STUN/ICE traffic until user explicitly clicks Join.
   const activeGeoCallHash = activeCall?.mode === 'geo' ? activeCall.geohash ?? '' : ''
   const watchedGeoCallKey = useMemo(() => {
-    if (!BITCHAT_ENABLED) return ''
+    if (!bitchatEnabled) return ''
     const set = new Set<string>()
     const activeKey = normalizeBitchatChannelKey(activeGeohash)
     if (activeKey) set.add(activeKey)
@@ -2458,10 +2463,21 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
     const callKey = normalizeBitchatChannelKey(activeGeoCallHash)
     if (callKey) set.add(callKey)
     return Array.from(set).sort().join('|')
-  }, [activeGeohash, pinnedGeohashes, activeGeoCallHash])
+  }, [bitchatEnabled, activeGeohash, pinnedGeohashes, activeGeoCallHash])
 
   useEffect(() => {
-    if (!BITCHAT_ENABLED || !pool || !watchedGeoCallKey) return
+    if (bitchatEnabled) return
+    if (activeCallRef.current?.mode === 'geo') {
+      teardownActiveCall(false, { abortRecording: true })
+    }
+    if (Object.keys(geoRostersRef.current).length > 0) {
+      geoRostersRef.current = {}
+      setGeoCallRosters({})
+    }
+  }, [bitchatEnabled, teardownActiveCall])
+
+  useEffect(() => {
+    if (!bitchatEnabled || !pool || !watchedGeoCallKey) return
     const watchedHashes = watchedGeoCallKey.split('|').filter(Boolean)
     if (watchedHashes.length === 0) return
 
@@ -2674,6 +2690,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       unsub()
     }
   }, [
+    bitchatEnabled,
     pool,
     watchedGeoCallKey,
     identityManager,
@@ -3244,20 +3261,20 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
 
   const getGeoCallPresence = useCallback(
     (geohash: string): GeoCallPresence[] => {
-      if (!BITCHAT_ENABLED) return []
+      if (!bitchatEnabled) return []
       const gh = normalizeBitchatChannelKey(geohash) ?? normalizeGeohash(geohash)
       return gh ? (geoCallRosters[gh] ?? []) : []
     },
-    [geoCallRosters]
+    [bitchatEnabled, geoCallRosters]
   )
 
   const getGeoCallCount = useCallback(
     (geohash: string): number => {
-      if (!BITCHAT_ENABLED) return 0
+      if (!bitchatEnabled) return 0
       const gh = normalizeBitchatChannelKey(geohash) ?? normalizeGeohash(geohash)
       return gh ? (geoCallRosters[gh]?.length ?? 0) : 0
     },
-    [geoCallRosters]
+    [bitchatEnabled, geoCallRosters]
   )
 
   const resetAllCalls = useCallback(() => {
@@ -3292,7 +3309,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       incomingCall,
       isOutgoingDmRinging,
       serverCallRosters,
-      geoCallRosters,
+      geoCallRosters: bitchatEnabled ? geoCallRosters : EMPTY_GEO_CALL_ROSTERS,
       maxParticipants: MAX_CALL_PARTICIPANTS,
       recordingQuality,
       setRecordingQuality,
@@ -3329,6 +3346,7 @@ export function useCallEngine(params: UseCallEngineParams): UseCallEngineResult 
       incomingCall,
       isOutgoingDmRinging,
       serverCallRosters,
+      bitchatEnabled,
       geoCallRosters,
       recordingQuality,
       setRecordingQuality,

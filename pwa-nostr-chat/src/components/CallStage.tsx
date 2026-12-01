@@ -65,7 +65,6 @@ import {
   getRecordingQualitySpec,
 } from '../lib/callRecorder.ts'
 import { buildDmShareUrl } from '../lib/shareLinks.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { formatBitchatChannelLabel, isTopicChannel } from '../lib/bitchatChannel.ts'
 import type { SoundCue } from '../utils/sound.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
@@ -2032,7 +2031,7 @@ export function CallStage({
     </span>
   ) : null
 
-  const isGeoCall = BITCHAT_ENABLED && activeCall.mode === 'geo'
+  const isGeoCall = engine.bitchatEnabled && activeCall.mode === 'geo'
   const isTopicCall = isGeoCall && isTopicChannel(activeCall.geohash ?? '')
   const isGroupCall = activeCall.mode === 'server' || isGeoCall
   const geoTag = activeCall.geohash ? formatBitchatChannelLabel(activeCall.geohash) : null

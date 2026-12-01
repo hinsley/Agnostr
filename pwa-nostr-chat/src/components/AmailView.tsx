@@ -82,7 +82,6 @@ import {
 } from '../types/amail.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
 import { baseMailId, buildAmailReplyChain } from '../lib/amailReplyChain.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { encodeNpubSafe } from '../lib/identity.ts'
 import { parseShareTarget } from '../lib/shareLinks.ts'
 import {
@@ -3349,7 +3348,7 @@ export function AmailView({
                           content={item.body}
                           linkPreviewMode={fromIsSelf || item.direction === 'out' || engine.isExplicitlyTrusted(item.fromPubkey) ? 'manual' : undefined}
                           onTuneGeohash={
-                            BITCHAT_ENABLED
+                            engine.bitchatEnabled
                               ? (gh) => {
                                   engine.tuneGeohash(gh)
                                   onClose()

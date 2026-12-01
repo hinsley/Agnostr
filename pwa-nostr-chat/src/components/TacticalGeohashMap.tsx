@@ -1,7 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { Pin } from 'lucide-react'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import type { GeoCoords, PinnedChannel, PulseRoom, ThemeId } from '../types/protocol.ts'
 import {
   decodeBounds,
@@ -75,6 +74,7 @@ export interface TacticalGeohashMapHandle {
 export interface TacticalGeohashMapProps {
   mode: 'compact' | 'expanded'
   theme: ThemeId
+  bitchatEnabled?: boolean
   activeGeohash: string
   selectedGeohash: string | null
   precisionMode: PrecisionSelection
@@ -2081,6 +2081,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     {
       mode,
       theme,
+      bitchatEnabled = false,
       activeGeohash,
       selectedGeohash,
       precisionMode,
@@ -2170,6 +2171,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     const showPulseRef = useRef(showPulse)
     const showBubblesRef = useRef(showBubbles)
     const showConstellationsRef = useRef(showConstellations)
+    const bitchatEnabledRef = useRef(bitchatEnabled)
     const userCoordsRef = useRef(userCoords)
 
     useEffect(() => {
@@ -2193,6 +2195,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       showPulseRef.current = showPulse
       showBubblesRef.current = showBubbles
       showConstellationsRef.current = showConstellations
+      bitchatEnabledRef.current = bitchatEnabled
       userCoordsRef.current = userCoords
     }, [
       onSelectGeohash,
@@ -2215,6 +2218,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       showPulse,
       showBubbles,
       showConstellations,
+      bitchatEnabled,
       userCoords,
     ])
 
@@ -2227,7 +2231,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     }, [])
 
     const emitTuneChannel = useCallback((channelKey: string) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabledRef.current) return
       if (onTuneChannelRef.current) {
         onTuneChannelRef.current(channelKey)
       } else if (onTuneRef.current) {
@@ -3499,7 +3503,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           hoverGroup.remove(ch)
           disposeObject3D(ch)
         }
-        if (!BITCHAT_ENABLED) return
+        if (!bitchatEnabledRef.current) return
         if (!gh || gh === activeGeohashRef.current || gh === selectedGeohashRef.current) return
         const b = decodeBounds(gh)
         const c = decodeCenter(gh)
@@ -4246,7 +4250,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
           sr.hoveredBodyId = null
           canvas.style.cursor = ''
-          if (!BITCHAT_ENABLED) {
+          if (!bitchatEnabledRef.current) {
             if (sr.hoveredGeohash !== null) {
               sr.hoveredGeohash = null
               updateHoverMesh(null)
@@ -4344,7 +4348,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
                         return makeCelestialChannelKey(activeBodyIdRef.current, rawGh) ?? rawGh
                       })()
 
-              if (BITCHAT_ENABLED && isTouchDoubleTap && modeRef.current === 'expanded') {
+              if (bitchatEnabledRef.current && isTouchDoubleTap && modeRef.current === 'expanded') {
                 lastTapMs = 0
                 emitTuneChannel(resolvedKey)
               } else {
@@ -4352,7 +4356,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
                 lastTapX = e.clientX
                 lastTapY = e.clientY
                 emitSelectChannel(resolvedKey)
-                if (BITCHAT_ENABLED && hit.kind === 'asteroid') {
+                if (bitchatEnabledRef.current && hit.kind === 'asteroid') {
                   flyToTopicInternal(hit.channelKey, { animate: true })
                 }
               }
@@ -4373,7 +4377,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           else focusBodyInternal(hit.bodyId, { animate: true })
           return
         }
-        if (!BITCHAT_ENABLED) return
+        if (!bitchatEnabledRef.current) return
         if (hit.kind === 'asteroid' || hit.kind === 'pin') {
           emitTuneChannel(hit.channelKey)
           return
@@ -5542,7 +5546,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabled) return
 
       const cam = cameraStateRef.current
       if (cam.zoom < -1.8) return
@@ -5608,7 +5612,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       lines.position.set(anchor[0], anchor[1], anchor[2])
       lines.renderOrder = 5
       group.add(lines)
-    }, [viewportTick, precisionMode, activeGeohashOnBody, selectedGeohashOnBody, activeBodyId, mode, theme])
+    }, [bitchatEnabled, viewportTick, precisionMode, activeGeohashOnBody, selectedGeohashOnBody, activeBodyId, mode, theme])
 
     // -----------------------------------------------------------------------
     // 6. Render Optional 32× Child Sub-Zones Curved on the Sphere (Float64 RTC)
@@ -5622,7 +5626,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
-      if (!BITCHAT_ENABLED || !subZoneParent) return
+      if (!bitchatEnabled || !subZoneParent) return
 
       const children = getChildGeohashes(subZoneParent)
       if (children.length === 0) return
@@ -5676,7 +5680,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       lines.position.set(anchor[0], anchor[1], anchor[2])
       lines.renderOrder = 5
       group.add(lines)
-    }, [subZoneParent, activeBodyId, theme])
+    }, [bitchatEnabled, subZoneParent, activeBodyId, theme])
 
     // -----------------------------------------------------------------------
     // 7. Render Live Global Pulse Zone Highlights on the Sphere (Per-Cell Float64 RTC)
@@ -5745,7 +5749,15 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabled) {
+        sr.hoveredGeohash = null
+        while (sr.hoverGroup.children.length > 0) {
+          const ch = sr.hoverGroup.children[0]
+          sr.hoverGroup.remove(ch)
+          disposeObject3D(ch)
+        }
+        return
+      }
 
       const pal = readCanvasPalette(hostRef.current, theme)
 
@@ -5797,7 +5809,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       ) {
         addFocusCell(selectedGeohashOnBody, pal.accentSecondary, 0.15)
       }
-    }, [activeGeohashOnBody, selectedGeohashOnBody, effectiveActiveKey, effectiveSelectedKey, activeBodyId, theme])
+    }, [bitchatEnabled, activeGeohashOnBody, selectedGeohashOnBody, effectiveActiveKey, effectiveSelectedKey, activeBodyId, theme])
 
     // -----------------------------------------------------------------------
     // 9. Render Orbital Great-Circle Teleport Vector Arc When Teleported (Earth Only)
@@ -6226,11 +6238,11 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
     const focusedBodyDef = SOLAR_BODIES[activeBodyId]
     const activePillLabel =
-      BITCHAT_ENABLED && activeGeohashOnBody
+      bitchatEnabled && activeGeohashOnBody
         ? makeCelestialChannelKey(activeBodyId, activeGeohashOnBody) ?? activeGeohashOnBody
         : ''
     const selectedPillLabel =
-      BITCHAT_ENABLED && selectedGeohashOnBody
+      bitchatEnabled && selectedGeohashOnBody
         ? makeCelestialChannelKey(activeBodyId, selectedGeohashOnBody) ?? selectedGeohashOnBody
         : ''
 
@@ -6255,7 +6267,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
             <div className="ag-globe-fallback-card">
               <div className="ag-globe-fallback-title">3D Globe Unavailable</div>
               <p className="ag-globe-fallback-sub">
-                {BITCHAT_ENABLED ? (
+                {bitchatEnabled ? (
                   <>
                     WebGL hardware graphics could not initialize on this device. Active cell:{' '}
                     <span className="mono">#{activePillLabel || safeActiveGeohash || focusedBodyDef.name}</span>.
@@ -6393,7 +6405,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
             {/* Orbiting Solar System Planet, Moon & Sun Chips */}
             {solarChipBodies.map((body) => {
               const pinCount =
-                BITCHAT_ENABLED && body.id !== 'sun' ? (pinCountByBody.get(body.id) ?? 0) : 0
+                bitchatEnabled && body.id !== 'sun' ? (pinCountByBody.get(body.id) ?? 0) : 0
               const isParent = focusedBodyDef.kind === 'moon' && focusedBodyDef.parentId === body.id
               return (
                 <button
@@ -6669,7 +6681,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         )}
 
         {/* Off-Screen / Far-Side Horizon Rim Directional Pills (2 Pooled Buttons Updated Imperatively in rAF) */}
-        {BITCHAT_ENABLED && !webglError && (
+        {bitchatEnabled && !webglError && (
           <div
             ref={rimLayerRef}
             className="ag-globe-rim-layer"

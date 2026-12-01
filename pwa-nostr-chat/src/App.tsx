@@ -38,7 +38,6 @@ import { useMobileSwipeDrawers } from './hooks/useMobileSwipeDrawers'
 import { useMobileViewport } from './hooks/useMobileViewport'
 import { usePwa } from './hooks/usePwa'
 import { useRoomRoster } from './hooks/useRoomRoster'
-import { BITCHAT_ENABLED } from './lib/featureFlags'
 import { doesContentMentionUser } from './lib/bitchatProtocol'
 import { isUnconfirmed } from './lib/chatDelivery'
 import { isStuckMediaPlaceholder } from './lib/storage'
@@ -212,19 +211,33 @@ export function App() {
     if (isAggregateLocationHash(window.location.hash)) return 'aggregate'
     return 'chat'
   })
-  const [listTab, setListTab] = useState<ListTab>(() => (BITCHAT_ENABLED ? 'bitchat' : 'dms'))
+  const bitchatEnabled = engine.bitchatEnabled
+  const [listTab, setListTab] = useState<ListTab>(() =>
+    bitchatEnabled &&
+    typeof window !== 'undefined' &&
+    Boolean(parseBitchatChannelHash(window.location.hash))
+      ? 'bitchat'
+      : 'dms'
+  )
   const [bitchatView, setBitchatView] = useState<'globe' | 'room' | 'mesh'>(() =>
-    BITCHAT_ENABLED &&
+    bitchatEnabled &&
     typeof window !== 'undefined' &&
     Boolean(parseBitchatChannelHash(window.location.hash))
       ? 'room'
       : 'globe'
   )
   const isBitchatWorkspace = workspace === 'chat' && listTab === 'bitchat'
-  const isBitchatGlobe = isBitchatWorkspace && (!BITCHAT_ENABLED || bitchatView === 'globe')
-  const isBitchatRoom = BITCHAT_ENABLED && isBitchatWorkspace && bitchatView === 'room'
+  const isBitchatGlobe = isBitchatWorkspace && (!bitchatEnabled || bitchatView === 'globe')
+  const isBitchatRoom = bitchatEnabled && isBitchatWorkspace && bitchatView === 'room'
   const isBitchatMesh =
-    BITCHAT_ENABLED && isNativeAppBuild && isBitchatWorkspace && bitchatView === 'mesh'
+    bitchatEnabled && isNativeAppBuild && isBitchatWorkspace && bitchatView === 'mesh'
+
+  // Live ON -> OFF teardown: exit any open Bitchat room/mesh back to read-only Globe
+  useEffect(() => {
+    if (!bitchatEnabled && bitchatView !== 'globe') {
+      setBitchatView('globe')
+    }
+  }, [bitchatEnabled, bitchatView])
   const lastDmPeerPubkeyRef = useRef<string | null>(
     readLastDmPeer(engine.identity.masterPubkey)
   )
@@ -397,10 +410,16 @@ export function App() {
     engine.activeView.type === 'server' &&
     engine.servers.activeServer !== null &&
     engine.servers.activeChannel !== null
-  const isGroupsEmptyStage = !BITCHAT_ENABLED && workspace === 'chat' && listTab === 'servers' && !isServer
+  const isGroupsEmptyStage =
+    !bitchatEnabled && workspace === 'chat' && listTab === 'servers' && !isServer
   const isPeopleEmptyStage =
     (workspace === 'chat' && listTab === 'dms' && !isDm) ||
-    (!BITCHAT_ENABLED && workspace === 'chat' && !isBitchatGlobe && !isDm && !isServer && !isGroupsEmptyStage)
+    (!bitchatEnabled &&
+      workspace === 'chat' &&
+      !isBitchatGlobe &&
+      !isDm &&
+      !isServer &&
+      !isGroupsEmptyStage)
   const isEmptyChatStage = isPeopleEmptyStage || isGroupsEmptyStage
 
   // Keep per-profile last DM peer and last Bitchat channel synced with activeView
@@ -422,7 +441,7 @@ export function App() {
   // Total unread count across DMs, Servers, Bitchat rooms, Agmail, and Agora for PWA App Badge
   const geoNotifMode = engine.notifications.settings.geoMessages
   const totalUnreadBadge = useMemo(() => {
-    const bitchatBadgeCount = !BITCHAT_ENABLED
+    const bitchatBadgeCount = !bitchatEnabled
       ? 0
       : geoNotifMode === 'all'
         ? engine.totalGeoUnread
@@ -437,6 +456,7 @@ export function App() {
       engine.agora.unreadNotificationCount
     )
   }, [
+    bitchatEnabled,
     geoNotifMode,
     engine.totalDmUnread,
     engine.servers.totalServerUnread,
@@ -455,7 +475,7 @@ export function App() {
       ? engine.activeDmThread.peerPubkey
       : isServer && activeServer
         ? activeServer.id
-        : BITCHAT_ENABLED
+        : bitchatEnabled
           ? engine.activeGeohash
           : ''
   const currentGameTargetLabel =
@@ -465,7 +485,7 @@ export function App() {
         shortPubkey(engine.activeDmThread.peerPubkey)
       : isServer && activeServer
         ? activeServer.name
-        : BITCHAT_ENABLED
+        : bitchatEnabled
           ? formatBitchatChannelLabel(engine.activeGeohash)
           : ''
   const currentGameScopeKey = currentGameTargetId
@@ -539,7 +559,7 @@ export function App() {
   )
   const activeGeoCallCount = activeGeoCallPresence.length
   const showGeoCallJoinBanner =
-    BITCHAT_ENABLED && !isDm && !isServer && !inActiveGeoCallHere && activeGeoCallCount > 0
+    bitchatEnabled && !isDm && !isServer && !inActiveGeoCallHere && activeGeoCallCount > 0
   const isActiveGeoCallFull = activeGeoCallCount >= engine.calls.maxParticipants
 
   // Auto-close game setup modal whenever user switches workspace, globe view, or active channel/DM/group
@@ -651,7 +671,7 @@ export function App() {
     setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
     setMobileUserListOpen(false)
     setRoomInfoOpen(false)
-    if (BITCHAT_ENABLED && activeCall.mode === 'geo' && activeCall.geohash) {
+    if (bitchatEnabled && activeCall.mode === 'geo' && activeCall.geohash) {
       engine.tuneBitchatChannel(activeCall.geohash)
       setListTab('bitchat')
       setBitchatView('room')
@@ -666,7 +686,7 @@ export function App() {
       setListTab('dms')
       setMobileScreen('chat')
     }
-  }, [activeCall, engine])
+  }, [activeCall, bitchatEnabled, engine])
 
   // Handle Service Worker notification clicks & cold-launch `#notify=...` deep links
   const pendingNotifAction = engine.notifications.pendingAction
@@ -733,7 +753,7 @@ export function App() {
           setListTab('servers')
           setMobileScreen('chat')
         } else if (
-          BITCHAT_ENABLED &&
+          bitchatEnabled &&
           (payload.category === 'geo-message' ||
             payload.category === 'location-note' ||
             payload.category === 'geo-call') &&
@@ -756,7 +776,7 @@ export function App() {
 
     // Handle Bitchat call notification Accept / Decline actions immediately
     if (payload.category === 'geo-call' && payload.geohash) {
-      if (BITCHAT_ENABLED && (action === 'answer' || action === 'answer-audio')) {
+      if (bitchatEnabled && (action === 'answer' || action === 'answer-audio')) {
         const media = action === 'answer-audio' ? 'audio' : (payload.mediaType ?? 'audio')
         void engine.calls.joinGeoCall(payload.geohash, media)
       }
@@ -795,7 +815,7 @@ export function App() {
       engine.notifications.consumePendingAction()
     }, remainingMs)
     return () => window.clearTimeout(expiryTimer)
-  }, [pendingNotifAction, incomingCall, engine])
+  }, [pendingNotifAction, incomingCall, bitchatEnabled, engine])
 
   // Play crisp join/leave cues when active call starts or ends
   const activeCallId = activeCall?.callId ?? null
@@ -879,7 +899,7 @@ export function App() {
         ? `${unreadPrefix}${activeHost} · Aggregate · Agnostr`
         : `${unreadPrefix}Aggregate · Agnostr`
     } else if (isBitchatGlobe) {
-      document.title = `${unreadPrefix}${BITCHAT_ENABLED ? 'Bitchat Globe' : 'Globe'} · Agnostr`
+      document.title = `${unreadPrefix}Globe · Agnostr`
     } else if (engine.activeView.type === 'dm' && engine.activeDmThread) {
       document.title = `${unreadPrefix}${engine.activeDmThread.peerDisplayHandle} · Agnostr`
     } else if (
@@ -888,7 +908,7 @@ export function App() {
       engine.servers.activeChannel
     ) {
       document.title = `${unreadPrefix}#${engine.servers.activeChannel.name} · ${engine.servers.activeServer.name} · Agnostr`
-    } else if (BITCHAT_ENABLED) {
+    } else if (bitchatEnabled) {
       document.title = `${unreadPrefix}${formatBitchatChannelLabel(engine.activeGeohash)} · Agnostr`
     } else {
       document.title = `${unreadPrefix}Agnostr`
@@ -896,6 +916,7 @@ export function App() {
   }, [
     workspace,
     isBitchatGlobe,
+    bitchatEnabled,
     engine.agora.unreadNotificationCount,
     engine.amail.unreadInboxCount,
     engine.aggregate.activeSession?.hostName,
@@ -924,7 +945,7 @@ export function App() {
     lastMsgIdRef.current = newest.id
 
     const isViewingBitchatRoom =
-      BITCHAT_ENABLED &&
+      bitchatEnabled &&
       workspace === 'chat' &&
       !isBitchatGlobe &&
       engine.activeView.type === 'channel' &&
@@ -969,6 +990,7 @@ export function App() {
       }
     }
   }, [
+    bitchatEnabled,
     workspace,
     isBitchatGlobe,
     engine.activeView,
@@ -1034,7 +1056,7 @@ export function App() {
       lastDmPeerPubkeyRef.current = readLastDmPeer(engine.identity.masterPubkey)
       lastBitchatChannelRef.current = ''
       setWorkspace('chat')
-      setListTab(BITCHAT_ENABLED ? 'bitchat' : 'dms')
+      setListTab('dms')
       setBitchatView('globe')
       setAgoraInitialCompose(false)
       setSelectedServerId(null)
@@ -1401,7 +1423,7 @@ export function App() {
   }, [])
 
   const handleOpenMesh = useCallback(() => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) return
     setBitchatView('mesh')
     setMobileScreen('chat')
     setRadarExpanded(false)
@@ -1409,7 +1431,7 @@ export function App() {
     setRoomInfoOpen(false)
     setSearchOpen(false)
     setSearchQuery('')
-  }, [])
+  }, [bitchatEnabled])
 
   const handleSelectBitchat = useCallback(() => {
     const isAlreadyInBitchatTab =
@@ -1428,7 +1450,7 @@ export function App() {
     setListTab('bitchat')
     setMobileScreen('chat')
 
-    if (!BITCHAT_ENABLED) {
+    if (!bitchatEnabled) {
       setBitchatView('globe')
       return
     }
@@ -1440,16 +1462,18 @@ export function App() {
       return
     }
 
-    // Clicking Bitchat from outside the Bitchat tab returns to the last Bitchat room (not globe)
-    setBitchatView('room')
-    const targetChannel = lastBitchatChannelRef.current || engine.activeGeohash
-    if (
-      engine.activeView.type !== 'channel' ||
-      engine.activeView.geohash.toLowerCase() !== targetChannel.toLowerCase()
-    ) {
-      engine.tuneBitchatChannel(targetChannel)
+    // Returning to Globe tab preserves an active Bitchat room if the user already tuned into one;
+    // otherwise lands directly on the interactive 3D Globe.
+    if (bitchatView === 'room') {
+      const targetChannel = lastBitchatChannelRef.current || engine.activeGeohash
+      if (
+        engine.activeView.type !== 'channel' ||
+        engine.activeView.geohash.toLowerCase() !== targetChannel.toLowerCase()
+      ) {
+        engine.tuneBitchatChannel(targetChannel)
+      }
     }
-  }, [workspace, listTab, settingsState.open, bitchatView, engine])
+  }, [bitchatEnabled, workspace, listTab, settingsState.open, bitchatView, engine])
 
   const handleSelectPeople = useCallback(() => {
     setRadarExpanded(false)
@@ -1724,11 +1748,11 @@ export function App() {
     }
     if (engine.activeView.type === 'dm') setListTab('dms')
     else if (engine.activeView.type === 'server') setListTab('servers')
-    else setListTab(BITCHAT_ENABLED ? 'bitchat' : 'dms')
+    else setListTab(bitchatEnabled ? 'bitchat' : 'dms')
     setMobileUserListOpen(false)
     setRoomInfoOpen(false)
     setMobileScreen('list')
-  }, [engine.activeView.type, handleBackToBitchatGlobe, isBitchatWorkspace])
+  }, [bitchatEnabled, engine.activeView.type, handleBackToBitchatGlobe, isBitchatWorkspace])
 
   const handleMobileSelectTab = useCallback(
     (tab: ListTab) => {
@@ -1990,14 +2014,14 @@ export function App() {
           ? 'dms'
           : isServer
             ? 'servers'
-            : BITCHAT_ENABLED
+            : bitchatEnabled
               ? 'bitchat'
               : listTab
         : listTab
 
   const handleTuneChannel = useCallback(
     (channelInput: string): boolean => {
-      if (!BITCHAT_ENABLED) return false
+      if (!bitchatEnabled) return false
       const resolved = parseQuickTuneInput(channelInput, 'geo')
       const targetKey = resolved?.key ?? channelInput
       const ok = engine.tuneBitchatChannel(targetKey)
@@ -2016,7 +2040,7 @@ export function App() {
       }
       return ok
     },
-    [engine]
+    [bitchatEnabled, engine]
   )
 
   const handleSelectServerChannel = useCallback(
@@ -2165,8 +2189,8 @@ export function App() {
     if (isServer && activeServer && activeChannel) {
       return `${activeServer.name} · #${activeChannel.name}`
     }
-    return BITCHAT_ENABLED ? formatBitchatChannelLabel(engine.activeGeohash) : ''
-  }, [isDm, engine.activeDmThread, isServer, activeServer, activeChannel, engine.activeGeohash])
+    return bitchatEnabled ? formatBitchatChannelLabel(engine.activeGeohash) : ''
+  }, [bitchatEnabled, isDm, engine.activeDmThread, isServer, activeServer, activeChannel, engine.activeGeohash])
 
   const handleSendCashuToChat = useCallback(
     async (token: string, amountSats: number, memo?: string): Promise<boolean> => {
@@ -2184,7 +2208,7 @@ export function App() {
           body,
           engine.activeDmThread.protocol
         )
-      } else if (BITCHAT_ENABLED) {
+      } else if (bitchatEnabled) {
         ok = await engine.sendInput(body)
       }
       if (ok) {
@@ -2195,7 +2219,7 @@ export function App() {
       }
       return ok
     },
-    [isServer, activeServer, activeChannel, isDm, isServerE2ee, engine]
+    [bitchatEnabled, isServer, activeServer, activeChannel, isDm, isServerE2ee, engine]
   )
 
   const openAgoraShareTarget = useCallback(
@@ -2400,7 +2424,7 @@ export function App() {
         handleOpenAggregate()
         return
       }
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabled) return
       const key = parseBitchatChannelHash(window.location.hash)
       if (!key) return
       setWorkspace('chat')
@@ -2416,14 +2440,14 @@ export function App() {
     }
     window.addEventListener('hashchange', onBitchatHash)
     return () => window.removeEventListener('hashchange', onBitchatHash)
-  }, [handleSelectAgora, handleOpenAggregate])
+  }, [bitchatEnabled, handleSelectAgora, handleOpenAggregate])
 
   const handleLeftServer = useCallback(() => {
     setServerSettingsState({ serverId: null, tab: 'overview' })
     setMobileUserListOpen(false)
     setRoomInfoOpen(false)
     setWorkspace('chat')
-    if (BITCHAT_ENABLED) {
+    if (bitchatEnabled) {
       engine.tuneBitchatChannel(engine.activeGeohash)
       setListTab('bitchat')
       setBitchatView('globe')
@@ -2432,7 +2456,7 @@ export function App() {
       setListTab('dms')
       setMobileScreen(isMobileViewport ? 'list' : 'chat')
     }
-  }, [engine, isMobileViewport])
+  }, [bitchatEnabled, engine, isMobileViewport])
 
   const handleOpenDm = useCallback(
     (pubkey: string, nickname?: string) => {
@@ -2688,10 +2712,10 @@ export function App() {
       bitchatAudio.play('tune')
       setWorkspace('chat')
       setListTab('bitchat')
-      setBitchatView(BITCHAT_ENABLED ? 'room' : 'globe')
+      setBitchatView(bitchatEnabled ? 'room' : 'globe')
       setMobileScreen('chat')
     }
-  }, [engine])
+  }, [bitchatEnabled, engine])
 
   const handleReply = useCallback(
     (msg: GeoMessage) => {
@@ -2849,7 +2873,7 @@ export function App() {
     </div>
   )
 
-  const bitchatChannelDrawer = BITCHAT_ENABLED && isMobileViewport && (
+  const bitchatChannelDrawer = bitchatEnabled && isMobileViewport && (
     <>
       {/* Mobile Bitchat channel switcher and dismiss scrim. */}
       <div
@@ -2964,6 +2988,7 @@ export function App() {
             listTab={listTab}
             selectedServerId={selectedServerId}
             settingsActive={settingsState.open}
+            bitchatEnabled={bitchatEnabled}
             onOpenNotificationOptions={
               offerNotificationOptions ? handleOpenNotificationOptions : undefined
             }
@@ -3031,7 +3056,7 @@ export function App() {
                 zaps={engine.zaps}
                 initialIntent={walletIntent}
                 onOpenScanner={handleOpenScanner}
-                onSendToChat={isDm || isServer || BITCHAT_ENABLED ? handleSendCashuToChat : undefined}
+                onSendToChat={isDm || isServer || bitchatEnabled ? handleSendCashuToChat : undefined}
                 activeChatLabel={activeChatLabel || undefined}
               />
             </Suspense>
@@ -3053,13 +3078,14 @@ export function App() {
                 open={true}
                 embedded={true}
                 inShell={isMobileViewport}
+                bitchatEnabled={bitchatEnabled}
                 engine={engine}
                 onClose={() => {
-                  if (BITCHAT_ENABLED) setBitchatView('room')
+                  if (bitchatEnabled) setBitchatView('room')
                 }}
                 onTuneChannel={handleTuneChannel}
-                onOpenNearby={BITCHAT_ENABLED && isNativeMacBuild ? handleOpenMesh : undefined}
-                onOpenPinnedMesh={BITCHAT_ENABLED && isNativeAndroidBuild ? handleOpenMesh : undefined}
+                onOpenNearby={bitchatEnabled && isNativeMacBuild ? handleOpenMesh : undefined}
+                onOpenPinnedMesh={bitchatEnabled && isNativeAndroidBuild ? handleOpenMesh : undefined}
                 onPlaySound={playSound}
               />
             </Suspense>
@@ -3249,7 +3275,7 @@ export function App() {
                     <div className="ag-pwa-banner offline" role="status" aria-live="polite">
                       <div className="ag-pwa-banner-left">
                         <WifiOff size={14} />
-                        <span>{BITCHAT_ENABLED && engine.nearby.state.peers.some(p => p.gateway) && isBitchatRoom ? 'Offline · Bluetooth gateway available for public geohash text' : 'Offline · Viewing cached messages'}</span>
+                        <span>{bitchatEnabled && engine.nearby.state.peers.some(p => p.gateway) && isBitchatRoom ? 'Offline · Bluetooth gateway available for public geohash text' : 'Offline · Viewing cached messages'}</span>
                       </div>
                     </div>
                   )}
@@ -3602,6 +3628,7 @@ export function App() {
             <ExpandedRadarModal
               open={radarExpanded}
               inShell={true}
+              bitchatEnabled={bitchatEnabled}
               engine={engine}
               onClose={() => setRadarExpanded(false)}
               onTuneChannel={handleTuneChannel}
@@ -3633,8 +3660,9 @@ export function App() {
         workspace={workspace}
         activeTab={mobileNavActiveTab}
         agoraUnread={engine.agora.unreadNotificationCount}
-        bitchatUnread={BITCHAT_ENABLED ? engine.totalGeoUnread : 0}
-        bitchatMentions={BITCHAT_ENABLED ? engine.totalGeoMentions : 0}
+        bitchatEnabled={bitchatEnabled}
+        bitchatUnread={bitchatEnabled ? engine.totalGeoUnread : 0}
+        bitchatMentions={bitchatEnabled ? engine.totalGeoMentions : 0}
         dmUnread={engine.totalDmUnread}
         serverUnread={engine.servers.totalServerUnread}
         serverMentions={engine.servers.totalServerMentions}
@@ -3711,6 +3739,7 @@ export function App() {
           <ExpandedRadarModal
             open={radarExpanded}
             inShell={false}
+            bitchatEnabled={bitchatEnabled}
             engine={engine}
             onClose={() => setRadarExpanded(false)}
             onTuneChannel={handleTuneChannel}

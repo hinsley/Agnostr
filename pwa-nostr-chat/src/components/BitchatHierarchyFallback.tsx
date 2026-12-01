@@ -20,7 +20,6 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import type { AgnostrEngine, GeoBounds, PulseRoom } from '../types/protocol.ts'
 import type { SoundCue } from '../utils/sound.ts'
 import {
@@ -59,6 +58,7 @@ import {
 
 export interface BitchatHierarchyFallbackProps {
   engine: AgnostrEngine
+  bitchatEnabled?: boolean
   onTuneChannel: (channelKey: string) => void
   onClose: () => void
   onPlaySound?: (cue: SoundCue) => void
@@ -170,6 +170,7 @@ interface HierarchyLiveEntry {
 
 export function BitchatHierarchyFallback({
   engine,
+  bitchatEnabled: bitchatEnabledProp,
   onTuneChannel,
   onClose,
   onPlaySound,
@@ -177,6 +178,7 @@ export function BitchatHierarchyFallback({
   webglAvailable,
   onSwitchToGlobe,
 }: BitchatHierarchyFallbackProps) {
+  const bitchatEnabled = bitchatEnabledProp ?? engine.bitchatEnabled
   const {
     activeGeohash,
     location,
@@ -187,7 +189,7 @@ export function BitchatHierarchyFallback({
   } = engine
 
   const [activeTab, setActiveTab] = useState<HierarchyTab>(() =>
-    BITCHAT_ENABLED && (pulseRooms.length > 0 || pinnedChannels.length > 0) ? 'live' : 'worlds',
+    bitchatEnabled && (pulseRooms.length > 0 || pinnedChannels.length > 0) ? 'live' : 'worlds',
   )
   const [browseBodyId, setBrowseBodyId] = useState<GeohashableBodyId | null>(null)
   const [browsePrefix, setBrowsePrefix] = useState<string>('')
@@ -197,6 +199,13 @@ export function BitchatHierarchyFallback({
   const [topicDraft, setTopicDraft] = useState('')
   const [topicError, setTopicError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
+
+  useEffect(() => {
+    if (!bitchatEnabled) {
+      setActiveTab('worlds')
+      setBrowsePrefix('')
+    }
+  }, [bitchatEnabled])
 
   useEffect(() => {
     setNowMs(Date.now())
@@ -666,7 +675,7 @@ export function BitchatHierarchyFallback({
   }, [shownTopicKeySet, searchQuery])
 
   const handleTune = (channelKey: string) => {
-    if (!BITCHAT_ENABLED) return
+    if (!bitchatEnabled) return
     onPlaySound?.('tune')
     onTuneChannel(channelKey)
     if (!embedded) {
@@ -678,7 +687,7 @@ export function BitchatHierarchyFallback({
     onPlaySound?.('click')
     setActiveTab('worlds')
     setBrowseBodyId(bodyId)
-    setBrowsePrefix(BITCHAT_ENABLED ? prefix : '')
+    setBrowsePrefix(bitchatEnabled ? prefix : '')
     setSearchError(null)
   }
 
@@ -689,7 +698,7 @@ export function BitchatHierarchyFallback({
       onPlaySound?.('tune')
       setActiveTab('worlds')
       setBrowseBodyId('earth')
-      setBrowsePrefix(BITCHAT_ENABLED ? gh : '')
+      setBrowsePrefix(bitchatEnabled ? gh : '')
       setSearchDraft('')
       setSearchError(null)
     }
@@ -709,7 +718,7 @@ export function BitchatHierarchyFallback({
       return
     }
 
-    if (!BITCHAT_ENABLED) {
+    if (!bitchatEnabled) {
       setSearchError('No matching planet or moon')
       return
     }
@@ -916,7 +925,7 @@ export function BitchatHierarchyFallback({
         <div className="ag-hier-header-top">
           <nav
             className="ag-hier-breadcrumbs"
-            aria-label={BITCHAT_ENABLED ? 'Bitchat hierarchy breadcrumbs' : 'Globe explorer breadcrumbs'}
+            aria-label={bitchatEnabled ? 'Bitchat hierarchy breadcrumbs' : 'Globe explorer breadcrumbs'}
           >
             <button
               type="button"
@@ -1035,7 +1044,7 @@ export function BitchatHierarchyFallback({
                 type="button"
                 className="ag-hier-close-btn"
                 onClick={onClose}
-                aria-label={BITCHAT_ENABLED ? 'Close channel hierarchy' : 'Close Globe explorer'}
+                aria-label={bitchatEnabled ? 'Close channel hierarchy' : 'Close Globe explorer'}
                 title="Close (Esc)"
               >
                 <X size={17} />
@@ -1048,9 +1057,9 @@ export function BitchatHierarchyFallback({
           <div
             className="ag-hier-tabs"
             role="tablist"
-            aria-label={BITCHAT_ENABLED ? 'Bitchat hierarchy sections' : 'Globe explorer sections'}
+            aria-label={bitchatEnabled ? 'Bitchat hierarchy sections' : 'Globe explorer sections'}
           >
-            {BITCHAT_ENABLED && (
+            {bitchatEnabled && (
               <button
                 type="button"
                 role="tab"
@@ -1089,7 +1098,7 @@ export function BitchatHierarchyFallback({
               </span>
             </button>
 
-            {BITCHAT_ENABLED && (
+            {bitchatEnabled && (
               <button
                 type="button"
                 role="tab"
@@ -1113,7 +1122,7 @@ export function BitchatHierarchyFallback({
               type="text"
               className="ag-hier-search-input mono"
               placeholder={
-                BITCHAT_ENABLED
+                bitchatEnabled
                   ? '#dr5r, #mars:s000, #topic:bitcoin, or filter…'
                   : 'Search planet or moon…'
               }
@@ -1123,7 +1132,7 @@ export function BitchatHierarchyFallback({
                 if (searchError) setSearchError(null)
               }}
               aria-label={
-                BITCHAT_ENABLED
+                bitchatEnabled
                   ? 'Search or quick-tune geohash, world, city, or topic'
                   : 'Search planets and moons'
               }
@@ -1149,7 +1158,7 @@ export function BitchatHierarchyFallback({
           </form>
         </div>
 
-        {BITCHAT_ENABLED && directTuneMatch && (
+        {bitchatEnabled && directTuneMatch && (
           <div className="ag-hier-direct-bar">
             <span className="ag-hier-direct-text">
               Quick jump: <strong className="mono">{directTuneMatch.label}</strong>
@@ -1193,7 +1202,7 @@ export function BitchatHierarchyFallback({
       {/* Main Scrollable Hierarchy Content */}
       <div className="ag-hier-scroll">
         {/* TAB 1: LIVE & PINNED */}
-        {BITCHAT_ENABLED && activeTab === 'live' && (
+        {bitchatEnabled && activeTab === 'live' && (
           <div className="ag-hier-pane">
             {filteredPinnedEntries.length > 0 && (
               <section className="ag-hier-section" aria-label="Pinned channels">
@@ -1271,13 +1280,13 @@ export function BitchatHierarchyFallback({
                       <div className="ag-hier-earth-name-row">
                         <h3 className="ag-hier-earth-name">Earth</h3>
                         <span className="ag-hier-world-chip">Home World</span>
-                        {BITCHAT_ENABLED && (liveCountByBody.earth ?? 0) > 0 && (
+                        {bitchatEnabled && (liveCountByBody.earth ?? 0) > 0 && (
                           <span className="ag-hier-live-badge mono tabular">
                             <span className="ag-radar-warmth-dot is-hot" aria-hidden="true" />
                             <span>{liveCountByBody.earth} live</span>
                           </span>
                         )}
-                        {BITCHAT_ENABLED && (pinCountByBody.earth ?? 0) > 0 && (
+                        {bitchatEnabled && (pinCountByBody.earth ?? 0) > 0 && (
                           <span className="ag-radar-solar-pin-badge mono tabular">
                             <Pin size={9} aria-hidden="true" />
                             <span>{pinCountByBody.earth}</span>
@@ -1285,7 +1294,7 @@ export function BitchatHierarchyFallback({
                         )}
                       </div>
                       <p className="ag-hier-earth-sub">
-                        {BITCHAT_ENABLED ? (
+                        {bitchatEnabled ? (
                           <>
                             32 continental regions (P1) drilling down to block &amp; spot level (P9)
                             {location.localGeohashes[4] ? (
@@ -1324,7 +1333,7 @@ export function BitchatHierarchyFallback({
                       className="ag-hier-tune-btn"
                       onClick={() => handleOpenInTree('earth', '')}
                     >
-                      <span>{BITCHAT_ENABLED ? 'Browse Earth Regions' : 'Inspect Earth'}</span>
+                      <span>{bitchatEnabled ? 'Browse Earth Regions' : 'Inspect Earth'}</span>
                       <ChevronRight size={14} aria-hidden="true" />
                     </button>
                   </div>
@@ -1350,10 +1359,10 @@ export function BitchatHierarchyFallback({
                             aria-hidden="true"
                           />
                           <span>{moon.name}</span>
-                          {BITCHAT_ENABLED && mLive > 0 && (
+                          {bitchatEnabled && mLive > 0 && (
                             <span className="ag-hier-chip-live mono tabular">{mLive}</span>
                           )}
-                          {BITCHAT_ENABLED && mPins > 0 && (
+                          {bitchatEnabled && mPins > 0 && (
                             <span className="ag-hier-chip-pin mono tabular">{mPins}</span>
                           )}
                           <ChevronRight size={12} aria-hidden="true" />
@@ -1402,13 +1411,13 @@ export function BitchatHierarchyFallback({
                             <div className="ag-hier-planet-info">
                               <div className="ag-hier-planet-name-line">
                                 <span className="ag-hier-planet-name">{planet.name}</span>
-                                {BITCHAT_ENABLED && pLive > 0 && (
+                                {bitchatEnabled && pLive > 0 && (
                                   <span className="ag-hier-live-badge mono tabular">
                                     <span className="ag-radar-warmth-dot is-hot" aria-hidden="true" />
                                     <span>{pLive}</span>
                                   </span>
                                 )}
-                                {BITCHAT_ENABLED && pPins > 0 && (
+                                {bitchatEnabled && pPins > 0 && (
                                   <span className="ag-radar-solar-pin-badge mono tabular">
                                     <Pin size={9} aria-hidden="true" />
                                     <span>{pPins}</span>
@@ -1429,7 +1438,7 @@ export function BitchatHierarchyFallback({
                             className="ag-hier-btn-secondary ag-hier-browse-btn"
                             onClick={() => handleOpenInTree(planetId, '')}
                           >
-                            <span>{BITCHAT_ENABLED ? 'Browse' : 'Inspect'}</span>
+                            <span>{bitchatEnabled ? 'Browse' : 'Inspect'}</span>
                             <ChevronRight size={13} aria-hidden="true" />
                           </button>
                         </div>
@@ -1454,10 +1463,10 @@ export function BitchatHierarchyFallback({
                                     aria-hidden="true"
                                   />
                                   <span>{moon.name}</span>
-                                  {BITCHAT_ENABLED && mLive > 0 && (
+                                  {bitchatEnabled && mLive > 0 && (
                                     <span className="ag-hier-chip-live mono tabular">{mLive}</span>
                                   )}
-                                  {BITCHAT_ENABLED && mPins > 0 && (
+                                  {bitchatEnabled && mPins > 0 && (
                                     <span className="ag-hier-chip-pin mono tabular">{mPins}</span>
                                   )}
                                 </button>
@@ -1602,14 +1611,14 @@ export function BitchatHierarchyFallback({
                         aria-hidden="true"
                       />
                       <h3 className="ag-hier-region-hash">{browseBodyDef.name}</h3>
-                      {BITCHAT_ENABLED ? (
+                      {bitchatEnabled ? (
                         <span className="ag-hier-prec-badge mono">P1 Root · 32 Regions</span>
                       ) : (
                         <span className="ag-hier-prec-badge mono">
                           r={Math.round(browseBodyDef.realRadiusKm).toLocaleString('en-US')} km
                         </span>
                       )}
-                      {BITCHAT_ENABLED && (liveCountByBody[browseBodyId] ?? 0) > 0 && (
+                      {bitchatEnabled && (liveCountByBody[browseBodyId] ?? 0) > 0 && (
                         <span className="ag-hier-live-badge mono tabular">
                           <span className="ag-radar-warmth-dot is-hot" aria-hidden="true" />
                           <span>{liveCountByBody[browseBodyId]} live</span>
@@ -1618,7 +1627,7 @@ export function BitchatHierarchyFallback({
                     </div>
                     <div className="ag-hier-region-sub">
                       <span>
-                        {BITCHAT_ENABLED
+                        {bitchatEnabled
                           ? 'Select any regional geohash below to drill down (P1 → P9) or join directly.'
                           : `Axial tilt ${browseBodyDef.axialTiltDeg.toFixed(1)}° · Rotation period ${Math.abs(browseBodyDef.rotationPeriodHours).toFixed(1)}h${browseBodyId === 'earth' && location.coords ? ` · Your location: ${formatCoords(location.coords)}` : ''}`}
                       </span>
@@ -1701,7 +1710,7 @@ export function BitchatHierarchyFallback({
             )}
 
             {/* Live in This Region Strip (surfaces deep active rooms immediately) */}
-            {BITCHAT_ENABLED && liveInCurrentRegion.length > 0 && (
+            {bitchatEnabled && liveInCurrentRegion.length > 0 && (
               <section className="ag-hier-section" aria-label="Live rooms in this region">
                 <div className="ag-hier-section-head">
                   <span className="ag-hier-section-title">
@@ -1724,7 +1733,7 @@ export function BitchatHierarchyFallback({
             )}
 
             {/* Read-Only Notable Surface Landmarks (when Bitchat is disabled) OR 32 Child Sub-Regions (P1..P9) */}
-            {!BITCHAT_ENABLED ? (
+            {!bitchatEnabled ? (
               browseBodyDef.landmarks.length > 0 ? (
                 <section className="ag-hier-section" aria-label="Surface landmarks">
                   <div className="ag-hier-section-head">
@@ -1901,7 +1910,7 @@ export function BitchatHierarchyFallback({
         )}
 
         {/* TAB 3: TOPIC ASTEROIDS */}
-        {BITCHAT_ENABLED && activeTab === 'asteroids' && (
+        {bitchatEnabled && activeTab === 'asteroids' && (
           <div className="ag-hier-pane">
             <form className="ag-hier-topic-form" onSubmit={handleTopicSubmit}>
               <div className="ag-hier-topic-input-wrap">

@@ -16,7 +16,6 @@ import {
   KIND_NAMED_BITCHAT_CHAT,
   verifyEventCached,
 } from '../lib/bitchatProtocol.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { CORE_DM_RELAYS } from '../lib/geoRelays.ts'
 import { showOsNotification } from '../lib/notifications.ts'
 import {
@@ -36,6 +35,7 @@ export interface UseProfileNotificationsOptions {
   activeProfileId: string
   notificationsEnabled: boolean
   soundEnabled: boolean
+  bitchatEnabled?: boolean
   onSwitchProfile: (targetPubkey: string) => Promise<void>
   pushToast?: (level: ToastLevel, title: string, detail?: string) => void
 }
@@ -46,9 +46,8 @@ export interface UseProfileNotificationsResult {
   clearProfileNotifications: (pubkey: string) => void
 }
 
-const WATCHED_TAGGED_KINDS = BITCHAT_ENABLED
-  ? [1059, 4, 1, 9, 20000, 9735, 9321, 25050]
-  : [1059, 4, 1, 9, 9735, 9321, 25050]
+const WATCHED_TAGGED_KINDS_BASE = [1059, 4, 1, 9, 9735, 9321, 25050]
+const WATCHED_TAGGED_KINDS_WITH_BITCHAT = [1059, 4, 1, 9, 20000, 9735, 9321, 25050]
 const AMAIL_HOP_TAG = 'agnostr-amail-hop'
 const MAX_SEEN_EVENT_IDS = 800
 const MAX_LOOKBACK_SEC = 7 * 24 * 60 * 60
@@ -149,6 +148,7 @@ export function useProfileNotifications(
     activeProfileId,
     notificationsEnabled,
     soundEnabled,
+    bitchatEnabled = false,
     onSwitchProfile,
     pushToast,
   } = options
@@ -169,6 +169,7 @@ export function useProfileNotifications(
   const activePkRef = useRef<string>(activePkLower)
   const notificationsEnabledRef = useRef<boolean>(notificationsEnabled)
   const soundEnabledRef = useRef<boolean>(soundEnabled)
+  const bitchatEnabledRef = useRef<boolean>(bitchatEnabled)
   const onSwitchProfileRef = useRef(onSwitchProfile)
   const pushToastRef = useRef(pushToast)
   const profilesByIdRef = useRef<Map<string, ProfileAccountRecord>>(new Map())
@@ -209,6 +210,7 @@ export function useProfileNotifications(
     activePkRef.current = activePkLower
     notificationsEnabledRef.current = notificationsEnabled
     soundEnabledRef.current = soundEnabled
+    bitchatEnabledRef.current = bitchatEnabled
     onSwitchProfileRef.current = onSwitchProfile
     pushToastRef.current = pushToast
     const map = new Map<string, ProfileAccountRecord>()
@@ -220,6 +222,7 @@ export function useProfileNotifications(
     activePkLower,
     notificationsEnabled,
     soundEnabled,
+    bitchatEnabled,
     onSwitchProfile,
     pushToast,
     profiles,
@@ -310,7 +313,7 @@ export function useProfileNotifications(
       if (!targetProfile) return
 
       const rawCategory = typeof data.category === 'string' ? data.category : 'dm'
-      if (!BITCHAT_ENABLED && (rawCategory === 'geo-message' || rawCategory === 'geo-call')) return
+      if (!bitchatEnabledRef.current && (rawCategory === 'geo-message' || rawCategory === 'geo-call')) return
       const summary = describePushCategory(
         rawCategory,
         typeof data.title === 'string' ? data.title : undefined
@@ -391,7 +394,9 @@ export function useProfileNotifications(
     const relays = Array.from(new Set([...CORE_DM_RELAYS, ...AGORA_SOCIAL_RELAYS]))
     const filters: Filter[] = [
       {
-        kinds: WATCHED_TAGGED_KINDS,
+        kinds: bitchatEnabled
+          ? WATCHED_TAGGED_KINDS_WITH_BITCHAT
+          : WATCHED_TAGGED_KINDS_BASE,
         '#p': inactivePubkeys,
         since: minSinceSec,
         limit: 80,
@@ -423,7 +428,7 @@ export function useProfileNotifications(
           const evId = ev.id.toLowerCase()
 
           const matchedTargets = new Set<string>()
-          if (!BITCHAT_ENABLED && (ev.kind === KIND_GEOHASH_CHAT || ev.kind === KIND_NAMED_BITCHAT_CHAT)) {
+          if (!bitchatEnabled && (ev.kind === KIND_GEOHASH_CHAT || ev.kind === KIND_NAMED_BITCHAT_CHAT)) {
             return
           }
           if (ev.kind === KIND_AMAIL_EPHEMERAL_HOP) {
@@ -536,6 +541,7 @@ export function useProfileNotifications(
     }
   }, [
     relayPool,
+    bitchatEnabled,
     inactivePubkeysKey,
     notifyInactiveProfile,
     getSeenSetForProfile,

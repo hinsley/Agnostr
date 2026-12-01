@@ -1,5 +1,5 @@
 import type { PeerInfo, SlashCommandDef, ThemeId, TrustedPeerEntry } from '../types/protocol.ts'
-import { BITCHAT_ENABLED } from './featureFlags.ts'
+import { DEFAULT_BITCHAT_ENABLED } from './featureFlags.ts'
 import { decodePubkeyInput } from './identity.ts'
 import { formatBitchatChannelLabel, isTopicChannel } from './bitchatChannel.ts'
 
@@ -148,13 +148,14 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
 ]
 
-export function getVisibleSlashCommands(): SlashCommandDef[] {
-  return BITCHAT_ENABLED
+export function getVisibleSlashCommands(bitchatEnabled = DEFAULT_BITCHAT_ENABLED): SlashCommandDef[] {
+  return bitchatEnabled
     ? SLASH_COMMANDS
     : SLASH_COMMANDS.filter((c) => !BITCHAT_ONLY_COMMAND_NAMES.has(c.name))
 }
 
 export interface CommandExecutionContext {
+  bitchatEnabled: boolean
   nickname: string
   activeGeohash: string
   peers: PeerInfo[]
@@ -288,6 +289,7 @@ export async function executeSlashCommand(
       : ctx.sendPublicContent
         ? ctx.sendPublicContent(text)
         : Promise.resolve(false)
+  const bitchatEnabled = Boolean(ctx.bitchatEnabled)
 
   switch (cmdName) {
     case 'nick':
@@ -305,7 +307,7 @@ export async function executeSlashCommand(
     case 'j':
     case 'join':
     case 'geo': {
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabled) {
         ctx.addSystemMessage('Channel tuning commands are currently disabled.')
         return true
       }
@@ -323,7 +325,7 @@ export async function executeSlashCommand(
     case 'topic':
     case 't':
     case 'chan': {
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabled) {
         ctx.addSystemMessage('Topic channels are currently disabled.')
         return true
       }
@@ -342,7 +344,7 @@ export async function executeSlashCommand(
 
     case 'w':
     case 'who': {
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabled) {
         ctx.addSystemMessage('Channel peer listing is currently disabled.')
         return true
       }
@@ -370,7 +372,7 @@ export async function executeSlashCommand(
       const peer = resolvePeer(targetToken, ctx.peers)
       if (!peer) {
         ctx.addSystemMessage(
-          BITCHAT_ENABLED
+          bitchatEnabled
             ? `Peer "${targetToken}" not found in ${formatBitchatChannelLabel(ctx.activeGeohash)} (or pass a full npub/hex).`
             : `Peer "${targetToken}" not found — pass a full npub or 64-char hex pubkey.`
         )
@@ -410,7 +412,7 @@ export async function executeSlashCommand(
     }
 
     case 'drop': {
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabled) {
         ctx.addSystemMessage('Location dead-drop notes are currently disabled.')
         return true
       }
@@ -432,7 +434,7 @@ export async function executeSlashCommand(
     }
 
     case 'notes': {
-      if (!BITCHAT_ENABLED) {
+      if (!bitchatEnabled) {
         ctx.addSystemMessage('Location dead-drop notes are currently disabled.')
         return true
       }
@@ -622,7 +624,7 @@ export async function executeSlashCommand(
 
     case 'help':
     case '?': {
-      const lines = getVisibleSlashCommands().map((c) => `${c.usage} — ${c.description}`)
+      const lines = getVisibleSlashCommands(bitchatEnabled).map((c) => `${c.usage} — ${c.description}`)
       ctx.addSystemMessage(`Commands:\n${lines.join('\n')}`)
       return true
     }

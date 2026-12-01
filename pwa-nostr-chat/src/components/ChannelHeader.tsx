@@ -24,7 +24,6 @@ import type { AgnostrEngine, PulseRoom } from '../types/protocol'
 import { makeGameScopeKey } from '../types/games'
 import type { ZapTarget } from '../types/wallet'
 import type { ServerSettingsTab } from './ServerSettingsModal'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import {
   formatBitchatChannelLabel,
   getChannelBodyName,
@@ -451,7 +450,7 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
           </button>
 
           {/* Desktop Back-to-Globe (Bitchat) or Expand Sidebar Button (People/Groups) */}
-          {BITCHAT_ENABLED && !isDm && !isServer ? (
+          {engine.bitchatEnabled && !isDm && !isServer ? (
             <button
               type="button"
               className="ag-header-globe-back-btn ag-desktop-only"
@@ -568,7 +567,7 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
                 </div>
               </div>
             </button>
-          ) : BITCHAT_ENABLED ? (
+          ) : engine.bitchatEnabled ? (
             <div ref={switcherWrapRef} className="ag-header-switcher-wrap">
               <button
                 type="button"
@@ -1036,7 +1035,7 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
                 <Info size={18} />
               </button>
             </>
-          ) : BITCHAT_ENABLED ? (
+          ) : engine.bitchatEnabled ? (
             <>
               <button
                 type="button"

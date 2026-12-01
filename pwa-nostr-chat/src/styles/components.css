@@ -2763,7 +2763,8 @@ img.ag-avatar-other-client,
   background-color: var(--accent-soft);
 }
 
-.ag-msg-row.is-emote .ag-msg-rich {
+.ag-msg-row.is-emote .ag-msg-rich,
+.ag-chat-action {
   font-style: italic;
   color: var(--text-secondary);
 }
@@ -11460,5 +11461,77 @@ a.ag-untrusted-link {
 
   .ag-post-embed-video {
     max-height: 230px;
+  }
+}
+
+/* Prominent Bitchat opt-in unmoderated public channels warning callout */
+.ag-bitchat-safety-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--status-warn) 58%, transparent);
+  border-left: 4px solid var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn) 12%, var(--bg-surface));
+  color: var(--text-primary);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ag-bitchat-safety-warning-icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--status-warn);
+}
+
+.ag-bitchat-safety-warning-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ag-bitchat-safety-warning-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--status-warn);
+  overflow-wrap: anywhere;
+}
+
+.ag-bitchat-safety-warning-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+[data-theme='daylight'] .ag-bitchat-safety-warning {
+  background: #fffbeb;
+  border-color: #f59e0b;
+  border-left-color: #d97706;
+  color: #78350f;
+}
+
+[data-theme='daylight'] .ag-bitchat-safety-warning-icon {
+  color: #d97706;
+}
+
+[data-theme='daylight'] .ag-bitchat-safety-warning-title {
+  color: #92400e;
+}
+
+[data-theme='daylight'] .ag-bitchat-safety-warning-body {
+  color: #78350f;
+}
+
+@media (max-width: 520px) {
+  .ag-bitchat-safety-warning {
+    padding: 10px 12px;
+    gap: 9px;
   }
 }

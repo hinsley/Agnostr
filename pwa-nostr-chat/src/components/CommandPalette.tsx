@@ -49,7 +49,6 @@ import {
 import type { AgnostrEngine, ThemeId } from '../types/protocol'
 import type { WalletInitialIntent } from '../types/wallet'
 import type { PwaState } from '../hooks/usePwa'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import {
   formatBitchatChannelLabel,
   isTopicChannel,
@@ -147,6 +146,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   pwa,
   onOpenInstall,
 }) => {
+  const bitchatEnabled = engine.bitchatEnabled
   const [query, setQuery] = useState('')
   const [selectedIdx, setSelectedIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -263,7 +263,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     // Direct jump to Geohash or Named Topic Bitchat channel (`kind: 23333`)
-    if (BITCHAT_ENABLED && q.length >= 1 && !parsedShare) {
+    if (bitchatEnabled && q.length >= 1 && !parsedShare) {
       const explicitTopic = /^#?topic:/i.test(q)
       const topicSlug = normalizeTopicSlug(q)
       const topicKey = topicSlug ? makeTopicChannelKey(topicSlug) : null
@@ -371,19 +371,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     list.push({
       id: 'suite-bitchat',
       group: 'Agnostr Suite',
-      title: BITCHAT_ENABLED ? 'Open Bitchat' : 'Open Globe',
-      subtitle: BITCHAT_ENABLED
-        ? 'Geohash rooms & named topic channels'
+      title: 'Open Globe',
+      subtitle: bitchatEnabled
+        ? '3D Globe, geohash rooms & topic channels'
         : '3D Solar System, Earth & constellations',
-      keywords: BITCHAT_ENABLED
-        ? 'open bitchat geo geohash topic channels rooms chat alt+2'
+      keywords: bitchatEnabled
+        ? 'open globe bitchat 3d earth solar system geo geohash topic channels rooms chat alt+2'
         : 'open globe 3d earth solar system planets moons constellations map alt+2',
       badge: 'Alt+2',
       icon: <Globe size={15} style={{ color: 'var(--accent)' }} />,
       run: () => {
         onClose()
         if (onSelectBitchat) onSelectBitchat()
-        else if (BITCHAT_ENABLED) onTuneChannel(engine.activeGeohash)
+        else if (bitchatEnabled) onTuneChannel(engine.activeGeohash)
       },
     })
 
@@ -571,7 +571,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     // Active Rooms (Geohash + Named Topic Bitchat)
-    if (BITCHAT_ENABLED) {
+    if (bitchatEnabled) {
       const activePulseKeys = new Set<string>()
       for (const room of engine.pulseRooms.slice(0, 8)) {
         const keyLower = room.geohash.toLowerCase()
@@ -751,7 +751,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           void engine.calls.startDmCall(dm.peerPubkey, 'audio', dm.peerNickname)
         },
       })
-    } else if (BITCHAT_ENABLED && engine.activeView.type === 'channel') {
+    } else if (bitchatEnabled && engine.activeView.type === 'channel') {
       const gh = engine.activeGeohash
       const isTopic = isTopicChannel(gh)
       const bitchatLabel = formatBitchatChannelLabel(gh)
@@ -873,7 +873,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             },
           ]
         : []),
-      ...(BITCHAT_ENABLED
+      ...(bitchatEnabled
         ? [
             {
               id: 'act-expand-radar',
@@ -893,10 +893,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-room-info',
         group: 'Actions',
         title: 'Chat Info & People',
-        subtitle: BITCHAT_ENABLED
+        subtitle: bitchatEnabled
           ? 'View room details, people online, and precision zoom'
           : 'View conversation details and people online',
-        keywords: BITCHAT_ENABLED
+        keywords: bitchatEnabled
           ? 'info people peers members room details precision zoom'
           : 'info people peers members conversation details',
         icon: <Info size={15} />,
@@ -909,10 +909,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-gps',
         group: 'Actions',
         title: 'Locate Me (GPS)',
-        subtitle: BITCHAT_ENABLED
+        subtitle: bitchatEnabled
           ? 'Join the local geohash room for your area'
           : 'Find your current position on the 3D Globe',
-        keywords: BITCHAT_ENABLED
+        keywords: bitchatEnabled
           ? 'gps location locate nearby physical local'
           : 'gps location locate earth globe coordinates',
         icon: <Crosshair size={15} />,
@@ -975,7 +975,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             ? 'Send a live test push alert to this device'
             : engine.notifications.isIosRequiresInstall
               ? 'Add Agnostr to your Home Screen first to enable iOS push alerts'
-              : BITCHAT_ENABLED
+              : bitchatEnabled
                 ? 'Allow push notifications for DMs, groups, rooms, and calls'
                 : 'Allow push notifications for DMs, groups, Agora, and calls',
         keywords: 'notifications push alerts enable test permission bell',
@@ -1149,7 +1149,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         title: 'Notification Settings',
         subtitle:
           engine.notifications.permission === 'granted' && engine.notifications.settings.enabled
-            ? BITCHAT_ENABLED
+            ? bitchatEnabled
               ? 'Push alerts ON · DMs, DM call ringing, groups & Geo Bitchat'
               : 'Push alerts ON · DMs, DM call ringing, groups & Agora'
             : 'Configure push alerts, DM call ringing & optional Web Push bridge',
@@ -1180,7 +1180,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-settings-profile',
         group: 'Settings',
         title: 'Profile & Identity Settings',
-        subtitle: BITCHAT_ENABLED
+        subtitle: bitchatEnabled
           ? 'Nickname, keys, signer mode, and per-room privacy keys'
           : 'Nickname, photo, keys, signer mode, and saved profiles',
         keywords: 'profile identity key nsec npub nip07 settings account',
@@ -1327,22 +1327,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       })
     }
 
-    // Slash commands
-    if (BITCHAT_ENABLED) {
-      for (const cmd of engine.commands) {
-        list.push({
-          id: `cmd-${cmd.name}`,
-          group: 'Slash Commands',
-          title: `/${cmd.name}`,
-          subtitle: `${cmd.usage} — ${cmd.description}`,
-          keywords: `command slash /${cmd.name} ${cmd.aliases.join(' ')} ${cmd.description}`,
-          icon: <Terminal size={15} />,
-          run: () => {
-            onRunCommand(`/${cmd.name}`)
-            onClose()
-          },
-        })
-      }
+    // Slash commands (engine.commands is already filtered by bitchatEnabled)
+    for (const cmd of engine.commands) {
+      list.push({
+        id: `cmd-${cmd.name}`,
+        group: 'Slash Commands',
+        title: `/${cmd.name}`,
+        subtitle: `${cmd.usage} — ${cmd.description}`,
+        keywords: `command slash /${cmd.name} ${cmd.aliases.join(' ')} ${cmd.description}`,
+        icon: <Terminal size={15} />,
+        run: () => {
+          onRunCommand(`/${cmd.name}`)
+          onClose()
+        },
+      })
     }
 
     if (!q) return list
@@ -1353,6 +1351,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         item.keywords.toLowerCase().includes(q)
     )
   }, [
+    bitchatEnabled,
     query,
     engine,
     onTuneChannel,
@@ -1439,7 +1438,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               }
             }}
             placeholder={
-              BITCHAT_ENABLED
+              bitchatEnabled
                 ? 'Search Agora, rooms, groups, #geohash, #topic, or actions…'
                 : 'Search Agora, people, groups, Agmail, or actions…'
             }
@@ -1451,7 +1450,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           {entries.length === 0 ? (
             <div className="ag-conv-empty" style={{ padding: '1.5rem' }}>
               <p>
-                {BITCHAT_ENABLED ? (
+                {bitchatEnabled ? (
                   <>
                     No matches. Type any geohash (<code>9q8y</code>) or topic (<code>#bitcoin</code>, <code>topic:tech</code>) to jump right in.
                   </>

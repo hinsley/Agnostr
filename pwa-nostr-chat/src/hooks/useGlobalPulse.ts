@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Event as NostrEvent } from 'nostr-tools'
 import type { PulseBubbleMessage, PulseRoom } from '../types/protocol.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import {
   extractGeohashTag,
   extractTopicChannelTag,
@@ -175,11 +174,16 @@ export function useGlobalPulse(
   const trustedSetRef = useRef<Set<string>>(trustedSet)
   const ownPubkeysRef = useRef<Set<string>>(ownPubkeys)
   const strictWhitelistRef = useRef<boolean>(strictWhitelistMode)
+  const enabledRef = useRef<boolean>(enabled)
   const priorityChannelsRef = useRef<Set<string>>(
     new Set(priorityChannelsKey ? priorityChannelsKey.split(',') : [])
   )
   const onObserveClientTagRef = useRef(onObserveClientTag)
   const onLiveRoomEventRef = useRef(onLiveRoomEvent)
+
+  useLayoutEffect(() => {
+    enabledRef.current = enabled
+  }, [enabled])
 
   useLayoutEffect(() => {
     onObserveClientTagRef.current = onObserveClientTag
@@ -539,7 +543,7 @@ export function useGlobalPulse(
 
   const recordRoomMessage = useCallback(
     (input: RecordRoomMessageInput) => {
-      if (!BITCHAT_ENABLED) return
+      if (!enabledRef.current) return
       const roomKey = input.geohash.trim().toLowerCase()
       const pk = input.pubkey.trim().toLowerCase()
       const preview = input.preview.trim().slice(0, 96)
@@ -577,7 +581,7 @@ export function useGlobalPulse(
   )
 
   const getRoomEvents = useCallback((roomKey: string): NostrEvent[] => {
-    if (!BITCHAT_ENABLED) return []
+    if (!enabledRef.current) return []
     const key = roomKey.trim().toLowerCase()
     if (!key) return []
     const room = roomsRef.current.get(key)
@@ -618,7 +622,18 @@ export function useGlobalPulse(
   )
 
   useEffect(() => {
-    if (!BITCHAT_ENABLED || !pool || !enabled) return
+    if (!enabled) {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+      roomsRef.current.clear()
+      seenIdsRef.current.clear()
+      dirtyRef.current = false
+      setPulseRooms([])
+      return
+    }
+    if (!pool) return
 
     let cancelled = false
     const since = Math.floor(Date.now() / 1000) - 600
@@ -742,7 +757,7 @@ export function useGlobalPulse(
   }, [])
 
   return {
-    pulseRooms: BITCHAT_ENABLED ? pulseRooms : [],
+    pulseRooms: enabled ? pulseRooms : [],
     recordRoomMessage,
     getRoomEvents,
     clearRoomMessages,

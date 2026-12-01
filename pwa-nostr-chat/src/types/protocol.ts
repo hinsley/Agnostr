@@ -444,6 +444,8 @@ export interface AppSettings {
   allowUntrustedLinks: boolean
   /** When true, hides text and voice memos from untrusted pubkeys too (images & calls always require trust; voice memos are allowed by default unless restricted or strictWhitelistMode is on) */
   strictWhitelistMode: boolean
+  /** Runtime opt-in toggle for public Bitchat rooms, discovery, BLE mesh, and UI (strictly false by default) */
+  bitchatEnabled: boolean
 }
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error'
@@ -645,6 +647,8 @@ export interface AgnostrEngine {
     fileOrUrl: File | string | null
   ) => Promise<{ ok: boolean; error?: string; pictureUrl?: string }>
   settings: AppSettings
+  bitchatEnabled: boolean
+  setBitchatEnabled: (enabled: boolean) => void
   broadcastClientTag: boolean
   setBroadcastClientTag: (enabled: boolean) => void
   typingPeers: TypingPeer[]

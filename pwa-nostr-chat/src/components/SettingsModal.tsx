@@ -83,7 +83,6 @@ import {
 import { DEFAULT_TRANSCRIPTION_MODEL_ID } from '../lib/transcriptionModels.ts'
 import type { SavedCallTranscript } from '../types/transcription.ts'
 import type { TorrentShareRecord, TorrentTransferPhase, TorrentTransferState } from '../types/torrent.ts'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import { DEFAULT_PUSH_BRIDGE_URL, DEFAULT_VAPID_PUBLIC_KEY } from '../lib/storage.ts'
 import { buildDmShareUrl } from '../lib/shareLinks.ts'
 import {
@@ -257,9 +256,8 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     label: 'Notifications',
     subtitle: 'Alerts, ringtones & Agora',
     description: 'Control system alerts, ringtones, lock screen previews, and background push.',
-    keywords: BITCHAT_ENABLED
-      ? 'notifications alerts push bridge vapid ringtone vibration chimes lock screen preview direct messages dm mentions replies pings group calls bitchat agmail cc bcc agora likes reposts zaps followers test ios pwa'
-      : 'notifications alerts push bridge vapid ringtone vibration chimes lock screen preview direct messages dm mentions replies pings group calls agmail cc bcc agora likes reposts zaps followers test ios pwa',
+    keywords:
+      'notifications alerts push bridge vapid ringtone vibration chimes lock screen preview direct messages dm mentions replies pings group calls agmail cc bcc agora likes reposts zaps followers test ios pwa',
   },
   {
     id: 'calls',
@@ -297,7 +295,7 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     description:
       'Decide who can reach you, manage trusted peers, control P2P file shares, and review blocked users.',
     keywords:
-      'privacy trust whitelist trusted peers only voice memos untrusted links warning confirm agnostr client tag anonymity typing indicators status p2p torrent file share seeding close downloads blocked users unblock mute add peer npub',
+      'privacy trust whitelist trusted peers only voice memos untrusted links warning confirm agnostr client tag anonymity typing indicators status p2p torrent file share seeding close downloads blocked users unblock mute add peer npub bitchat geohash topic globe public chat unmoderated',
   },
   {
     id: 'content-filter',
@@ -314,9 +312,8 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     label: 'Network & App',
     subtitle: 'Updates, relays & emergency wipe',
     description: 'Manage app updates, Nostr relays, Blossom media storage, and local data reset.',
-    keywords: BITCHAT_ENABLED
-      ? 'network bluetooth mesh nearby gateway bridge app updates pwa install offline cache nostr relays reconnect reset custom wss blossom media servers upload encrypted danger zone emergency panic wipe erase reset identity'
-      : 'network app updates pwa install offline cache nostr relays reconnect reset custom wss blossom media servers upload encrypted danger zone emergency panic wipe erase reset identity',
+    keywords:
+      'network app updates pwa install offline cache nostr relays reconnect reset custom wss blossom media servers upload encrypted danger zone emergency panic wipe erase reset identity',
   },
 ]
 
@@ -574,6 +571,7 @@ export function SettingsModal({
   onShowQr,
   inShell = false,
 }: SettingsModalProps) {
+  const bitchatEnabled = engine.bitchatEnabled
   const {
     identity,
     settings,
@@ -1097,11 +1095,17 @@ export function SettingsModal({
     if (!q) return NAV_ITEMS
     const terms = q.split(/\s+/).filter(Boolean)
     return NAV_ITEMS.filter((item) => {
+      const dynamicExtra =
+        bitchatEnabled && item.id === 'notifications'
+          ? ' bitchat geohash topic'
+          : bitchatEnabled && item.id === 'network'
+            ? ' bluetooth mesh nearby gateway bridge'
+            : ''
       const haystack =
-        `${item.category} ${item.label} ${item.subtitle} ${item.description} ${item.keywords}`.toLowerCase()
+        `${item.category} ${item.label} ${item.subtitle} ${item.description} ${item.keywords}${dynamicExtra}`.toLowerCase()
       return terms.every((term) => haystack.includes(term))
     })
-  }, [searchQuery])
+  }, [searchQuery, bitchatEnabled])
 
   const groupedNavSections = useMemo(() => {
     return NAV_CATEGORIES.map((category) => ({
@@ -2809,10 +2813,10 @@ export function SettingsModal({
             <label className="ag-set-notif-row">
               <div className="ag-set-notif-row-copy">
                 <span className="ag-set-notif-row-title">
-                  {BITCHAT_ENABLED ? 'Group & Room Calls' : 'Group Calls'}
+                  {bitchatEnabled ? 'Group & Room Calls' : 'Group Calls'}
                 </span>
                 <span className="ag-set-notif-row-desc">
-                  {BITCHAT_ENABLED
+                  {bitchatEnabled
                     ? 'Notify when peers start a call in a group or Bitchat room'
                     : 'Notify when peers start a call in a group'}
                 </span>
@@ -2828,7 +2832,7 @@ export function SettingsModal({
               />
             </label>
 
-            {BITCHAT_ENABLED && (
+            {bitchatEnabled && (
               <div className="ag-set-notif-seg-row">
                 <div className="ag-set-notif-row-copy">
                   <span className="ag-set-notif-row-title">Bitchat</span>
@@ -3161,7 +3165,7 @@ export function SettingsModal({
               </label>
             )}
 
-            {BITCHAT_ENABLED && !notif.usesExternalPushSigner && (
+            {bitchatEnabled && !notif.usesExternalPushSigner && (
               <label className="ag-set-notif-row">
                 <div className="ag-set-notif-row-copy">
                   <span className="ag-set-notif-row-title">Background Alerts for Pinned Public Bitchat Rooms</span>
@@ -3290,6 +3294,68 @@ export function SettingsModal({
 
   const renderPrivacyTab = () => (
     <div className="ag-set-pane-stack">
+      {/* 0. Bitchat (Public Geohash & Topic Chat) — Disabled by default opt-in */}
+      <SettingsSection
+        title="Bitchat (Public Geohash & Topic Chat)"
+        description="Optional unmoderated public geohash and topic rooms inside Globe. Disabled by default."
+        badge={
+          <span className={`ag-badge ${bitchatEnabled ? 'ag-badge-warn' : 'ag-badge-muted'}`}>
+            {bitchatEnabled ? 'Enabled' : 'Off'}
+          </span>
+        }
+      >
+        <div className="ag-set-card-list">
+          <label className="ag-set-notif-row">
+            <div className="ag-set-notif-row-copy">
+              <span className="ag-set-toggle-title">
+                <Globe size={15} />
+                <span>Enable Bitchat Public Channels</span>
+              </span>
+              <span className="ag-set-notif-row-desc">
+                Allow viewing, receiving, and sending messages in public geohash &amp; topic rooms
+                from Globe. When off, Agnostr does not listen for, receive, or send any Bitchat
+                traffic.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              className="ag-switch"
+              checked={bitchatEnabled}
+              aria-label="Enable Bitchat public geohash and topic chat"
+              onChange={() => {
+                engine.setBitchatEnabled(!bitchatEnabled)
+                onPlaySound?.('click')
+              }}
+            />
+          </label>
+
+          <div
+            className="ag-bitchat-safety-warning"
+            role="note"
+            aria-label="Bitchat unmoderated public channels warning"
+          >
+            <AlertTriangle
+              size={18}
+              className="ag-bitchat-safety-warning-icon"
+              aria-hidden="true"
+            />
+            <div className="ag-bitchat-safety-warning-copy">
+              <strong className="ag-bitchat-safety-warning-title">
+                Unmoderated Public Channels — Do Not Share Personal Details
+              </strong>
+              <p className="ag-bitchat-safety-warning-body">
+                Bitchat geohash and topic channels are <strong>completely unmoderated public
+                channels</strong> open to anyone and may contain offensive or disturbing content.{' '}
+                <strong>Never reveal any personal details</strong> — including your real name, exact
+                location, address, phone number, photos, or other identifying information. When
+                disabled (default), Agnostr does not listen for, receive, or send any Bitchat
+                traffic, and you can turn it off again at any time.
+              </p>
+            </div>
+          </div>
+        </div>
+      </SettingsSection>
+
       {/* 1. Message & Link Protection */}
       <SettingsSection
         title="Message & Link Protection"
@@ -3392,7 +3458,7 @@ export function SettingsModal({
                 <span>Typing Indicators</span>
               </span>
               <span className="ag-set-notif-row-desc">
-                {BITCHAT_ENABLED
+                {bitchatEnabled
                   ? "Let people in Bitchat channels, groups, and DMs see when you're typing a message."
                   : "Let people in groups and DMs see when you're typing a message."}
               </span>
@@ -3764,13 +3830,13 @@ export function SettingsModal({
           <SettingsSection
             title="P2P File Shares & Seeding"
             description={
-              BITCHAT_ENABLED
+              bitchatEnabled
                 ? 'End-to-end encrypted WebRTC & Bluetooth Mesh torrents · Trusted Peers only.'
                 : 'End-to-end encrypted WebRTC torrents · Trusted Peers only.'
             }
           >
             <p className="ag-set-empty">
-              {BITCHAT_ENABLED
+              {bitchatEnabled
                 ? 'No active shares, peer seeds, or downloads yet. Click the attach icon in any Bitchat channel, group, or DM composer and choose '
                 : 'No active shares, peer seeds, or downloads yet. Click the attach icon in any group or DM composer and choose '}
               <strong>Share File (P2P Torrent)</strong> to share any file with no expiry.
@@ -5695,7 +5761,7 @@ export function SettingsModal({
 
   const renderNetworkTab = () => (
     <div className="ag-set-pane-stack">
-      {BITCHAT_ENABLED && isNativeAndroidBuild && (
+      {bitchatEnabled && isNativeAndroidBuild && (
         <SettingsSection title="Bluetooth Mesh" description="Talk to nearby BitChat peers without internet.">
           <label className="ag-set-notif-row">
             <div className="ag-set-notif-row-copy">

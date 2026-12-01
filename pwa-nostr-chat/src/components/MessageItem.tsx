@@ -53,7 +53,7 @@ import type {
   TranscriptionModelStatus,
 } from '../types/transcription'
 import type { CashuTokenPreview, ZapReceiptSummary, ZapTarget } from '../types/wallet'
-import { clientAvatarRingClass } from '../lib/bitchatProtocol'
+import { clientAvatarRingClass, isEmoteContent } from '../lib/bitchatProtocol'
 import { decodeCashuTokenPreview, extractCashuTokensFromText } from '../lib/cashuWallet'
 import { chatRetries } from '../lib/chatDelivery'
 import { usePinnedReactions } from '../lib/reactionEmojis'
@@ -1257,12 +1257,17 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
         </span>
       ) : null
 
+    const isEmote = Boolean(
+      message.isEmote ||
+        (!message.isSystem && !message.isBlockedPlaceholder && isEmoteContent(visibleContent))
+    )
+
     const rowClasses = [
       'ag-msg-row',
       message.isOwn ? 'is-own' : 'is-other',
       grouped ? 'grouped' : '',
       isLive ? 'is-live' : '',
-      message.isEmote ? 'is-emote' : '',
+      isEmote ? 'is-emote' : '',
       isMentioned ? 'is-mentioned' : '',
       isSearchActive ? 'is-search-active' : '',
       actionsRevealed || pickerOpen || Boolean(expandedPickerAnchor) || confirmDelete

@@ -25,7 +25,6 @@ import {
   Sun,
   X,
 } from 'lucide-react'
-import { BITCHAT_ENABLED } from '../lib/featureFlags.ts'
 import type { AgnostrEngine, PinnedChannel, PulseRoom } from '../types/protocol.ts'
 import type { SoundCue } from '../utils/sound.ts'
 import {
@@ -112,6 +111,7 @@ function readPreferredViewMode(): 'globe' | 'list' {
 export interface ExpandedRadarModalProps {
   open: boolean
   engine: AgnostrEngine
+  bitchatEnabled?: boolean
   onClose: () => void
   onTuneChannel: (geohash: string) => void
   onOpenNearby?: () => void
@@ -245,6 +245,7 @@ function getDefaultBodyRawGeohash(bodyId: GeohashableBodyId, fallbackEarthGeo: s
 export function ExpandedRadarModal({
   open,
   engine,
+  bitchatEnabled: bitchatEnabledProp,
   onClose,
   onTuneChannel,
   onOpenNearby,
@@ -253,6 +254,7 @@ export function ExpandedRadarModal({
   inShell = false,
   embedded = false,
 }: ExpandedRadarModalProps) {
+  const bitchatEnabled = bitchatEnabledProp ?? engine.bitchatEnabled
   const {
     activeGeohash,
     location,
@@ -390,6 +392,14 @@ export function ExpandedRadarModal({
     setSearchError(null)
     setTopicJumpError(null)
   }, [open, initialBodyId, initialChannelKey])
+
+  // Live ON -> OFF cleanup: dismiss Bitchat popovers and sub-zone overlays immediately
+  useEffect(() => {
+    if (!bitchatEnabled) {
+      setShowSubZones(false)
+      setActivePopover((prev) => (prev === 'asteroids' || prev === 'pulse' ? null : prev))
+    }
+  }, [bitchatEnabled])
 
   // Keep relative ages and 3-tier warmth dots fresh while globe is visible
   useEffect(() => {
@@ -863,19 +873,19 @@ export function ExpandedRadarModal({
 
   const handleTuneAndClose = useCallback(
     (channelKey: string) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabled) return
       onTuneChannel(channelKey)
       onPlaySound?.('tune')
       if (!embedded) {
         onClose()
       }
     },
-    [onTuneChannel, onPlaySound, embedded, onClose],
+    [bitchatEnabled, onTuneChannel, onPlaySound, embedded, onClose],
   )
 
   const handleTuneGeohash = useCallback(
     (gh: string) => {
-      if (!BITCHAT_ENABLED) return
+      if (!bitchatEnabled) return
       if (gh.includes(':') || isTopicChannel(gh)) {
         handleTuneAndClose(gh)
         return
@@ -883,7 +893,7 @@ export function ExpandedRadarModal({
       const canonical = makeCelestialChannelKey(focusedBodyId, gh) ?? gh
       handleTuneAndClose(canonical)
     },
-    [focusedBodyId, handleTuneAndClose],
+    [bitchatEnabled, focusedBodyId, handleTuneAndClose],
   )
 
   if (!open) return null
@@ -940,7 +950,7 @@ export function ExpandedRadarModal({
     }
 
     // 2. Direct celestial geohash match (`#mars:s000`, `europa:9q8y`)
-    if (BITCHAT_ENABLED && raw.includes(':')) {
+    if (bitchatEnabled && raw.includes(':')) {
       const parsedCelestial = parseCelestialChannelKey(raw.replace(/^#/, ''))
       if (parsedCelestial) {
         const key = makeCelestialChannelKey(parsedCelestial.bodyId, parsedCelestial.geohash)
@@ -953,7 +963,7 @@ export function ExpandedRadarModal({
     }
 
     // 3. Explicit or known Topic Asteroid
-    if (BITCHAT_ENABLED) {
+    if (bitchatEnabled) {
       const explicitTopic = /^#?topic:/i.test(raw) || raw.startsWith('/')
       const strippedSlug = normalizeTopicSlug(raw)
       const matchesKnownTopic = Boolean(strippedSlug && knownTopicSlugs.has(strippedSlug))
@@ -970,9 +980,9 @@ export function ExpandedRadarModal({
 
     // 4. Earth geohash / city / coordinates or topic fallback
     const resolved = parseQuickTuneInput(raw, 'geo')
-    if (!resolved || (!BITCHAT_ENABLED && isTopicChannel(resolved.key))) {
+    if (!resolved || (!bitchatEnabled && isTopicChannel(resolved.key))) {
       setSearchError(
-        BITCHAT_ENABLED
+        bitchatEnabled
           ? 'Enter a #geohash, planet, city, or #topic'
           : 'Enter a planet, moon, city, or coordinates',
       )
@@ -1218,6 +1228,7 @@ export function ExpandedRadarModal({
     effectiveViewMode === 'list' ? (
       <BitchatHierarchyFallback
         engine={engine}
+        bitchatEnabled={bitchatEnabled}
         onTuneChannel={onTuneChannel}
         onClose={onClose}
         onPlaySound={onPlaySound}
@@ -1241,28 +1252,29 @@ export function ExpandedRadarModal({
               ref={mapRef}
               mode="expanded"
               theme={settings.theme}
+              bitchatEnabled={bitchatEnabled}
               focusedBodyId={focusedBodyId}
               onFocusBodyChange={handleGlobeFocusBodyChange}
-              activeGeohash={BITCHAT_ENABLED ? activeRawGeoForFocusedBody : safeActiveEarthGeo}
+              activeGeohash={bitchatEnabled ? activeRawGeoForFocusedBody : safeActiveEarthGeo}
               selectedGeohash={inspectedRawHash}
-              precisionMode={BITCHAT_ENABLED ? precisionMode : 'auto'}
-              showSubZones={BITCHAT_ENABLED ? showSubZones : false}
-              showPulse={BITCHAT_ENABLED}
-              showBubbles={BITCHAT_ENABLED ? showBubbles : false}
+              precisionMode={bitchatEnabled ? precisionMode : 'auto'}
+              showSubZones={bitchatEnabled ? showSubZones : false}
+              showPulse={bitchatEnabled}
+              showBubbles={bitchatEnabled ? showBubbles : false}
               showConstellations={showConstellations}
-              pulseRooms={BITCHAT_ENABLED ? celestialPulseRooms : []}
-              pinnedChannels={BITCHAT_ENABLED ? pinnedChannels : []}
-              topicRooms={BITCHAT_ENABLED ? topicPulseRooms : []}
-              extraTopicKeys={BITCHAT_ENABLED ? extraTopicKeys : []}
-              activeChannelKey={BITCHAT_ENABLED ? activeGeohash : ''}
+              pulseRooms={bitchatEnabled ? celestialPulseRooms : []}
+              pinnedChannels={bitchatEnabled ? pinnedChannels : []}
+              topicRooms={bitchatEnabled ? topicPulseRooms : []}
+              extraTopicKeys={bitchatEnabled ? extraTopicKeys : []}
+              activeChannelKey={bitchatEnabled ? activeGeohash : ''}
               selectedChannelKey={selectedChannel}
               userCoords={location.coords}
-              isTeleported={BITCHAT_ENABLED ? engine.isTeleported : false}
+              isTeleported={bitchatEnabled ? engine.isTeleported : false}
               onSelectGeohash={handleSelectZone}
-              onTuneGeohash={BITCHAT_ENABLED ? handleTuneGeohash : undefined}
+              onTuneGeohash={bitchatEnabled ? handleTuneGeohash : undefined}
               onSelectChannel={handleSelectChannel}
-              onTuneChannel={BITCHAT_ENABLED ? handleTuneAndClose : undefined}
-              onVisibleLiveCountChange={BITCHAT_ENABLED ? setVisibleLiveCount : undefined}
+              onTuneChannel={bitchatEnabled ? handleTuneAndClose : undefined}
+              onVisibleLiveCountChange={bitchatEnabled ? setVisibleLiveCount : undefined}
               onWebglError={handleWebglUnavailable}
             />
           </Suspense>
@@ -1277,7 +1289,7 @@ export function ExpandedRadarModal({
               type="text"
               className="ag-radar-search-input mono"
               placeholder={
-                BITCHAT_ENABLED
+                bitchatEnabled
                   ? '#geohash, planet, city, or #topic…'
                   : 'Search planet, moon, city, or coordinates…'
               }
@@ -1287,7 +1299,7 @@ export function ExpandedRadarModal({
                 if (searchError) setSearchError(null)
               }}
               aria-label={
-                BITCHAT_ENABLED
+                bitchatEnabled
                   ? 'Search geohash, planet, city, or topic'
                   : 'Search planet, moon, city, or coordinates'
               }
@@ -1297,7 +1309,7 @@ export function ExpandedRadarModal({
                 type="submit"
                 className="ag-radar-search-go mono"
                 aria-label={
-                  BITCHAT_ENABLED
+                  bitchatEnabled
                     ? 'Fly to world, location, or topic'
                     : 'Fly to planet, moon, or location'
                 }
@@ -1326,7 +1338,7 @@ export function ExpandedRadarModal({
             <span className="ag-radar-world-name">{focusedBodyDef.name}</span>
           </button>
 
-          {BITCHAT_ENABLED && (
+          {bitchatEnabled && (
             <>
               <button
                 type="button"
@@ -1396,10 +1408,10 @@ export function ExpandedRadarModal({
             className="ag-radar-top-pill ag-radar-list-toggle-pill mono"
             onClick={handleSwitchToList}
             aria-label={
-              BITCHAT_ENABLED ? 'Switch to Hierarchy List View' : 'Switch to Solar System List View'
+              bitchatEnabled ? 'Switch to Hierarchy List View' : 'Switch to Solar System List View'
             }
             title={
-              BITCHAT_ENABLED ? 'Switch to Hierarchy List View' : 'Switch to Solar System List View'
+              bitchatEnabled ? 'Switch to Hierarchy List View' : 'Switch to Solar System List View'
             }
           >
             <ListTree size={13} aria-hidden="true" />
@@ -1427,7 +1439,7 @@ export function ExpandedRadarModal({
       </div>
 
       {/* Smart "Jump to Active" Chip when focused hemisphere is quiet */}
-      {BITCHAT_ENABLED &&
+      {bitchatEnabled &&
         hottestLiveItem !== null &&
         visibleLiveCount === 0 &&
         activePopover === null &&
@@ -1555,7 +1567,7 @@ export function ExpandedRadarModal({
                           aria-hidden="true"
                         />
                         <span>{moon.name}</span>
-                        {BITCHAT_ENABLED && moonPins > 0 && (
+                        {bitchatEnabled && moonPins > 0 && (
                           <span
                             className="ag-radar-solar-pin-badge mono tabular"
                             title={`${moonPins} pinned ${moonPins === 1 ? 'channel' : 'channels'} on ${moon.name}`}
@@ -1611,7 +1623,7 @@ export function ExpandedRadarModal({
                         {moons.length} {moons.length === 1 ? 'moon' : 'moons'}
                       </span>
                     )}
-                    {BITCHAT_ENABLED && totalPlanetPins > 0 && (
+                    {bitchatEnabled && totalPlanetPins > 0 && (
                       <span
                         className="ag-radar-solar-pin-badge tabular"
                         title={`${totalPlanetPins} pinned ${totalPlanetPins === 1 ? 'channel' : 'channels'}`}
@@ -1629,7 +1641,7 @@ export function ExpandedRadarModal({
       )}
 
       {/* Topic Asteroids Quick-Fly Popover */}
-      {BITCHAT_ENABLED && activePopover === 'asteroids' && (
+      {bitchatEnabled && activePopover === 'asteroids' && (
         <div
           className="ag-radar-pulse-popover ag-radar-asteroids-popover"
           role="region"
@@ -1746,7 +1758,7 @@ export function ExpandedRadarModal({
       )}
 
       {/* Restored 2-Tab Live | Pinned Channels Quick-Fly Popover */}
-      {BITCHAT_ENABLED && activePopover === 'pulse' && (
+      {bitchatEnabled && activePopover === 'pulse' && (
         <div
           className="ag-radar-pulse-popover"
           role="region"
@@ -1927,7 +1939,7 @@ export function ExpandedRadarModal({
           <Globe size={17} />
         </button>
 
-        {BITCHAT_ENABLED && (
+        {bitchatEnabled && (
           <button
             type="button"
             className={`ag-radar-fab ${showSubZones ? 'active' : ''}`}
@@ -1943,7 +1955,7 @@ export function ExpandedRadarModal({
           </button>
         )}
 
-        {BITCHAT_ENABLED && onOpenNearby && (
+        {bitchatEnabled && onOpenNearby && (
           <button type="button" className="ag-radar-fab" onClick={onOpenNearby}
             title="Nearby Bluetooth" aria-label="Nearby Bluetooth"><Bluetooth size={17} /></button>
         )}
@@ -1977,7 +1989,7 @@ export function ExpandedRadarModal({
       </div>
 
       {/* Desktop Collapsible "Live Pulse" Floating Dock */}
-      {BITCHAT_ENABLED && (liveMessageCount === 0 && pinnedCount === 0 ? (
+      {bitchatEnabled && (liveMessageCount === 0 && pinnedCount === 0 ? (
         <div className="ag-radar-live-dock-pill is-idle" role="status">
           <span className="ag-led ag-led-ok ag-led-pulse" aria-hidden="true" />
           <span className="ag-radar-live-dock-idle-text">Listening for live chat activity…</span>
@@ -2193,7 +2205,7 @@ export function ExpandedRadarModal({
       ))}
 
       {/* Mobile Slim Horizontal Scrollable Live Strip (<= 867px) */}
-      {BITCHAT_ENABLED && (liveMessageCount > 0 || pinnedChannels.length > 0) && (
+      {bitchatEnabled && (liveMessageCount > 0 || pinnedChannels.length > 0) && (
         <div
           className={`ag-radar-live-strip${liveDockCollapsed ? ' is-collapsed' : ''}${
             hasBottomSnippet ? ' has-snippet' : ''
@@ -2300,7 +2312,7 @@ export function ExpandedRadarModal({
       )}
 
       {/* Compact Bottom Selected-Location / World Card */}
-      {BITCHAT_ENABLED ? (
+      {bitchatEnabled ? (
       <div className="ag-radar-bottom-card">
         <div className="ag-radar-bottom-info">
           <div className="ag-radar-inspect-title">
@@ -2494,12 +2506,10 @@ export function ExpandedRadarModal({
         role="region"
         aria-label={
           effectiveViewMode === 'list'
-            ? BITCHAT_ENABLED
+            ? bitchatEnabled
               ? 'Bitchat Channel Hierarchy'
               : 'Solar System Explorer'
-            : BITCHAT_ENABLED
-              ? 'Bitchat 3D Globe'
-              : '3D Globe'
+            : '3D Globe'
         }
         data-no-swipe="true"
       >
@@ -2521,10 +2531,10 @@ export function ExpandedRadarModal({
         aria-modal="true"
         aria-label={
           effectiveViewMode === 'list'
-            ? BITCHAT_ENABLED
+            ? bitchatEnabled
               ? 'Bitchat Channel Hierarchy'
               : 'Solar System Explorer'
-            : BITCHAT_ENABLED
+            : bitchatEnabled
               ? 'Expanded Geohash Globe Map'
               : '3D Globe Explorer'
         }

@@ -37,6 +37,7 @@ import type { PersistedTranscriptionConfig, TranscriptionModelSpec } from '../ty
 import { DEFAULT_BLOSSOM_SERVERS, normalizeBlossomServerUrl } from './blossom.ts'
 import { DEFAULT_RECORDING_QUALITY, isValidRecordingQuality } from './callRecorder.ts'
 import type { GeoRelayEntry } from './geoRelays.ts'
+import { DEFAULT_BITCHAT_ENABLED } from './featureFlags.ts'
 import { DEFAULT_GEOHASH, normalizeGeohash } from './geohash.ts'
 import { encodeNpubSafe } from './identity.ts'
 import { isGlobalProfileVaultKey, isProfileVaultSwapPending } from './profileVault.ts'
@@ -113,6 +114,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   strictWhitelistMode: false,
   allowUntrustedVoiceMemos: true,
   allowUntrustedLinks: false,
+  bitchatEnabled: DEFAULT_BITCHAT_ENABLED,
 }
 
 function safeGet(key: string): string | null {
@@ -188,6 +190,10 @@ export function loadSettings(): AppSettings {
       typeof parsed.allowUntrustedLinks === 'boolean'
         ? parsed.allowUntrustedLinks
         : DEFAULT_SETTINGS.allowUntrustedLinks,
+    bitchatEnabled:
+      typeof parsed.bitchatEnabled === 'boolean'
+        ? parsed.bitchatEnabled
+        : DEFAULT_SETTINGS.bitchatEnabled,
   }
 }
 

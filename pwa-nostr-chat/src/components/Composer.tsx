@@ -38,7 +38,6 @@ import {
   isVoiceRecordingSupported,
   revokeVoicePreviewUrl,
 } from '../lib/voiceRecorder'
-import { BITCHAT_ENABLED } from '../lib/featureFlags'
 import { formatBitchatChannelLabel } from '../lib/bitchatChannel'
 import { KeyedFifoQueue } from '../lib/sendQueue'
 import { useBackHandler } from '../hooks/useBackNavigation'
@@ -308,7 +307,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // Compute slash-command or @mention autocomplete state
   const autocomplete: AutocompleteMode = useMemo(() => {
-    if (BITCHAT_ENABLED && !isDm && !isServer && draft.startsWith('/') && !draft.includes('\n')) {
+    if (draft.startsWith('/') && !draft.includes('\n')) {
       const firstSpace = draft.indexOf(' ')
       if (firstSpace === -1) {
         const q = draft.slice(1).toLowerCase()
@@ -764,30 +763,8 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }
       if (submitIsServer) {
-        if (outgoingBody.toLowerCase() === '/clear') {
-          engine.servers.clearChannelCache()
-          return Promise.resolve(true)
-        }
-        if (/^\/me\s+/i.test(outgoingBody)) {
-          const action = outgoingBody.replace(/^\/me\s+/i, '').trim()
-          return action
-            ? engine.servers.sendMessage(`* ${engine.identity.nickname} ${action} *`, { onPublishedId })
-            : Promise.resolve(false)
-        }
-        if (/^\/slap\s+/i.test(outgoingBody)) {
-          const target = outgoingBody.replace(/^\/slap\s+/i, '').trim().replace(/^@/, '')
-          return target
-            ? engine.servers.sendMessage(
-                `* 🐟 ${engine.identity.nickname} slaps ${target} around a bit with a large trout *`,
-                { onPublishedId }
-              )
-            : Promise.resolve(false)
-        }
-        if (/^\/hug\s+/i.test(outgoingBody)) {
-          const target = outgoingBody.replace(/^\/hug\s+/i, '').trim().replace(/^@/, '')
-          return target
-            ? engine.servers.sendMessage(`* 🫂 ${engine.identity.nickname} hugs ${target} *`, { onPublishedId })
-            : Promise.resolve(false)
+        if (outgoingBody.startsWith('/')) {
+          return engine.sendInput(outgoingBody, { onPublishedId })
         }
         return engine.servers.sendMessage(outgoingBody, { onPublishedId })
       }
@@ -1217,7 +1194,7 @@ export const Composer: React.FC<ComposerProps> = ({
         ? `Message ${dmThread.peerNickname}…`
         : isServer && activeChannel
           ? `Message #${activeChannel.name}…`
-          : BITCHAT_ENABLED
+          : engine.bitchatEnabled
             ? `Message ${formatBitchatChannelLabel(engine.activeGeohash)}…`
             : 'Message…'
 
@@ -1311,7 +1288,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <span>
                 {isServer && activeServer
                   ? activeServer.name
-                  : BITCHAT_ENABLED
+                  : engine.bitchatEnabled
                     ? formatBitchatChannelLabel(engine.activeGeohash)
                     : 'People'}
               </span>
