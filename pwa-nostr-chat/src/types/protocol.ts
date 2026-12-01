@@ -562,6 +562,8 @@ export interface AgnostrEngine {
       originalText?: string
       translatedToLang?: string
       sourceLang?: string
+      replyToId?: string
+      dmProtocol?: DmProtocol
     }
   ) => Promise<boolean>
   sendReaction: (message: GeoMessage, emoji: string) => Promise<void>

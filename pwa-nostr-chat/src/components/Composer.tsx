@@ -658,7 +658,14 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    if (stagedSnapshot || stagedTorrentSnapshot || !trimmed.startsWith('/')) clearDmReplyOnSubmit()
+    if (
+      stagedSnapshot ||
+      stagedTorrentSnapshot ||
+      !trimmed.startsWith('/') ||
+      /^\/(me|slap|hug)\s+/i.test(trimmed)
+    ) {
+      clearDmReplyOnSubmit()
+    }
     engine.notifyTypingStopped()
 
     if (stagedTorrentSnapshot) {
@@ -767,9 +774,31 @@ export const Composer: React.FC<ComposerProps> = ({
             ? engine.servers.sendMessage(`* ${engine.identity.nickname} ${action} *`, { onPublishedId })
             : Promise.resolve(false)
         }
+        if (/^\/slap\s+/i.test(outgoingBody)) {
+          const target = outgoingBody.replace(/^\/slap\s+/i, '').trim().replace(/^@/, '')
+          return target
+            ? engine.servers.sendMessage(
+                `* 🐟 ${engine.identity.nickname} slaps ${target} around a bit with a large trout *`,
+                { onPublishedId }
+              )
+            : Promise.resolve(false)
+        }
+        if (/^\/hug\s+/i.test(outgoingBody)) {
+          const target = outgoingBody.replace(/^\/hug\s+/i, '').trim().replace(/^@/, '')
+          return target
+            ? engine.servers.sendMessage(`* 🫂 ${engine.identity.nickname} hugs ${target} *`, { onPublishedId })
+            : Promise.resolve(false)
+        }
         return engine.servers.sendMessage(outgoingBody, { onPublishedId })
       }
-      if (submitIsDm && submitDmThread && !outgoingBody.startsWith('/')) {
+      if (submitIsDm && submitDmThread) {
+        if (outgoingBody.startsWith('/')) {
+          return engine.sendInput(outgoingBody, {
+            onPublishedId,
+            dmProtocol: submitDmThread.protocol,
+            replyToId: dmContext?.replyToId,
+          })
+        }
         return engine.sendDirectMessage(
           submitDmThread.peerPubkey,
           outgoingBody,

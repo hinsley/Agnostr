@@ -1,6 +1,9 @@
 import type { PeerInfo, SlashCommandDef, ThemeId, TrustedPeerEntry } from '../types/protocol.ts'
+import { BITCHAT_ENABLED } from './featureFlags.ts'
 import { decodePubkeyInput } from './identity.ts'
 import { formatBitchatChannelLabel, isTopicChannel } from './bitchatChannel.ts'
+
+const BITCHAT_ONLY_COMMAND_NAMES = new Set(['j', 'topic', 'w', 'drop', 'notes'])
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
@@ -49,7 +52,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     name: 'slap',
     aliases: [],
     usage: '/slap @handle',
-    description: 'Slap a peer with a large trout (classic Bitchat/IRC)',
+    description: 'Send a classic trout-slap emote to a peer',
     category: 'chat',
   },
   {
@@ -145,6 +148,12 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
 ]
 
+export function getVisibleSlashCommands(): SlashCommandDef[] {
+  return BITCHAT_ENABLED
+    ? SLASH_COMMANDS
+    : SLASH_COMMANDS.filter((c) => !BITCHAT_ONLY_COMMAND_NAMES.has(c.name))
+}
+
 export interface CommandExecutionContext {
   nickname: string
   activeGeohash: string
@@ -158,7 +167,10 @@ export interface CommandExecutionContext {
   tuneTopicChannel: (slug: string) => boolean
   openDmThread: (pubkey: string, nicknameHint?: string) => void
   sendDirectMessage: (pubkey: string, content: string) => Promise<boolean>
-  sendPublicContent: (content: string) => Promise<boolean>
+  /** Sends a message strictly inside the active conversation (DM, Group, or Channel). */
+  sendChatMessage?: (content: string) => Promise<boolean>
+  /** @deprecated Prefer sendChatMessage so emotes stay scoped to the active view. */
+  sendPublicContent?: (content: string) => Promise<boolean>
   postLocationNote: (content: string) => Promise<boolean>
   refreshLocationNotes: () => void
   toggleBlockPeer: (pubkey: string, label?: string) => void
@@ -270,6 +282,12 @@ export async function executeSlashCommand(
   const spaceIdx = trimmed.indexOf(' ')
   const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase()
   const args = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
+  const sendActiveChat = (text: string): Promise<boolean> =>
+    ctx.sendChatMessage
+      ? ctx.sendChatMessage(text)
+      : ctx.sendPublicContent
+        ? ctx.sendPublicContent(text)
+        : Promise.resolve(false)
 
   switch (cmdName) {
     case 'nick':
@@ -287,6 +305,10 @@ export async function executeSlashCommand(
     case 'j':
     case 'join':
     case 'geo': {
+      if (!BITCHAT_ENABLED) {
+        ctx.addSystemMessage('Channel tuning commands are currently disabled.')
+        return true
+      }
       if (!args) {
         ctx.addSystemMessage('Usage: /j <geohash | city | topic:name> (e.g. /j dr5r, /j tokyo, /j bitcoin)')
         return true
@@ -301,6 +323,10 @@ export async function executeSlashCommand(
     case 'topic':
     case 't':
     case 'chan': {
+      if (!BITCHAT_ENABLED) {
+        ctx.addSystemMessage('Topic channels are currently disabled.')
+        return true
+      }
       if (!args) {
         ctx.addSystemMessage('Usage: /topic <name> — join a global topic Bitchat channel (e.g. /topic bitcoin)')
         return true
@@ -316,6 +342,10 @@ export async function executeSlashCommand(
 
     case 'w':
     case 'who': {
+      if (!BITCHAT_ENABLED) {
+        ctx.addSystemMessage('Channel peer listing is currently disabled.')
+        return true
+      }
       const channelLabel = formatBitchatChannelLabel(ctx.activeGeohash)
       const online = ctx.peers.filter((p) => p.isOnline && !p.isBlocked)
       if (online.length === 0) {
@@ -340,7 +370,9 @@ export async function executeSlashCommand(
       const peer = resolvePeer(targetToken, ctx.peers)
       if (!peer) {
         ctx.addSystemMessage(
-          `Peer "${targetToken}" not found in ${formatBitchatChannelLabel(ctx.activeGeohash)} (or pass a full npub/hex).`
+          BITCHAT_ENABLED
+            ? `Peer "${targetToken}" not found in ${formatBitchatChannelLabel(ctx.activeGeohash)} (or pass a full npub/hex).`
+            : `Peer "${targetToken}" not found — pass a full npub or 64-char hex pubkey.`
         )
         return true
       }
@@ -356,8 +388,7 @@ export async function executeSlashCommand(
         ctx.addSystemMessage('Usage: /me <action>')
         return true
       }
-      await ctx.sendPublicContent(`* ${ctx.nickname} ${args} *`)
-      return true
+      return await sendActiveChat(`* ${ctx.nickname} ${args} *`)
     }
 
     case 'slap': {
@@ -366,8 +397,7 @@ export async function executeSlashCommand(
         return true
       }
       const target = args.replace(/^@/, '')
-      await ctx.sendPublicContent(`* 🐟 ${ctx.nickname} slaps ${target} around a bit with a large trout *`)
-      return true
+      return await sendActiveChat(`* 🐟 ${ctx.nickname} slaps ${target} around a bit with a large trout *`)
     }
 
     case 'hug': {
@@ -376,11 +406,14 @@ export async function executeSlashCommand(
         return true
       }
       const target = args.replace(/^@/, '')
-      await ctx.sendPublicContent(`* 🫂 ${ctx.nickname} hugs ${target} *`)
-      return true
+      return await sendActiveChat(`* 🫂 ${ctx.nickname} hugs ${target} *`)
     }
 
     case 'drop': {
+      if (!BITCHAT_ENABLED) {
+        ctx.addSystemMessage('Location dead-drop notes are currently disabled.')
+        return true
+      }
       if (isTopicChannel(ctx.activeGeohash)) {
         ctx.addSystemMessage(
           '24h dead-drop notes (/drop) are only available in geohash channels. Switch to a geohash channel first.'
@@ -399,6 +432,10 @@ export async function executeSlashCommand(
     }
 
     case 'notes': {
+      if (!BITCHAT_ENABLED) {
+        ctx.addSystemMessage('Location dead-drop notes are currently disabled.')
+        return true
+      }
       if (isTopicChannel(ctx.activeGeohash)) {
         ctx.addSystemMessage(
           '24h dead-drop notes (/notes) are only available in geohash channels. Switch to a geohash channel first.'
@@ -585,7 +622,7 @@ export async function executeSlashCommand(
 
     case 'help':
     case '?': {
-      const lines = SLASH_COMMANDS.map((c) => `${c.usage} — ${c.description}`)
+      const lines = getVisibleSlashCommands().map((c) => `${c.usage} — ${c.description}`)
       ctx.addSystemMessage(`Commands:\n${lines.join('\n')}`)
       return true
     }

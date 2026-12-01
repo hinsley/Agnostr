@@ -97,7 +97,7 @@ import {
   verifyEventCached,
   type ParsedReaction,
 } from '../lib/bitchatProtocol.ts'
-import { executeSlashCommand, SLASH_COMMANDS } from '../lib/commands.ts'
+import { executeSlashCommand, getVisibleSlashCommands } from '../lib/commands.ts'
 import { isAutoAnonNickname } from '../lib/deviceSync.ts'
 import {
   buildGeohashCell,
@@ -7425,11 +7425,15 @@ export function useAgnostrEngine(): AgnostrEngine {
   // Unified composer submit (commands, DMs, public messages)
   const addSystemMessage = useCallback(
     (text: string) => {
+      if (!BITCHAT_ENABLED || activeViewRef.current.type !== 'channel') {
+        pushToast('info', 'Command', text)
+        return
+      }
       const gh = activeGeohashRef.current
       const msg = createSystemMessage(gh, text)
       updateChannelMessages(gh, (prev) => [...prev, msg], { persist: false })
     },
-    [updateChannelMessages]
+    [updateChannelMessages, pushToast]
   )
 
   const sendInput = useCallback(
@@ -7440,10 +7444,41 @@ export function useAgnostrEngine(): AgnostrEngine {
         originalText?: string
         translatedToLang?: string
         sourceLang?: string
+        replyToId?: string
+        dmProtocol?: DmProtocol
       }
     ): Promise<boolean> => {
       const trimmed = rawText.trim()
       if (!trimmed) return false
+
+      const handlePublishedId = (id: string) => {
+        options?.onPublishedId?.(id)
+        if (options?.originalText && options.translatedToLang) {
+          translatorEngine.recordOutgoingOriginal(
+            id,
+            options.originalText,
+            trimmed,
+            options.translatedToLang,
+            options.sourceLang
+          )
+        }
+      }
+
+      const sendChatMessage = async (text: string): Promise<boolean> => {
+        if (activeView.type === 'dm') {
+          return await sendDirectMessage(
+            activeView.peerPubkey,
+            text,
+            options?.dmProtocol ?? activeDmThread?.protocol,
+            handlePublishedId,
+            options?.replyToId
+          )
+        }
+        if (activeView.type === 'server') {
+          return await serversEngine.sendMessage(text, { onPublishedId: handlePublishedId })
+        }
+        return await sendPublicContent(text, null, handlePublishedId)
+      }
 
       if (trimmed.startsWith('/')) {
         return await executeSlashCommand(trimmed, {
@@ -7459,7 +7494,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           tuneTopicChannel,
           openDmThread,
           sendDirectMessage,
-          sendPublicContent: (text) => sendPublicContent(text, null, options?.onPublishedId),
+          sendChatMessage,
           postLocationNote,
           refreshLocationNotes,
           toggleBlockPeer,
@@ -7473,21 +7508,14 @@ export function useAgnostrEngine(): AgnostrEngine {
         })
       }
 
-      const handlePublishedId = (id: string) => {
-        options?.onPublishedId?.(id)
-        if (options?.originalText && options.translatedToLang) {
-          translatorEngine.recordOutgoingOriginal(
-            id,
-            options.originalText,
-            trimmed,
-            options.translatedToLang,
-            options.sourceLang
-          )
-        }
-      }
-
       if (activeView.type === 'dm') {
-        return await sendDirectMessage(activeView.peerPubkey, trimmed, undefined, handlePublishedId)
+        return await sendDirectMessage(
+          activeView.peerPubkey,
+          trimmed,
+          options?.dmProtocol ?? activeDmThread?.protocol,
+          handlePublishedId,
+          options?.replyToId
+        )
       }
 
       if (activeView.type === 'server') {
@@ -7521,6 +7549,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       rotateIdentity,
       addSystemMessage,
       activeView,
+      activeDmThread?.protocol,
       serversEngine,
       translatorEngine,
     ]
@@ -7788,7 +7817,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     aggregate: aggregateEngine,
     notifications: notificationsEngine,
 
-    commands: SLASH_COMMANDS,
+    commands: getVisibleSlashCommands(),
     exportTranscript,
     toasts,
     pushToast,
