@@ -1,4 +1,4 @@
-import { formatBitchatChannelHash, parseBitchatChannelHash } from './bitchatChannel.ts'
+import { formatBitchatChannelHash, makeCelestialChannelKey, parseBitchatChannelHash, parseCelestialChannelKey } from './bitchatChannel.ts'
 import { decodePubkeyInput, encodeNpubSafe } from './identity.ts'
 
 export type ParsedAppRoute =
@@ -6,7 +6,7 @@ export type ParsedAppRoute =
   | { kind: 'group'; serverId: string; channelId?: string }
   | { kind: 'people' }
   | { kind: 'groups' }
-  | { kind: 'globe' }
+  | { kind: 'globe'; geoKey?: string }
   | { kind: 'mesh' }
   | { kind: 'bitchat'; channelKey: string }
   | { kind: 'agora' }
@@ -103,6 +103,13 @@ export function parseAppRouteHash(
       break
   }
 
+  if (lower.startsWith('globe/')) {
+    const decoded = safeDecodeSegment(trimmed.slice(6).replace(/\/+$/, ''))
+    const geo = parseCelestialChannelKey(decoded)
+    const geoKey = geo && makeCelestialChannelKey(geo.bodyId, geo.geohash)
+    return geoKey ? { kind: 'globe', geoKey } : null
+  }
+
   if (lower.startsWith('dm/')) {
     const rest = trimmed.slice(3).replace(/\/+$/, '')
     if (!rest || rest.includes('/')) return null
@@ -127,9 +134,11 @@ export function parseAppRouteHash(
     return { kind: 'group', serverId }
   }
 
-  if (bitchatEnabled) {
-    const channelKey = parseBitchatChannelHash(rawHash)
-    if (channelKey) return { kind: 'bitchat', channelKey }
+  const channelKey = parseBitchatChannelHash(rawHash)
+  if (channelKey) {
+    if (bitchatEnabled) return { kind: 'bitchat', channelKey }
+    // A geographic link is useful without chat. Topics remain chat-only.
+    if (parseCelestialChannelKey(channelKey)) return { kind: 'globe', geoKey: channelKey }
   }
 
   return null
@@ -148,7 +157,7 @@ export function formatAppRouteHash(route: AppRouteTarget): string {
     case 'groups':
       return '#groups'
     case 'globe':
-      return '#globe'
+      return route.geoKey ? `#globe/${route.geoKey}` : '#globe'
     case 'mesh':
       return '#globe/mesh'
     case 'agora':

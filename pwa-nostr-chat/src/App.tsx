@@ -261,6 +261,10 @@ export function App() {
     if (bitchatEnabled && isNativeAppBuild && initialRoute?.kind === 'mesh') return 'mesh'
     return 'globe'
   })
+  // Globe focus is navigation only; it must never tune the messaging engine.
+  const [globeFocusKey, setGlobeFocusKey] = useState<string | undefined>(() =>
+    initialRoute?.kind === 'globe' ? initialRoute.geoKey : undefined,
+  )
   const isBitchatWorkspace = workspace === 'chat' && listTab === 'bitchat'
   const isBitchatGlobe = isBitchatWorkspace && (!bitchatEnabled || bitchatView === 'globe')
   const isBitchatRoom = bitchatEnabled && isBitchatWorkspace && bitchatView === 'room'
@@ -937,7 +941,7 @@ export function App() {
       if (isBitchatRoom) {
         return formatAppRouteHash({ kind: 'bitchat', channelKey: engine.activeGeohash })
       }
-      return formatAppRouteHash({ kind: 'globe' })
+      return formatAppRouteHash({ kind: 'globe', geoKey: globeFocusKey })
     }
 
     if (isMobileViewport && mobileScreen === 'list') {
@@ -964,6 +968,7 @@ export function App() {
     isBitchatWorkspace,
     isBitchatMesh,
     isBitchatRoom,
+    globeFocusKey,
     engine.activeGeohash,
     isMobileViewport,
     mobileScreen,
@@ -2161,6 +2166,7 @@ export function App() {
       const targetKey = resolved?.key ?? channelInput
       const ok = engine.tuneBitchatChannel(targetKey)
       if (ok) {
+        setGlobeFocusKey(undefined)
         lastBitchatChannelRef.current = targetKey
         bitchatAudio.play('tune')
         setWorkspace('chat')
@@ -2634,6 +2640,7 @@ export function App() {
           handleOpenAggregate()
           return
         case 'globe':
+          setGlobeFocusKey(route.geoKey)
           setRadarExpanded(false)
           setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
           setMobileUserListOpen(false)
@@ -2650,6 +2657,7 @@ export function App() {
           setMobileScreen('chat')
           return
         case 'mesh': {
+          setGlobeFocusKey(undefined)
           const canOpenMesh = bitchatEnabled && isNativeAppBuild
           setRadarExpanded(false)
           setSettingsState((prev) => (prev.open ? { ...prev, open: false } : prev))
@@ -3404,6 +3412,7 @@ export function App() {
                 embedded={true}
                 inShell={isMobileViewport}
                 bitchatEnabled={bitchatEnabled}
+                focusGeoKey={globeFocusKey}
                 engine={engine}
                 onClose={() => {
                   if (bitchatEnabled) setBitchatView('room')

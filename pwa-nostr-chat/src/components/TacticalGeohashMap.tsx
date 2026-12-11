@@ -88,6 +88,7 @@ export interface TacticalGeohashMapProps {
   extraTopicKeys?: string[]
   activeChannelKey?: string
   selectedChannelKey?: string | null
+  focusGeoKey?: string
   focusedBodyId?: GeohashableBodyId
   onFocusBodyChange?: (bodyId: GeohashableBodyId) => void
   userCoords: GeoCoords | null
@@ -2095,6 +2096,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       extraTopicKeys,
       activeChannelKey,
       selectedChannelKey,
+      focusGeoKey,
       focusedBodyId,
       onFocusBodyChange,
       userCoords,
@@ -2240,13 +2242,17 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     }, [])
 
     // Initial wide camera framing in expanded mode so the focused world, push-pins, & orbiting bodies are immediately visible
-    const initialCamCenter = safeActiveGeohash
-      ? decodeCenter(safeActiveGeohash)
+    const initialFocus = parseCelestialChannelKey(focusGeoKey)
+    const initialGeo = initialFocus?.bodyId === activeBodyId ? initialFocus.geohash : safeActiveGeohash
+    const initialCamCenter = initialGeo
+      ? decodeCenter(initialGeo)
       : { lat: 14, lon: 0 }
     const initialCamZoom = clamp(
       mode === 'compact'
         ? Math.max(2, getZoomForPrecision(Math.max(1, safeActiveGeohash.length)) - 1)
-        : Math.min(getZoomForPrecision(Math.max(1, safeActiveGeohash.length)), 2.15),
+        : initialFocus
+          ? getZoomForPrecision(initialFocus.geohash.length)
+          : Math.min(getZoomForPrecision(Math.max(1, safeActiveGeohash.length)), 2.15),
       MIN_VIRTUAL_ZOOM,
       MAX_VIRTUAL_ZOOM,
     )
@@ -4250,18 +4256,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
           sr.hoveredBodyId = null
           canvas.style.cursor = ''
-          if (!bitchatEnabledRef.current) {
-            if (sr.hoveredGeohash !== null) {
-              sr.hoveredGeohash = null
-              updateHoverMesh(null)
-            }
-            setHoverHud({
-              geohash: getBodyDef(activeBodyIdRef.current).name,
-              coords: formatCoords({ lat: hit.lat, lon: hit.lon }),
-              noHash: true,
-            })
-            return
-          }
           const p =
             precisionModeRef.current === 'auto'
               ? getRecommendedPrecisionForZoom(cam.zoom)
@@ -5520,10 +5514,15 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     useEffect(() => {
       if (prevActiveKeyRef.current === effectiveActiveKey) return
       prevActiveKeyRef.current = effectiveActiveKey
-      if (!effectiveActiveKey || isTopicChannel(effectiveActiveKey)) return
+      if (focusGeoKey || !effectiveActiveKey || isTopicChannel(effectiveActiveKey)) return
       if (!parseCelestialChannelKey(effectiveActiveKey)) return
       flyToCellInternal(effectiveActiveKey, { animate: true })
-    }, [effectiveActiveKey, flyToCellInternal])
+    }, [effectiveActiveKey, flyToCellInternal, focusGeoKey])
+
+    useEffect(() => {
+      const focus = parseCelestialChannelKey(focusGeoKey)
+      if (focus) focusBodyInternal(focus.bodyId, { geohash: focus.geohash, animate: false })
+    }, [focusGeoKey, focusBodyInternal])
 
     // -----------------------------------------------------------------------
     // 4. Emit Effective Precision Whenever precisionMode Changes
@@ -5546,8 +5545,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
-      if (!bitchatEnabled) return
-
       const cam = cameraStateRef.current
       if (cam.zoom < -1.8) return
       const dist = zoomToDistance(cam.zoom)
@@ -5612,7 +5609,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       lines.position.set(anchor[0], anchor[1], anchor[2])
       lines.renderOrder = 5
       group.add(lines)
-    }, [bitchatEnabled, viewportTick, precisionMode, activeGeohashOnBody, selectedGeohashOnBody, activeBodyId, mode, theme])
+    }, [viewportTick, precisionMode, activeGeohashOnBody, selectedGeohashOnBody, activeBodyId, mode, theme])
 
     // -----------------------------------------------------------------------
     // 6. Render Optional 32× Child Sub-Zones Curved on the Sphere (Float64 RTC)
@@ -5749,16 +5746,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.remove(ch)
         disposeObject3D(ch)
       }
-      if (!bitchatEnabled) {
-        sr.hoveredGeohash = null
-        while (sr.hoverGroup.children.length > 0) {
-          const ch = sr.hoverGroup.children[0]
-          sr.hoverGroup.remove(ch)
-          disposeObject3D(ch)
-        }
-        return
-      }
-
       const pal = readCanvasPalette(hostRef.current, theme)
 
       const addFocusCell = (gh: string, hexColor: string, fillOpacity: number) => {
@@ -5799,12 +5786,12 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         group.add(lines)
       }
 
-      if (activeGeohashOnBody && !isTopicChannel(effectiveActiveKey)) {
+      if (bitchatEnabled && activeGeohashOnBody && !isTopicChannel(effectiveActiveKey)) {
         addFocusCell(activeGeohashOnBody, pal.accent, 0.16)
       }
       if (
         selectedGeohashOnBody &&
-        selectedGeohashOnBody !== activeGeohashOnBody &&
+        (!bitchatEnabled || selectedGeohashOnBody !== activeGeohashOnBody) &&
         !(effectiveSelectedKey && isTopicChannel(effectiveSelectedKey))
       ) {
         addFocusCell(selectedGeohashOnBody, pal.accentSecondary, 0.15)
@@ -6242,7 +6229,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         ? makeCelestialChannelKey(activeBodyId, activeGeohashOnBody) ?? activeGeohashOnBody
         : ''
     const selectedPillLabel =
-      bitchatEnabled && selectedGeohashOnBody
+      selectedGeohashOnBody
         ? makeCelestialChannelKey(activeBodyId, selectedGeohashOnBody) ?? selectedGeohashOnBody
         : ''
 
@@ -6252,13 +6239,14 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         className={`ag-radar-map-host ag-radar-map-${mode} ${className}`}
         data-map-theme={theme}
         data-focused-body={activeBodyId}
+        data-selected-geohash={selectedPillLabel || undefined}
         data-constellations={showConstellations ? 'on' : 'off'}
       >
         {/* Three.js WebGL 3D Interactive Solar System + Focused Globe Canvas */}
         <div
           ref={canvasWrapRef}
           className="ag-globe-canvas-wrap"
-          aria-label={`Interactive 3D Solar System globe focused on ${focusedBodyDef.name}${activePillLabel ? ` (#${activePillLabel})` : ''}`}
+          aria-label={`Interactive 3D Solar System globe focused on ${focusedBodyDef.name}${selectedPillLabel || activePillLabel ? ` (#${selectedPillLabel || activePillLabel})` : ''}`}
         />
 
         {/* Graceful Fallback if WebGL Cannot Initialize */}

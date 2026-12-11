@@ -112,6 +112,8 @@ export interface ExpandedRadarModalProps {
   open: boolean
   engine: AgnostrEngine
   bitchatEnabled?: boolean
+  /** Geographic focus from a globe URL, independent of a joined room. */
+  focusGeoKey?: string
   onClose: () => void
   onTuneChannel: (geohash: string) => void
   onOpenNearby?: () => void
@@ -246,6 +248,7 @@ export function ExpandedRadarModal({
   open,
   engine,
   bitchatEnabled: bitchatEnabledProp,
+  focusGeoKey,
   onClose,
   onTuneChannel,
   onOpenNearby,
@@ -267,7 +270,8 @@ export function ExpandedRadarModal({
   const mapRef = useRef<TacticalGeohashMapHandle | null>(null)
 
   const activeParsed = useMemo(() => parseCelestialChannelKey(activeGeohash), [activeGeohash])
-  const initialBodyId: GeohashableBodyId = activeParsed?.bodyId ?? 'earth'
+  const focusParsed = useMemo(() => parseCelestialChannelKey(focusGeoKey), [focusGeoKey])
+  const initialBodyId: GeohashableBodyId = focusParsed?.bodyId ?? activeParsed?.bodyId ?? 'earth'
 
   const safeActiveEarthGeo =
     activeParsed?.bodyId === 'earth'
@@ -275,9 +279,11 @@ export function ExpandedRadarModal({
       : location.localGeohashes[4] || '9q8y'
 
   const initialChannelKey =
-    activeGeohash && (isTopicChannel(activeGeohash) || activeParsed !== null)
-      ? activeGeohash
-      : safeActiveEarthGeo
+    focusParsed && focusGeoKey
+      ? focusGeoKey
+      : activeGeohash && (isTopicChannel(activeGeohash) || activeParsed !== null)
+        ? activeGeohash
+        : safeActiveEarthGeo
 
   const celestialPulseRooms = useMemo(
     () => pulseRooms.filter((r) => parseCelestialChannelKey(r.geohash) !== null),
@@ -320,7 +326,7 @@ export function ExpandedRadarModal({
 
   const [webglAvailable, setWebglAvailable] = useState<boolean>(() => detectWebglSupport())
   const [preferredViewMode, setPreferredViewMode] = useState<'globe' | 'list'>(() =>
-    readPreferredViewMode(),
+    focusParsed ? 'globe' : readPreferredViewMode(),
   )
   const effectiveViewMode: 'globe' | 'list' = webglAvailable ? preferredViewMode : 'list'
 
@@ -392,6 +398,11 @@ export function ExpandedRadarModal({
     setSearchError(null)
     setTopicJumpError(null)
   }, [open, initialBodyId, initialChannelKey])
+
+  // A deep link should show the map even if the last saved mode was the list.
+  useEffect(() => {
+    if (open && focusGeoKey) setPreferredViewMode('globe')
+  }, [open, focusGeoKey])
 
   // Live ON -> OFF cleanup: dismiss Bitchat popovers and sub-zone overlays immediately
   useEffect(() => {
@@ -950,7 +961,7 @@ export function ExpandedRadarModal({
     }
 
     // 2. Direct celestial geohash match (`#mars:s000`, `europa:9q8y`)
-    if (bitchatEnabled && raw.includes(':')) {
+    if (raw.includes(':')) {
       const parsedCelestial = parseCelestialChannelKey(raw.replace(/^#/, ''))
       if (parsedCelestial) {
         const key = makeCelestialChannelKey(parsedCelestial.bodyId, parsedCelestial.geohash)
@@ -984,7 +995,7 @@ export function ExpandedRadarModal({
       setSearchError(
         bitchatEnabled
           ? 'Enter a #geohash, planet, city, or #topic'
-          : 'Enter a planet, moon, city, or coordinates',
+          : 'Enter a #geohash, planet, moon, city, or coordinates',
       )
       return
     }
@@ -1226,16 +1237,23 @@ export function ExpandedRadarModal({
 
   const stageContent =
     effectiveViewMode === 'list' ? (
-      <BitchatHierarchyFallback
-        engine={engine}
-        bitchatEnabled={bitchatEnabled}
-        onTuneChannel={onTuneChannel}
-        onClose={onClose}
-        onPlaySound={onPlaySound}
-        embedded={embedded}
-        webglAvailable={webglAvailable}
-        onSwitchToGlobe={webglAvailable ? handleSwitchToGlobe : undefined}
-      />
+      <>
+        {focusGeoKey && focusParsed && (
+          <p className="ag-radar-inspect-hash mono" role="status">
+            #{focusGeoKey} · {getBodyDef(focusParsed.bodyId).name} · {formatCoords(decodeCenter(focusParsed.geohash))}
+          </p>
+        )}
+        <BitchatHierarchyFallback
+          engine={engine}
+          bitchatEnabled={bitchatEnabled}
+          onTuneChannel={onTuneChannel}
+          onClose={onClose}
+          onPlaySound={onPlaySound}
+          embedded={embedded}
+          webglAvailable={webglAvailable}
+          onSwitchToGlobe={webglAvailable ? handleSwitchToGlobe : undefined}
+        />
+      </>
     ) : (
       <>
         {/* Full-bleed 3D Solar System, Planets, Moons & Topic Asteroids Globe (lazy-loaded) */}
@@ -1256,8 +1274,9 @@ export function ExpandedRadarModal({
               focusedBodyId={focusedBodyId}
               onFocusBodyChange={handleGlobeFocusBodyChange}
               activeGeohash={bitchatEnabled ? activeRawGeoForFocusedBody : safeActiveEarthGeo}
+              focusGeoKey={focusGeoKey}
               selectedGeohash={inspectedRawHash}
-              precisionMode={bitchatEnabled ? precisionMode : 'auto'}
+              precisionMode={precisionMode}
               showSubZones={bitchatEnabled ? showSubZones : false}
               showPulse={bitchatEnabled}
               showBubbles={bitchatEnabled ? showBubbles : false}
@@ -1291,7 +1310,7 @@ export function ExpandedRadarModal({
               placeholder={
                 bitchatEnabled
                   ? '#geohash, planet, city, or #topic…'
-                  : 'Search planet, moon, city, or coordinates…'
+                  : '#geohash, planet, moon, city, or coordinates…'
               }
               value={searchDraft}
               onChange={(e) => {
@@ -1301,7 +1320,7 @@ export function ExpandedRadarModal({
               aria-label={
                 bitchatEnabled
                   ? 'Search geohash, planet, city, or topic'
-                  : 'Search planet, moon, city, or coordinates'
+                  : 'Search geohash, planet, moon, city, or coordinates'
               }
             />
             {searchDraft && (
@@ -2466,7 +2485,7 @@ export function ExpandedRadarModal({
                   style={{ backgroundColor: selectedBodyDef.palette.primary }}
                   aria-hidden="true"
                 />
-                <span className="ag-radar-inspect-hash">{selectedNonEarthMeta.bodyName}</span>
+                <span className="ag-radar-inspect-hash mono">#{selectedNonEarthMeta.bodyId}:{selectedNonEarthMeta.geohash}</span>
                 <span className="ag-radar-inspect-city truncate">
                   {selectedNonEarthMeta.landmark
                     ? `${selectedNonEarthMeta.landmark} · ${formatCoords(selectedNonEarthMeta.center)}`
@@ -2476,9 +2495,7 @@ export function ExpandedRadarModal({
             ) : (
               <>
                 <MapPin size={14} className="ag-radar-hud-accent" aria-hidden="true" />
-                <span className="ag-radar-inspect-hash">
-                  {inspectedEarthCell.nearestCity ?? 'Earth'}
-                </span>
+                <span className="ag-radar-inspect-hash mono">#{inspectedEarthCell.geohash}</span>
                 <span className="ag-radar-inspect-city mono truncate">
                   {formatCoords(inspectedEarthCell.center)}
                 </span>
