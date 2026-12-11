@@ -126,7 +126,7 @@ impl HostConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
             #[cfg(unix)]
@@ -137,20 +137,15 @@ impl HostConfig {
         }
 
         let serialized = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        let tmp_path = path.with_extension("toml.tmp");
-        fs::write(&tmp_path, serialized)
-            .with_context(|| format!("Failed to write temp config {}", tmp_path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).with_context(
-                || format!("Failed to set 0600 permissions on {}", tmp_path.display()),
-            )?;
-        }
-
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("Failed to commit config to {}", path.display()))?;
+        // A unique temp file starts private on Unix and is replaced atomically.
+        // Never write the host's key to a predictable, initially public temp path.
+        use std::io::Write;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("Failed to create temp config in {}", parent.display()))?;
+        tmp.write_all(serialized.as_bytes()).context("Failed to write temp config")?;
+        tmp.as_file().sync_all().context("Failed to sync temp config")?;
+        tmp.persist(path).with_context(|| format!("Failed to commit config to {}", path.display()))?;
         Ok(())
     }
 

@@ -15,6 +15,8 @@ Native Rust host daemon for **Agnostr Aggregate** — decentralized, end-to-end 
 
 ### 1. Build or Install
 
+Source builds require Rust 1.92 or newer.
+
 On Ubuntu and Xubuntu, install the system dependencies before a source install
 or update (prebuilt releases do not need the compiler or development headers):
 
@@ -53,10 +55,13 @@ Optionally pass `--pair-token <32-hex>` from the **Aggregate -> Set Up This Comp
 ### 3. Run or Install as a Background Login Service
 
 ```bash
-# Run in foreground
+# Run without a tray (e.g. on a headless system)
 aggregate-host run
 
-# Or install OS background login service (macOS Aggregate Host.app LaunchAgent / systemd --user / Windows Startup hidden launcher)
+# Run with a tray for this desktop session, without installing a login service
+aggregate-host run --tray
+
+# Or start automatically at login with a system tray icon
 aggregate-host install-service
 
 # Trigger macOS Screen Recording & Accessibility prompts for ~/Applications/Aggregate Host.app
@@ -77,6 +82,25 @@ aggregate-host update
 # Remove background service (and ~/Applications/Aggregate Host.app on macOS)
 aggregate-host uninstall-service
 ```
+
+## Desktop Tray
+
+Aggregate Host is a separate process. After installing its login service,
+you can quit Agnostr or its browser without interrupting hosting. Click the
+monitor icon in the macOS menu bar, Windows notification area (including the
+overflow menu), or Linux system tray. From there you can check for an active
+remote session, change the device name or signaling relays, disconnect a
+session, or reopen the Aggregate dashboard. Applying settings reconnects the
+host and ends any active session; the existing owner and host keys are kept.
+The tray does not open a network control endpoint.
+
+If you already installed an older host, upgrade the **native host binary**
+and run `aggregate-host install-service` and `aggregate-host restart-service`
+to refresh its login launcher. Do not run another foreground host alongside
+the installed service. On Linux the tray uses the desktop's StatusNotifierItem
+support (GNOME may require an AppIndicator extension); local dialogs use
+`zenity` or `kdialog`. If no tray is available, hosting still works without
+one.
 
 ## Automatic Remote Updates
 

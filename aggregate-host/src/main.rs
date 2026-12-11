@@ -5,6 +5,7 @@ mod input;
 mod nostr_signal;
 mod rtc;
 mod service;
+mod tray;
 mod updater;
 mod virtual_display;
 
@@ -179,7 +180,11 @@ enum Commands {
     },
 
     /// Run the Aggregate P2P remote desktop host daemon in the foreground
-    Run,
+    Run {
+        /// Show the native system tray while the daemon runs
+        #[arg(long)]
+        tray: bool,
+    },
 
     /// Install and start aggregate-host as a background OS login service
     InstallService,
@@ -348,7 +353,11 @@ async fn terminate_active_session_locally(
     publish_presence(pool, cfg, false, virtual_displays);
 }
 
-async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
+async fn run_daemon(
+    cfg: HostConfig,
+    cfg_path: &std::path::Path,
+    mut controls: Option<&mut tokio::sync::mpsc::Receiver<tray::LocalControl>>,
+) -> Result<Option<Box<HostConfig>>> {
     let _ = service::consume_local_disconnect_request(cfg_path);
     service::write_daemon_status(cfg_path, false);
     let conversation_key = nip44_conversation_key(&cfg.host_secret_key, &cfg.owner_pubkey)?;
@@ -361,7 +370,7 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
         "Starting Agnostr Aggregate host daemon"
     );
 
-    let (pool, mut inbound_rx) = NostrSignalPool::start(
+    let (pool, mut inbound_rx, mut relay_workers) = NostrSignalPool::start(
         cfg.relays.clone(),
         cfg.host_secret_key.clone(),
         cfg.host_pubkey.clone(),
@@ -393,8 +402,29 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
     let mut active_session: Option<ActiveRtcSession> = None;
     let mut guest_invites = GuestInviteStore::default();
 
+    let mut replacement = None;
     loop {
         tokio::select! {
+            action = async {
+                match controls.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match action {
+                    Some(tray::LocalControl::Disconnect) => {
+                        terminate_active_session_locally(
+                            &mut active_session, &pool, &cfg, cfg_path, &virtual_displays,
+                            "host-local-disconnect",
+                        ).await;
+                    }
+                    Some(tray::LocalControl::Reload(next)) => {
+                        replacement = Some(next);
+                        break;
+                    }
+                    None => controls = None, // Failed UI must never stop hosting.
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 info!("Received shutdown signal, closing Aggregate host");
                 break;
@@ -976,7 +1006,9 @@ async fn run_daemon(cfg: HostConfig, cfg_path: &std::path::Path) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove_all();
-    Ok(())
+    // Ensure the previous relay subscriptions cannot survive a settings reload.
+    relay_workers.shutdown().await;
+    Ok(replacement)
 }
 
 #[tokio::main]
@@ -992,7 +1024,7 @@ async fn main() -> Result<()> {
         None => default_config_path()?,
     };
 
-    match cli.command.unwrap_or(Commands::Run) {
+    match cli.command.unwrap_or(Commands::Run { tray: false }) {
         Commands::Setup {
             owner,
             name,
@@ -1018,9 +1050,13 @@ async fn main() -> Result<()> {
             service::print_os_permission_hint();
             Ok(())
         }
-        Commands::Run => {
+        Commands::Run { tray: show_tray } => {
             let cfg = HostConfig::load(&cfg_path)?;
-            run_daemon(cfg, &cfg_path).await
+            if show_tray {
+                tray::run(cfg, cfg_path).await
+            } else {
+                run_daemon(cfg, &cfg_path, None).await.map(|_| ())
+            }
         }
         Commands::InstallService => {
             let _ = HostConfig::load(&cfg_path)?;

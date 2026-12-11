@@ -282,10 +282,13 @@ fn is_pid_alive(_pid: u32) -> bool {
 }
 
 #[allow(dead_code)]
+pub fn read_daemon_status(config_path: &Path) -> Option<DaemonPermissionStatus> {
+    let raw = std::fs::read_to_string(daemon_status_path(config_path)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 pub fn read_live_daemon_permission_status(config_path: &Path) -> Option<DaemonPermissionStatus> {
-    let path = daemon_status_path(config_path);
-    let raw = std::fs::read_to_string(path).ok()?;
-    let status: DaemonPermissionStatus = serde_json::from_str(&raw).ok()?;
+    let status = read_daemon_status(config_path)?;
     if is_pid_alive(status.pid) {
         Some(status)
     } else {
@@ -1301,6 +1304,7 @@ fn build_macos_launch_agent_plist(exe: &str, cfg: &str, log: &str) -> String {
   <array>
     <string>{exe}</string>
     <string>run</string>
+    <string>--tray</string>
     <string>--config</string>
     <string>{cfg}</string>
   </array>
@@ -1467,6 +1471,24 @@ fn linux_unit_path() -> Result<PathBuf> {
     Ok(cfg_dir.join("systemd").join("user").join(LINUX_UNIT))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_user_unit(exe: &str, cfg: &str) -> String {
+    format!(
+        r#"[Unit]
+Description=Agnostr Aggregate P2P Remote Desktop Host
+After=graphical-session.target network-online.target
+
+[Service]
+ExecStart="{exe}" run --tray --config "{cfg}"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"#,
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub fn install_service(config_path: &Path) -> Result<String> {
     let exe = current_exe_path()?;
@@ -1475,23 +1497,7 @@ pub fn install_service(config_path: &Path) -> Result<String> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let unit = format!(
-        r#"[Unit]
-Description=Agnostr Aggregate P2P Remote Desktop Host
-After=graphical-session.target network-online.target
-
-[Service]
-ExecStart="{exe}" run --config "{cfg}"
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-"#,
-        exe = exe.display(),
-        cfg = config_path.display(),
-    );
-
+    let unit = build_linux_user_unit(&exe.display().to_string(), &config_path.display().to_string());
     std::fs::write(&unit_path, unit)
         .with_context(|| format!("Failed to write systemd unit {}", unit_path.display()))?;
 
@@ -1554,7 +1560,7 @@ pub fn service_status() -> String {
 }
 
 /// Builds a hidden zero-Admin Windows Startup folder VBScript launcher that starts
-/// `aggregate-host.exe run --config <config_path>` silently on login with zero console window.
+/// `aggregate-host.exe run --tray --config <config_path>` silently on login with zero console window.
 #[cfg(any(target_os = "windows", test))]
 fn build_windows_startup_vbs(exe: &str, config: &str) -> String {
     let escape_vbs = |raw: &str| -> String {
@@ -1566,14 +1572,15 @@ fn build_windows_startup_vbs(exe: &str, config: &str) -> String {
     let safe_exe = escape_vbs(exe);
     let safe_cfg = escape_vbs(config);
     format!(
-        "CreateObject(\"WScript.Shell\").Run \"\"\"{safe_exe}\"\" run --config \"\"{safe_cfg}\"\"\", 0, False\r\n"
+        "CreateObject(\"WScript.Shell\").Run \"\"\"{safe_exe}\"\" run --tray --config \"\"{safe_cfg}\"\"\", 0, False\r\n"
     )
 }
 
 #[cfg(any(target_os = "windows", test))]
 fn extract_config_path_from_windows_vbs(vbs: &str) -> Option<PathBuf> {
-    let marker = "run --config \"\"";
-    let (_, after_marker) = vbs.split_once(marker)?;
+    let (_, after_marker) = vbs
+        .split_once("run --tray --config \"\"")
+        .or_else(|| vbs.split_once("run --config \"\""))?;
     let (raw_cfg, _) = after_marker.split_once("\"\"\", 0, False")?;
     let unescaped = raw_cfg.replace("\"\"", "\"");
     let trimmed = unescaped.trim();
@@ -1639,7 +1646,7 @@ fn spawn_windows_background_daemon(exe: &Path, config_path: &Path) -> Result<()>
     use std::process::Stdio;
 
     Command::new(exe)
-        .args(["run", "--config"])
+        .args(["run", "--tray", "--config"])
         .arg(config_path)
         .creation_flags(WINDOWS_CREATE_NO_WINDOW | WINDOWS_DETACHED_PROCESS)
         .stdin(Stdio::null())
@@ -1808,6 +1815,7 @@ mod tests {
         assert!(plist.contains("<string>Aqua</string>"));
         assert!(plist.contains("<key>ProcessType</key>"));
         assert!(plist.contains("<string>Interactive</string>"));
+        assert!(plist.contains("<string>run</string>\n    <string>--tray</string>\n    <string>--config</string>"));
     }
 
     #[test]
@@ -1939,16 +1947,30 @@ attributes:\n\
     }
 
     #[test]
+    fn linux_user_unit_starts_host_with_tray_at_login() {
+        let unit = build_linux_user_unit("/home/test/Agnostr Host/aggregate-host", "/home/test/config.toml");
+        assert!(unit.contains("After=graphical-session.target network-online.target"));
+        assert!(unit.contains("ExecStart=\"/home/test/Agnostr Host/aggregate-host\" run --tray --config \"/home/test/config.toml\""));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
     fn windows_startup_vbs_formats_and_escapes_paths_cleanly() {
         let exe = r#"C:\Users\Jane Doe\AppData\Local\Agnostr\aggregate-host\aggregate-host.exe"#;
         let cfg = r#"C:\Users\Jane Doe\AppData\Roaming\agnostr\aggregate-host\config.toml"#;
         let vbs = build_windows_startup_vbs(exe, cfg);
         assert_eq!(
             vbs,
-            "CreateObject(\"WScript.Shell\").Run \"\"\"C:\\Users\\Jane Doe\\AppData\\Local\\Agnostr\\aggregate-host\\aggregate-host.exe\"\" run --config \"\"C:\\Users\\Jane Doe\\AppData\\Roaming\\agnostr\\aggregate-host\\config.toml\"\"\", 0, False\r\n"
+            "CreateObject(\"WScript.Shell\").Run \"\"\"C:\\Users\\Jane Doe\\AppData\\Local\\Agnostr\\aggregate-host\\aggregate-host.exe\"\" run --tray --config \"\"C:\\Users\\Jane Doe\\AppData\\Roaming\\agnostr\\aggregate-host\\config.toml\"\"\", 0, False\r\n"
         );
         assert_eq!(
             extract_config_path_from_windows_vbs(&vbs),
+            Some(PathBuf::from(cfg))
+        );
+
+        // Reinstalling after upgrading must keep a custom path from the old launcher.
+        assert_eq!(
+            extract_config_path_from_windows_vbs(&vbs.replace("run --tray --config", "run --config")),
             Some(PathBuf::from(cfg))
         );
 

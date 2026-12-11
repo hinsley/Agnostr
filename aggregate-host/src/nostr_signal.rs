@@ -264,11 +264,12 @@ impl NostrSignalPool {
         host_pubkey: String,
         owner_pubkey: String,
         conversation_key: [u8; 32],
-    ) -> (Self, mpsc::Receiver<InboundSignal>) {
+    ) -> (Self, mpsc::Receiver<InboundSignal>, tokio::task::JoinSet<()>) {
         let (outbound_tx, _) = broadcast::channel::<String>(256);
         let (inbound_tx, inbound_rx) = mpsc::channel::<InboundSignal>(128);
         let seen = Arc::new(Mutex::new(SeenDeduper::new()));
 
+        let mut workers = tokio::task::JoinSet::new();
         for url in relays {
             let sub_outbound = outbound_tx.subscribe();
             let inbound = inbound_tx.clone();
@@ -276,7 +277,7 @@ impl NostrSignalPool {
             let host_pk = host_pubkey.clone();
             let owner_pk = owner_pubkey.clone();
             let seen_ref = Arc::clone(&seen);
-            tokio::spawn(async move {
+            workers.spawn(async move {
                 relay_worker_loop(
                     url,
                     host_sk,
@@ -299,6 +300,7 @@ impl NostrSignalPool {
                 outbound_tx,
             },
             inbound_rx,
+            workers,
         )
     }
 
