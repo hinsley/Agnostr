@@ -1,15 +1,11 @@
-import React, { useEffect, useRef } from 'react'
+import React from 'react'
 import {
-  Bell,
   Globe,
   Landmark,
-  Mail,
   MessageCircle,
-  Monitor,
-  Settings,
   Users,
-  Wallet,
 } from 'lucide-react'
+import { AppLauncher } from './AppLauncher'
 import type { ActiveWorkspace } from './AppRail'
 import type { ListTab } from './ConversationList'
 
@@ -32,6 +28,7 @@ export interface MobileTabBarProps {
   onSelectMail: () => void
   onSelectWallet: () => void
   onSelectAggregate?: () => void
+  onOpenSearch: () => void
   onOpenSettings: () => void
   onOpenNotificationOptions?: () => void
 }
@@ -59,98 +56,17 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   onSelectMail,
   onSelectWallet,
   onSelectAggregate,
+  onOpenSearch,
   onOpenSettings,
   onOpenNotificationOptions,
 }) => {
-  const navRef = useRef<HTMLElement | null>(null)
-  const hasMountedRef = useRef(false)
-
   const isAgoraActive = !settingsActive && workspace === 'agora'
   const isBitchatActive = !settingsActive && workspace === 'chat' && activeTab === 'bitchat'
   const isDmsActive = !settingsActive && workspace === 'chat' && activeTab === 'dms'
   const isGroupsActive = !settingsActive && workspace === 'chat' && activeTab === 'servers'
-  const isMailActive = !settingsActive && workspace === 'mail'
-  const isWalletActive = !settingsActive && workspace === 'wallet'
-  const isAggregateActive = !settingsActive && workspace === 'aggregate'
-  const isSettingsActive = Boolean(settingsActive)
-
-  const activeKey = isSettingsActive
-    ? 'settings'
-    : isAgoraActive
-      ? 'agora'
-      : isMailActive
-        ? 'mail'
-        : isWalletActive
-          ? 'wallet'
-          : isAggregateActive
-            ? 'aggregate'
-            : isDmsActive
-              ? 'dms'
-              : isGroupsActive
-                ? 'servers'
-                : 'bitchat'
-
-  useEffect(() => {
-    const nav = navRef.current
-    if (!nav) return
-    const activeBtn = nav.querySelector<HTMLElement>(`[data-mtab-id="${activeKey}"]`)
-    if (!activeBtn) return
-    try {
-      activeBtn.scrollIntoView({
-        behavior: hasMountedRef.current ? 'smooth' : 'auto',
-        inline: 'nearest',
-        block: 'nearest',
-      })
-    } catch {
-      // Ignore scrollIntoView option errors on older WebViews
-    }
-    hasMountedRef.current = true
-  }, [activeKey])
-
   return (
-    <nav
-      ref={navRef}
-      className={onOpenNotificationOptions ? 'ag-mobile-tabbar has-notification-shortcut' : 'ag-mobile-tabbar'}
-      data-no-swipe="true"
-      aria-label="Primary navigation"
-    >
-      {onOpenNotificationOptions && (
-        <button
-          type="button"
-          className="ag-mtab-btn ag-notification-shortcut"
-          onClick={onOpenNotificationOptions}
-          aria-label="Notification options"
-          aria-haspopup="dialog"
-        >
-          <Bell size={18} aria-hidden="true" />
-          <span className="ag-mtab-label">Alerts</span>
-        </button>
-      )}
-
-      {/* 1. Agora */}
-      <button
-        type="button"
-        data-mtab-id="agora"
-        className={`ag-mtab-btn ${isAgoraActive ? 'active' : ''}`}
-        onClick={onSelectAgora}
-        aria-current={isAgoraActive ? 'page' : undefined}
-        aria-label={agoraUnread > 0 ? `Agora (${agoraUnread} unread)` : 'Agora'}
-      >
-        <span className="ag-mtab-icon-wrap">
-          <Landmark size={19} strokeWidth={isAgoraActive ? 2.15 : 1.75} />
-          {agoraUnread > 0 && (
-            <span
-              className="ag-mtab-badge ping tabular"
-              aria-label={`${agoraUnread} unread Agora notifications`}
-            >
-              {formatBadgeCount(agoraUnread)}
-            </span>
-          )}
-        </span>
-        <span className="ag-mtab-label">Agora</span>
-      </button>
-
-      {/* 2. Globe (3D Solar System & optional Bitchat) */}
+    <nav className="ag-mobile-tabbar" data-no-swipe="true" aria-label="Primary navigation">
+      {/* 1. Globe (3D Solar System & optional Bitchat) */}
       <button
         type="button"
         data-mtab-id="bitchat"
@@ -180,7 +96,7 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">Globe</span>
       </button>
 
-      {/* 3. People */}
+      {/* 2. People */}
       <button
         type="button"
         data-mtab-id="dms"
@@ -202,7 +118,7 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">People</span>
       </button>
 
-      {/* 4. Groups */}
+      {/* 3. Groups */}
       <button
         type="button"
         data-mtab-id="servers"
@@ -231,96 +147,46 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">Groups</span>
       </button>
 
-      {/* 5. Agmail */}
+      {/* 4. Agora */}
       <button
         type="button"
-        data-mtab-id="mail"
-        className={`ag-mtab-btn ${isMailActive ? 'active' : ''}`}
-        onClick={onSelectMail}
-        aria-current={isMailActive ? 'page' : undefined}
-        aria-label={mailUnread > 0 ? `Agmail (${mailUnread} unread)` : 'Agmail'}
+        data-mtab-id="agora"
+        className={`ag-mtab-btn ${isAgoraActive ? 'active' : ''}`}
+        onClick={onSelectAgora}
+        aria-current={isAgoraActive ? 'page' : undefined}
+        aria-label={agoraUnread > 0 ? `Agora (${agoraUnread} unread)` : 'Agora'}
       >
         <span className="ag-mtab-icon-wrap">
-          <Mail size={19} strokeWidth={isMailActive ? 2.15 : 1.75} />
-          {mailUnread > 0 && (
+          <Landmark size={19} strokeWidth={isAgoraActive ? 2.15 : 1.75} />
+          {agoraUnread > 0 && (
             <span
               className="ag-mtab-badge ping tabular"
-              aria-label={`${mailUnread} unread Agmail`}
+              aria-label={`${agoraUnread} unread Agora notifications`}
             >
-              {formatBadgeCount(mailUnread)}
+              {formatBadgeCount(agoraUnread)}
             </span>
           )}
         </span>
-        <span className="ag-mtab-label">Agmail</span>
+        <span className="ag-mtab-label">Agora</span>
       </button>
 
-      {/* 6. Agwallet */}
-      <button
-        type="button"
-        data-mtab-id="wallet"
-        className={`ag-mtab-btn ${isWalletActive ? 'active' : ''}`}
-        onClick={onSelectWallet}
-        aria-current={isWalletActive ? 'page' : undefined}
-        aria-label="Agwallet"
-      >
-        <span className="ag-mtab-icon-wrap">
-          <Wallet size={19} strokeWidth={isWalletActive ? 2.15 : 1.75} />
-        </span>
-        <span className="ag-mtab-label">Agwallet</span>
-      </button>
-
-      {/* 7. Aggregate */}
-      {onSelectAggregate && (
-        <button
-          type="button"
-          data-mtab-id="aggregate"
-          className={`ag-mtab-btn ${isAggregateActive ? 'active' : ''}`}
-          onClick={onSelectAggregate}
-          aria-current={isAggregateActive ? 'page' : undefined}
-          aria-label={
-            aggregateUpdates > 0
-              ? `Aggregate (${aggregateUpdates} host update${aggregateUpdates === 1 ? '' : 's'} ready)`
-              : aggregateOnline > 0
-                ? `Aggregate (${aggregateOnline} online)`
-                : 'Aggregate'
-          }
-        >
-          <span className="ag-mtab-icon-wrap">
-            <Monitor size={19} strokeWidth={isAggregateActive ? 2.15 : 1.75} />
-            {aggregateUpdates > 0 ? (
-              <span
-                className="ag-mtab-badge ping tabular"
-                aria-label={`${aggregateUpdates} host update${aggregateUpdates === 1 ? '' : 's'} ready`}
-              >
-                {formatBadgeCount(aggregateUpdates)}
-              </span>
-            ) : aggregateOnline > 0 ? (
-              <span
-                className="ag-mtab-badge unread tabular"
-                aria-label={`${aggregateOnline} computers online`}
-              >
-                {formatBadgeCount(aggregateOnline)}
-              </span>
-            ) : null}
-          </span>
-          <span className="ag-mtab-label">Aggregate</span>
-        </button>
-      )}
-
-      {/* 8. Settings */}
-      <button
-        type="button"
-        data-mtab-id="settings"
-        className={`ag-mtab-btn ${isSettingsActive ? 'active' : ''}`}
-        onClick={onOpenSettings}
-        aria-current={isSettingsActive ? 'page' : undefined}
-        aria-label="Settings"
-      >
-        <span className="ag-mtab-icon-wrap">
-          <Settings size={19} strokeWidth={isSettingsActive ? 2.15 : 1.75} />
-        </span>
-        <span className="ag-mtab-label">Settings</span>
-      </button>
+      <AppLauncher
+        variant="mobile"
+        workspace={workspace}
+        settingsActive={settingsActive}
+        mailUnread={mailUnread}
+        aggregateOnline={aggregateOnline}
+        aggregateUpdates={aggregateUpdates}
+        includeAggregate={Boolean(onSelectAggregate)}
+        onOpen={(app) => {
+          if (app === 'mail') onSelectMail()
+          else if (app === 'wallet') onSelectWallet()
+          else onSelectAggregate?.()
+        }}
+        onOpenSearch={onOpenSearch}
+        onOpenSettings={onOpenSettings}
+        onOpenNotificationOptions={onOpenNotificationOptions}
+      />
     </nav>
   )
 }

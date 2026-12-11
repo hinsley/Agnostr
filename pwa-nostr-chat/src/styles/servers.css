@@ -80,6 +80,21 @@
   padding: 6px 0 8px;
 }
 
+@media (min-height: 560px) {
+  .ag-app-rail {
+    overflow: hidden;
+  }
+
+  .ag-rail-servers {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+  }
+}
+
 .ag-rail-servers.is-reordering {
   touch-action: none;
 }

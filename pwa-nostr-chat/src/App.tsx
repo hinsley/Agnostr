@@ -3989,44 +3989,47 @@ export function App() {
         )}
       </div>
 
-      {/* Always-Present Pannable All-Apps Mobile Bottom Tab Bar (< 868px, Flex Flow) */}
-      <MobileTabBar
-        workspace={workspace}
-        activeTab={mobileNavActiveTab}
-        agoraUnread={engine.agora.unreadNotificationCount}
-        bitchatEnabled={bitchatEnabled}
-        bitchatUnread={bitchatEnabled ? engine.totalGeoUnread : 0}
-        bitchatMentions={bitchatEnabled ? engine.totalGeoMentions : 0}
-        dmUnread={engine.totalDmUnread}
-        serverUnread={engine.servers.totalServerUnread}
-        serverMentions={engine.servers.totalServerMentions}
-        mailUnread={engine.amail.unreadInboxCount}
-        aggregateOnline={engine.aggregate.onlineAuthorizedCount}
-        aggregateUpdates={engine.aggregate.outdatedHostCount}
-        settingsActive={settingsState.open && !settingsState.notificationsOnly}
-        onOpenNotificationOptions={offerNotificationOptions ? handleOpenNotificationOptions : undefined}
-        onSelectAgora={() => {
-          bitchatAudio.play('click')
-          handleSelectAgora()
-        }}
-        onSelectTab={handleMobileSelectTab}
-        onSelectMail={() => {
-          bitchatAudio.play('click')
-          handleOpenAmail('inbox')
-        }}
-        onSelectWallet={() => {
-          bitchatAudio.play('click')
-          handleOpenWallet({ tab: 'overview' })
-        }}
-        onSelectAggregate={() => {
-          bitchatAudio.play('click')
-          handleOpenAggregate()
-        }}
-        onOpenSettings={() => {
-          bitchatAudio.play('click')
-          handleOpenSettings()
-        }}
-      />
+      {/* Fixed five-destination mobile dock */}
+      {isMobileViewport && (
+        <MobileTabBar
+          workspace={workspace}
+          activeTab={mobileNavActiveTab}
+          agoraUnread={engine.agora.unreadNotificationCount}
+          bitchatEnabled={bitchatEnabled}
+          bitchatUnread={bitchatEnabled ? engine.totalGeoUnread : 0}
+          bitchatMentions={bitchatEnabled ? engine.totalGeoMentions : 0}
+          dmUnread={engine.totalDmUnread}
+          serverUnread={engine.servers.totalServerUnread}
+          serverMentions={engine.servers.totalServerMentions}
+          mailUnread={engine.amail.unreadInboxCount}
+          aggregateOnline={engine.aggregate.onlineAuthorizedCount}
+          aggregateUpdates={engine.aggregate.outdatedHostCount}
+          settingsActive={settingsState.open && !settingsState.notificationsOnly}
+          onOpenSearch={handleOpenCommandPalette}
+          onOpenNotificationOptions={offerNotificationOptions ? handleOpenNotificationOptions : undefined}
+          onSelectAgora={() => {
+            bitchatAudio.play('click')
+            handleSelectAgora()
+          }}
+          onSelectTab={handleMobileSelectTab}
+          onSelectMail={() => {
+            bitchatAudio.play('click')
+            handleOpenAmail('inbox')
+          }}
+          onSelectWallet={() => {
+            bitchatAudio.play('click')
+            handleOpenWallet({ tab: 'overview' })
+          }}
+          onSelectAggregate={() => {
+            bitchatAudio.play('click')
+            handleOpenAggregate()
+          }}
+          onOpenSettings={() => {
+            bitchatAudio.play('click')
+            handleOpenSettings()
+          }}
+        />
+      )}
 
       {/* Desktop Unified Calm Settings Modal (Lazy loaded on open) */}
       {!isMobileViewport && settingsState.open && (

@@ -10,13 +10,11 @@ import {
   Landmark,
   Link2,
   LogOut,
-  Mail,
   MessageCircle,
-  Monitor,
   Plus,
   Search,
   Settings,
-  Wallet,
+  Users,
 } from 'lucide-react'
 import type { AgnostrEngine } from '../types/protocol'
 import type { ServerSummary } from '../types/servers'
@@ -27,6 +25,7 @@ import type { ListTab } from './ConversationList'
 import type { ServerHubTab } from './ServerHubModal'
 import type { ServerSettingsTab } from './ServerSettingsModal'
 import type { SettingsTab } from './SettingsModal'
+import { AppLauncher } from './AppLauncher'
 import { AgnostrLogo } from './AgnostrLogo'
 import { useContextMenu, type ContextMenuItem } from './ContextMenu'
 import { UserProfileDock } from './UserProfileDock'
@@ -91,6 +90,7 @@ export const AppRail: React.FC<AppRailProps> = ({
   aggregateUpdates,
   onSelectWorkspace,
   onSelectChatTab,
+  onSelectGroups,
   onSelectServer,
   onOpenServerHub,
   onOpenServerSettings,
@@ -192,9 +192,9 @@ export const AppRail: React.FC<AppRailProps> = ({
   const isAgoraActive = workspace === 'agora'
   const isBitchatActive = workspace === 'chat' && listTab === 'bitchat'
   const isPeopleActive = workspace === 'chat' && listTab === 'dms'
-  const isMailActive = workspace === 'mail'
-  const isWalletActive = workspace === 'wallet'
-  const isAggregateActive = workspace === 'aggregate'
+  const isGroupsActive = workspace === 'chat' && listTab === 'servers'
+  const groupUnread = engine.servers.totalServerUnread
+  const groupMentions = engine.servers.totalServerMentions
 
   const bitchatEnabled = bitchatEnabledProp ?? engine.bitchatEnabled
   const bitchatMentions = bitchatEnabled ? engine.totalGeoMentions : 0
@@ -204,14 +204,6 @@ export const AppRail: React.FC<AppRailProps> = ({
   const walletSats = engine.wallet.totalBalanceSats
   const aggregateOnline = engine.aggregate.onlineAuthorizedCount
   const aggregateUpdateCount = aggregateUpdates ?? engine.aggregate.outdatedHostCount
-  const aggregateTooltipSub =
-    aggregateUpdateCount > 0
-      ? aggregateOnline > 0
-        ? `${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready · ${aggregateOnline} online`
-        : `${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready`
-      : aggregateOnline > 0
-        ? `${aggregateOnline} online`
-        : 'Remote desktop'
   const activeCall = engine.calls.activeCall
   const otherProfilesUnread = engine.profiles.otherProfilesUnreadCount
   const profileTooltipLabel = `${engine.identity.nickname} · Profiles & Identity`
@@ -323,7 +315,8 @@ export const AppRail: React.FC<AppRailProps> = ({
   )
 
   const autoScrollRail = useCallback((clientY: number) => {
-    const rail = appRailRef.current ?? serversRailRef.current
+    const servers = serversRailRef.current
+    const rail = servers && servers.scrollHeight > servers.clientHeight ? servers : appRailRef.current
     if (!rail) return
     const rect = rail.getBoundingClientRect()
     const edge = 36
@@ -358,57 +351,12 @@ export const AppRail: React.FC<AppRailProps> = ({
         </div>
       </div>
 
-      {/* Always-Visible All-Apps Stack */}
-      <div className="ag-rail-group" role="list" aria-label="Agnostr apps">
-        {onOpenNotificationOptions && (
-          <div className="ag-rail-slot" role="listitem">
-            <button
-              type="button"
-              className="ag-rail-app-tile ag-notification-shortcut"
-              onClick={onOpenNotificationOptions}
-              aria-label="Notification options"
-              aria-haspopup="dialog"
-              title="Notification options"
-            >
-              <Bell size={18} aria-hidden="true" />
-              <span className="ag-rail-app-label">Alerts</span>
-            </button>
-          </div>
-        )}
-
-        {/* 1. Agora */}
+      <div className="ag-rail-group" role="list" aria-label="Primary navigation">
+        {/* 1. Globe (3D Solar System & optional Bitchat) */}
         <div className="ag-rail-slot" role="listitem">
           <button
             type="button"
-            className={`ag-rail-app-tile ag-rail-agora ${isAgoraActive ? 'active' : ''} ${agoraUnread > 0 ? 'has-unread' : ''}`}
-            onClick={() => {
-              onPlaySound?.('click')
-              onSelectWorkspace('agora')
-            }}
-            onMouseEnter={(e) =>
-              showTooltip(e.currentTarget, 'Agora', agoraUnread > 0 ? `${agoraUnread} new` : undefined)
-            }
-            onMouseLeave={hideTooltip}
-            onFocus={(e) =>
-              showTooltip(e.currentTarget, 'Agora', agoraUnread > 0 ? `${agoraUnread} new` : undefined)
-            }
-            onBlur={hideTooltip}
-            aria-label={agoraUnread > 0 ? `Agora (${agoraUnread} unread)` : 'Agora'}
-            aria-current={isAgoraActive ? 'page' : undefined}
-          >
-            <span className="ag-rail-indicator" aria-hidden="true" />
-            <Landmark size={18} strokeWidth={isAgoraActive ? 2.15 : 1.8} />
-            <span className="ag-rail-app-label">Agora</span>
-            {agoraUnread > 0 && (
-              <span className="ag-rail-badge ping tabular">{formatBadgeCount(agoraUnread)}</span>
-            )}
-          </button>
-        </div>
-
-        {/* 2. Globe (3D Solar System & optional Bitchat) */}
-        <div className="ag-rail-slot" role="listitem">
-          <button
-            type="button"
+            data-rail-nav="globe"
             className={`ag-rail-app-tile ag-rail-bitchat ${isBitchatActive ? 'active' : ''} ${bitchatUnread > 0 || bitchatMentions > 0 ? 'has-unread' : ''}`}
             onClick={() => {
               onPlaySound?.('click')
@@ -448,10 +396,11 @@ export const AppRail: React.FC<AppRailProps> = ({
           </button>
         </div>
 
-        {/* 3. People */}
+        {/* 2. People */}
         <div className="ag-rail-slot" role="listitem">
           <button
             type="button"
+            data-rail-nav="people"
             className={`ag-rail-app-tile ag-rail-people ${isPeopleActive ? 'active' : ''} ${dmUnread > 0 ? 'has-unread' : ''}`}
             onClick={() => {
               onPlaySound?.('click')
@@ -478,129 +427,73 @@ export const AppRail: React.FC<AppRailProps> = ({
           </button>
         </div>
 
-        {/* 4. Agmail */}
         <div className="ag-rail-slot" role="listitem">
           <button
             type="button"
-            className={`ag-rail-app-tile ag-rail-mail ${isMailActive ? 'active' : ''} ${mailUnread > 0 ? 'has-unread' : ''}`}
+            data-rail-nav="groups"
+            className={`ag-rail-app-tile ${isGroupsActive ? 'active' : ''}`}
             onClick={() => {
               onPlaySound?.('click')
-              onSelectWorkspace('mail')
+              if (onSelectGroups) onSelectGroups()
+              else onSelectChatTab('servers')
+            }}
+            aria-label="Groups"
+            aria-current={isGroupsActive ? 'page' : undefined}
+          >
+            <span className="ag-rail-indicator" aria-hidden="true" />
+            <Users size={18} strokeWidth={isGroupsActive ? 2.15 : 1.8} aria-hidden="true" />
+            <span className="ag-rail-app-label">Groups</span>
+            {groupMentions > 0 ? (
+              <span className="ag-rail-badge ping tabular" aria-label={`${groupMentions} group pings`}>{formatBadgeCount(groupMentions)}</span>
+            ) : groupUnread > 0 ? (
+              <span className="ag-rail-badge unread tabular" aria-label={`${groupUnread} unread group messages`}>{formatBadgeCount(groupUnread)}</span>
+            ) : null}
+          </button>
+        </div>
+        {/* 4. Agora */}
+        <div className="ag-rail-slot" role="listitem">
+          <button
+            type="button"
+            data-rail-nav="agora"
+            className={`ag-rail-app-tile ag-rail-agora ${isAgoraActive ? 'active' : ''} ${agoraUnread > 0 ? 'has-unread' : ''}`}
+            onClick={() => {
+              onPlaySound?.('click')
+              onSelectWorkspace('agora')
             }}
             onMouseEnter={(e) =>
-              showTooltip(
-                e.currentTarget,
-                'Agmail',
-                mailUnread > 0 ? `${mailUnread} unread` : undefined
-              )
+              showTooltip(e.currentTarget, 'Agora', agoraUnread > 0 ? `${agoraUnread} new` : undefined)
             }
             onMouseLeave={hideTooltip}
             onFocus={(e) =>
-              showTooltip(
-                e.currentTarget,
-                'Agmail',
-                mailUnread > 0 ? `${mailUnread} unread` : undefined
-              )
+              showTooltip(e.currentTarget, 'Agora', agoraUnread > 0 ? `${agoraUnread} new` : undefined)
             }
             onBlur={hideTooltip}
-            aria-label={mailUnread > 0 ? `Agmail (${mailUnread} unread)` : 'Agmail'}
-            aria-current={isMailActive ? 'page' : undefined}
+            aria-label={agoraUnread > 0 ? `Agora (${agoraUnread} unread)` : 'Agora'}
+            aria-current={isAgoraActive ? 'page' : undefined}
           >
             <span className="ag-rail-indicator" aria-hidden="true" />
-            <Mail size={18} strokeWidth={isMailActive ? 2.15 : 1.8} />
-            <span className="ag-rail-app-label">Agmail</span>
-            {mailUnread > 0 && (
-              <span className="ag-rail-badge ping tabular">{formatBadgeCount(mailUnread)}</span>
+            <Landmark size={18} strokeWidth={isAgoraActive ? 2.15 : 1.8} />
+            <span className="ag-rail-app-label">Agora</span>
+            {agoraUnread > 0 && (
+              <span className="ag-rail-badge ping tabular">{formatBadgeCount(agoraUnread)}</span>
             )}
           </button>
         </div>
 
-        {/* 5. Agwallet */}
         <div className="ag-rail-slot" role="listitem">
-          <button
-            type="button"
-            className={`ag-rail-app-tile ag-rail-wallet ${isWalletActive ? 'active' : ''}`}
-            onClick={() => {
+          <AppLauncher
+            variant="rail"
+            workspace={workspace}
+            settingsActive={settingsActive}
+            mailUnread={mailUnread}
+            walletSats={walletSats}
+            aggregateOnline={aggregateOnline}
+            aggregateUpdates={aggregateUpdateCount}
+            onOpen={(app) => {
               onPlaySound?.('click')
-              onSelectWorkspace('wallet')
+              onSelectWorkspace(app)
             }}
-            onMouseEnter={(e) =>
-              showTooltip(
-                e.currentTarget,
-                'Agwallet',
-                walletSats > 0 ? `${walletSats.toLocaleString()} sats` : undefined
-              )
-            }
-            onMouseLeave={hideTooltip}
-            onFocus={(e) =>
-              showTooltip(
-                e.currentTarget,
-                'Agwallet',
-                walletSats > 0 ? `${walletSats.toLocaleString()} sats` : undefined
-              )
-            }
-            onBlur={hideTooltip}
-            aria-label={
-              walletSats > 0 ? `Agwallet (${walletSats.toLocaleString()} sats)` : 'Agwallet'
-            }
-            aria-current={isWalletActive ? 'page' : undefined}
-          >
-            <span className="ag-rail-indicator" aria-hidden="true" />
-            <Wallet size={18} strokeWidth={isWalletActive ? 2.15 : 1.8} />
-            <span className="ag-rail-app-label">Agwallet</span>
-          </button>
-        </div>
-
-        {/* 6. Aggregate */}
-        <div className="ag-rail-slot" role="listitem">
-          <button
-            type="button"
-            className={`ag-rail-app-tile ag-rail-aggregate ${isAggregateActive ? 'active' : ''}`}
-            onClick={() => {
-              onPlaySound?.('click')
-              onSelectWorkspace('aggregate')
-            }}
-            onMouseEnter={(e) =>
-              showTooltip(
-                e.currentTarget,
-                'Aggregate',
-                aggregateTooltipSub
-              )
-            }
-            onMouseLeave={hideTooltip}
-            onFocus={(e) =>
-              showTooltip(
-                e.currentTarget,
-                'Aggregate',
-                aggregateTooltipSub
-              )
-            }
-            onBlur={hideTooltip}
-            aria-label={
-              aggregateUpdateCount > 0
-                ? `Aggregate (${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready)`
-                : aggregateOnline > 0
-                  ? `Aggregate (${aggregateOnline} online)`
-                  : 'Aggregate'
-            }
-            aria-current={isAggregateActive ? 'page' : undefined}
-          >
-            <span className="ag-rail-indicator" aria-hidden="true" />
-            <Monitor size={18} strokeWidth={isAggregateActive ? 2.15 : 1.8} />
-            <span className="ag-rail-app-label">Aggregate</span>
-            {aggregateUpdateCount > 0 ? (
-              <span
-                className="ag-rail-badge ping tabular"
-                aria-label={`${aggregateUpdateCount} host update${aggregateUpdateCount === 1 ? '' : 's'} ready`}
-              >
-                {formatBadgeCount(aggregateUpdateCount)}
-              </span>
-            ) : aggregateOnline > 0 ? (
-              <span className="ag-rail-badge online tabular">
-                {formatBadgeCount(aggregateOnline)}
-              </span>
-            ) : null}
-          </button>
+          />
         </div>
       </div>
 
@@ -951,6 +844,22 @@ export const AppRail: React.FC<AppRailProps> = ({
       {/* Bottom Utility Dock */}
       <div className="ag-rail-bottom">
         <div className="ag-rail-divider" aria-hidden="true" />
+        {onOpenNotificationOptions && (
+          <div className="ag-rail-slot">
+            <button
+              type="button"
+              className="ag-rail-app-tile ag-notification-shortcut"
+              onClick={onOpenNotificationOptions}
+              aria-label="Notification options"
+              aria-haspopup="dialog"
+              title="Notification options"
+            >
+              <Bell size={18} aria-hidden="true" />
+              <span className="ag-rail-app-label">Alerts</span>
+            </button>
+          </div>
+        )}
+
 
         {onOpenSearch && (
           <div className="ag-rail-slot">
