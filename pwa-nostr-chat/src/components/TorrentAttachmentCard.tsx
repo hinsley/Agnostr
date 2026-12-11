@@ -205,7 +205,7 @@ function TrustedTorrentCard({
   const transfer = torrents.transfers[swarmId]
   const closedAt = torrents.closedBySender[swarmId]
   const ext = getTorrentFileExtension(torrent.fileName)
-  const isRisky = isRiskyExecutableExtension(torrent.fileName)
+  const isRisky = (torrent.files ?? [torrent]).some((file) => isRiskyExecutableExtension(file.fileName))
 
   const isClosedByOriginalSender = isOwn
     ? ownShare
@@ -283,6 +283,17 @@ function TrustedTorrentCard({
           </div>
         </div>
       </div>
+
+      {torrent.files && (
+        <ul className="ag-torrent-file-list" aria-label="Files in this share">
+          {torrent.files.map((file, index) => (
+            <li key={index}>
+              <span className="truncate" title={file.fileName}>{file.fileName}</span>
+              <span>{formatTorrentBytes(file.size)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {/* Sender (Own) Controls */}
       {isOwn ? (
@@ -496,7 +507,7 @@ function TrustedTorrentCard({
               onClick={() => void torrents.saveLocalFile(swarmId)}
             >
               <Download size={12} aria-hidden="true" />
-              <span>Save File</span>
+              <span>{torrent.files ? 'Save Files' : 'Save File'}</span>
             </button>
 
             {isActivelyReSeeding && (

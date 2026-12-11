@@ -83,7 +83,7 @@ export function TorrentDownloadModal({
 
   const { torrent, senderPubkey, senderDisplayHandle, senderNpub } = request
   const ext = getTorrentFileExtension(torrent.fileName)
-  const isRisky = isRiskyExecutableExtension(torrent.fileName)
+  const isRisky = (torrent.files ?? [torrent]).some((file) => isRiskyExecutableExtension(file.fileName))
   const formattedHandle = senderDisplayHandle.startsWith('@')
     ? senderDisplayHandle
     : `@${senderDisplayHandle}`
@@ -129,7 +129,7 @@ export function TorrentDownloadModal({
           </span>
           <div className="ag-torrent-download-modal-title-wrap">
             <h2 id="ag-torrent-dl-title" className="ag-torrent-download-modal-title">
-              Download P2P File?
+              {torrent.files ? 'Download P2P Files?' : 'Download P2P File?'}
             </h2>
             <p className="ag-torrent-download-modal-subtitle">
               Review sender &amp; security notice before connecting
@@ -216,6 +216,17 @@ export function TorrentDownloadModal({
             </div>
           </div>
 
+          {torrent.files && (
+            <ul className="ag-torrent-file-list" aria-label="Files in this share">
+              {torrent.files.map((file, index) => (
+                <li key={index}>
+                  <span className="truncate" title={file.fileName}>{file.fileName}</span>
+                  <span>{formatTorrentBytes(file.size)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+
           <div className="ag-torrent-download-modal-crypto-row">
             <span className="ag-torrent-crypto-pill">
               <Lock size={10} aria-hidden="true" />
@@ -229,7 +240,7 @@ export function TorrentDownloadModal({
           <div className="ag-torrent-download-modal-risk-banner" role="alert">
             <AlertTriangle size={16} className="ag-torrent-risk-icon" aria-hidden="true" />
             <p className="ag-torrent-risk-copy">
-              <strong>Executable or archive file (.{ext})</strong>: Opening this file type can run
+              <strong>{torrent.files ? 'This share contains an executable or archive' : `Executable or archive file (.${ext})`}</strong>: Opening this file type can run
               programs or unpack hidden scripts on your device. Only download and open if you
               explicitly asked {formattedHandle} to send it.
             </p>

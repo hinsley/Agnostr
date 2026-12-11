@@ -97,6 +97,7 @@ import ToastStack from './components/ToastStack'
 import IncomingCallBanner from './components/IncomingCallBanner'
 import TrustConfirmModal from './components/TrustConfirmModal'
 import TorrentDownloadModal from './components/TorrentDownloadModal'
+import TorrentSaveFilesModal from './components/TorrentSaveFilesModal'
 import TorrentSharesModal from './components/TorrentSharesModal'
 import { ContextMenuProvider } from './components/ContextMenu'
 import { ContentFilterProvider } from './components/ContentFilterContext'
@@ -1224,7 +1225,8 @@ export function App() {
         .filter(
           (m) =>
             m.content.toLowerCase().includes(q) ||
-            Boolean(m.torrentAttachment?.fileName.toLowerCase().includes(q))
+            Boolean(m.torrentAttachment?.fileName.toLowerCase().includes(q) ||
+              m.torrentAttachment?.files?.some((file) => file.fileName.toLowerCase().includes(q)))
         )
         .map((m) => m.id)
     }
@@ -1235,7 +1237,8 @@ export function App() {
             m.content.toLowerCase().includes(q) ||
             m.nickname.toLowerCase().includes(q) ||
             m.displayHandle.toLowerCase().includes(q) ||
-            Boolean(m.torrentAttachment?.fileName.toLowerCase().includes(q))
+            Boolean(m.torrentAttachment?.fileName.toLowerCase().includes(q) ||
+              m.torrentAttachment?.files?.some((file) => file.fileName.toLowerCase().includes(q)))
         )
         .map((m) => m.id)
     }
@@ -1245,7 +1248,8 @@ export function App() {
           m.content.toLowerCase().includes(q) ||
           m.nickname.toLowerCase().includes(q) ||
           m.displayHandle.toLowerCase().includes(q) ||
-          Boolean(m.torrentAttachment?.fileName.toLowerCase().includes(q))
+          Boolean(m.torrentAttachment?.fileName.toLowerCase().includes(q) ||
+              m.torrentAttachment?.files?.some((file) => file.fileName.toLowerCase().includes(q)))
       )
       .map((m) => m.id)
   }, [searchQuery, engine.activeView, engine.activeDmThread, engine.servers.messages, engine.messages])
@@ -4252,6 +4256,13 @@ export function App() {
         }
         onConfirm={engine.torrents.confirmPendingDownload}
         onCancel={engine.torrents.cancelPendingDownload}
+      />
+
+      <TorrentSaveFilesModal
+        key={engine.torrents.pendingSaveShareId}
+        share={engine.torrents.pendingSaveShareId ? engine.torrents.getShare(engine.torrents.pendingSaveShareId) : undefined}
+        onPrepare={engine.torrents.prepareLocalFile}
+        onClose={engine.torrents.closePendingSave}
       />
 
       {/* Global P2P File Shares Manager Modal */}

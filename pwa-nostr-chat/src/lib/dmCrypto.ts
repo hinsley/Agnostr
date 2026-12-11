@@ -206,7 +206,8 @@ interface SerializedDmTorrentPayload extends TorrentAttachment {
 
 export function encodeDmTorrentPayload(torrent: TorrentAttachment, caption?: string): string {
   const payload: SerializedDmTorrentPayload = {
-    v: 1,
+    v: torrent.v,
+    ...(torrent.files ? { files: torrent.files } : {}),
     infoHash: torrent.infoHash,
     swarmId: torrent.swarmId,
     fileName: torrent.fileName,

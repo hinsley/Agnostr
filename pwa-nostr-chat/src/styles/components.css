@@ -11535,3 +11535,33 @@ a.ag-untrusted-link {
     gap: 9px;
   }
 }
+
+.ag-torrent-file-list {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+.ag-torrent-file-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: .8rem;
+}
+.ag-torrent-file-list > li > :last-child {
+  flex-shrink: 0;
+}
+.ag-torrent-save-list {
+  max-height: 45vh;
+  padding: 0 16px 14px;
+}
+.ag-torrent-save-list :is(button, a),
+.ag-composer-file-preview .ag-torrent-file-list button {
+  min-height: 36px;
+}

@@ -3,6 +3,7 @@ import type { Event as NostrEvent, EventTemplate } from 'nostr-tools'
 import type {
   TorrentAttachment,
   TorrentEncryption,
+  TorrentFileEntry,
   TorrentShareStatus,
 } from '../types/torrent.ts'
 import { getTagValue, hasTagPair, verifyEventCached } from './bitchatProtocol.ts'
@@ -33,6 +34,7 @@ export const TORRENT_DIRECT_SIGNAL_TAG = 'agnostr-torrent-sig-v1'
 
 /** Maximum supported torrent file size (512 MiB) */
 export const MAX_TORRENT_FILE_BYTES = 512 * 1024 * 1024
+export const MAX_TORRENT_FILES = 8
 
 /** Max age window for accepting ephemeral torrent signaling events (aligned with BLE gateway 120s window) */
 export const MAX_TORRENT_SIGNAL_AGE_SEC = 120
@@ -319,6 +321,56 @@ export function isRiskyExecutableExtension(fileName: string): boolean {
   return ext.length > 0 && RISKY_EXECUTABLE_EXTENSIONS.has(ext)
 }
 
+export function normalizeTorrentMime(raw: unknown): string {
+  const mime = typeof raw === 'string' ? raw.trim().slice(0, 128) : ''
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;.*)?$/i.test(mime)
+    ? mime
+    : 'application/octet-stream'
+}
+
+export function validateTorrentSelection(files: readonly File[]): string | undefined {
+  if (!files.length || files.some((file) => !file || !Number.isSafeInteger(file.size) || file.size < 1)) {
+    return 'Choose non-empty files to share via P2P.'
+  }
+  if (files.length > MAX_TORRENT_FILES) return `Choose up to ${MAX_TORRENT_FILES} files per P2P share.`
+  const size = files.reduce((bytes, file) => bytes + file.size, 0)
+  if (size > MAX_TORRENT_FILE_BYTES) {
+    return `The combined size must be at most ${formatTorrentBytes(MAX_TORRENT_FILE_BYTES)}.`
+  }
+}
+
+export function makeTorrentPayload(files: readonly File[]): {
+  data: Blob
+  fileName: string
+  mime: string
+  files?: TorrentFileEntry[]
+} {
+  const error = validateTorrentSelection(files)
+  if (error) throw new Error(error)
+  const entries = files.map((file) => ({
+    fileName: sanitizeTorrentFileName(file.name),
+    mime: normalizeTorrentMime(file.type),
+    size: file.size,
+  }))
+  if (entries.length === 1) {
+    return { data: files[0], fileName: entries[0].fileName, mime: entries[0].mime }
+  }
+  const mime = 'application/octet-stream'
+  return { data: new Blob([...files], { type: mime }), fileName: `${entries.length} files`, mime, files: entries }
+}
+
+export function getTorrentFileRange(
+  torrent: Pick<TorrentAttachment, 'files' | 'fileName' | 'mime' | 'size'>,
+  index: number,
+): { file: TorrentFileEntry; start: number; end: number } | null {
+  const files = torrent.files ?? [torrent]
+  if (!Number.isSafeInteger(index) || index < 0 || index >= files.length) return null
+  const file = files[index]
+  const start = files.slice(0, index).reduce((offset, entry) => offset + entry.size, 0)
+  const end = start + file.size
+  return file.size > 0 && end <= torrent.size ? { file, start, end } : null
+}
+
 export function formatTorrentFallbackText(
   torrent: Pick<TorrentAttachment, 'fileName' | 'size'>
 ): string {
@@ -460,6 +512,7 @@ export function computeTorrentMerkleRoot(pieceDigestsHex: readonly string[]): st
 }
 
 export function computeTorrentInfoHash(meta: {
+  files?: readonly TorrentFileEntry[]
   fileName: string
   mime: string
   size: number
@@ -469,7 +522,7 @@ export function computeTorrentInfoHash(meta: {
   piecesRoot: string
 }): string {
   const canonical = JSON.stringify([
-    'agnostr-torrent-info-v1',
+    meta.files ? 'agnostr-torrent-info-v2' : 'agnostr-torrent-info-v1',
     sanitizeTorrentFileName(meta.fileName),
     meta.mime.trim() || 'application/octet-stream',
     Math.floor(meta.size),
@@ -477,6 +530,7 @@ export function computeTorrentInfoHash(meta: {
     Math.floor(meta.pieceCount),
     meta.plaintextSha256.trim().toLowerCase(),
     meta.piecesRoot.trim().toLowerCase(),
+    ...(meta.files ? [meta.files.map(({ fileName, mime, size }) => [fileName, mime, size])] : []),
   ])
   return bytesToHex(sha256(utf8Encoder.encode(canonical)))
 }
@@ -530,7 +584,8 @@ export function normalizeTorrentAttachment(
 ): TorrentAttachment | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const obj = raw as Record<string, unknown>
-  if (obj.v !== 1) return null
+  if (obj.v !== 1 && obj.v !== 2) return null
+  if (obj.v === 1 && obj.files !== undefined) return null
 
   const infoHash = typeof obj.infoHash === 'string' ? obj.infoHash.trim().toLowerCase() : ''
   const swarmId = typeof obj.swarmId === 'string' ? obj.swarmId.trim().toLowerCase() : ''
@@ -566,13 +621,21 @@ export function normalizeTorrentAttachment(
     typeof obj.fileName === 'string' ? sanitizeTorrentFileName(obj.fileName) : ''
   if (!fileName) return null
 
-  const rawMime =
-    typeof obj.mime === 'string' && obj.mime.trim().length > 0
-      ? obj.mime.trim().slice(0, 128)
-      : 'application/octet-stream'
-  const mime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;.*)?$/i.test(rawMime)
-    ? rawMime
-    : 'application/octet-stream'
+  const mime = normalizeTorrentMime(obj.mime)
+  let files: TorrentFileEntry[] | undefined
+  if (obj.v === 2) {
+    if (!Array.isArray(obj.files) || obj.files.length < 2 || obj.files.length > MAX_TORRENT_FILES) return null
+    files = []
+    let total = 0
+    for (const entry of obj.files) {
+      if (!entry || typeof entry.fileName !== 'string' || entry.fileName.length > 160 ||
+          typeof entry.mime !== 'string' || entry.mime.length > 128 ||
+          !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > size) return null
+      total += entry.size
+      files.push({ fileName: sanitizeTorrentFileName(entry.fileName), mime: normalizeTorrentMime(entry.mime), size: entry.size })
+    }
+    if (total !== size || fileName !== `${files.length} files` || mime !== 'application/octet-stream') return null
+  }
 
   const encRaw = obj.encryption
   if (!encRaw || typeof encRaw !== 'object' || Array.isArray(encRaw)) return null
@@ -589,6 +652,7 @@ export function normalizeTorrentAttachment(
 
   // Cryptographically verify infoHash and blinded swarmId match the declared fields & key
   const expectedInfoHash = computeTorrentInfoHash({
+    files,
     fileName,
     mime,
     size,
@@ -620,7 +684,8 @@ export function normalizeTorrentAttachment(
   }
 
   return {
-    v: 1,
+    v: obj.v,
+    ...(files ? { files } : {}),
     infoHash,
     swarmId,
     fileName,
@@ -643,7 +708,8 @@ export function normalizeTorrentAttachment(
 
 export function buildTorrentTag(torrent: TorrentAttachment): string[] {
   const wirePayload: TorrentAttachment = {
-    v: 1,
+    v: torrent.v,
+    ...(torrent.files ? { files: torrent.files } : {}),
     infoHash: torrent.infoHash.toLowerCase(),
     swarmId: torrent.swarmId.toLowerCase(),
     fileName: sanitizeTorrentFileName(torrent.fileName),

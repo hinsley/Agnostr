@@ -618,7 +618,7 @@ export interface AgnostrEngine {
   fetchImageAttachmentBlob: (image: ImageAttachment, senderPubkey: string) => Promise<string>
   /** P2P E2EE Torrent Filesharing (no expiry, close downloads anytime, strictly trusted peers) */
   torrents: TorrentEngine
-  sendTorrentAttachment: (file: File, caption?: string, dm?: DmSendContext) => Promise<boolean>
+  sendTorrentAttachment: (files: readonly File[], caption?: string, dm?: DmSendContext) => Promise<boolean>
 
   // Relays & telemetry
   relays: RelayTelemetry[]

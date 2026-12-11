@@ -87,3 +87,15 @@ The Moon uses NASA/JPL's approximate Mean Earth/polar-axis orientation, so its
 near side faces Earth with small date-dependent libration. The map, geohashes
 and overlays keep their standard lunar coordinates. Run
 `npm run test:lunar-orientation` for orbital orientation and UV regression checks.
+
+### P2P file shares
+
+In a chat, choose **Attach → Share Files (P2P Torrent)**. Select several files
+in the picker or reopen it to add more. A share accepts up to eight non-empty
+files, totaling at most 512 MiB. The files travel in one torrent, without
+creating an archive. After the transfer verifies, use **Save Files** to save
+the original files individually.
+
+Multi-file shares require an updated client on both sides. Single-file shares
+still use the existing wire format. Run `npm run test:torrent-files` to check
+manifest integrity, compatibility, and byte-for-byte extraction.

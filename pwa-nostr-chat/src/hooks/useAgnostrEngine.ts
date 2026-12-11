@@ -6712,7 +6712,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // P2P E2EE Torrent Filesharing (creates persistent AES-256-GCM seed & publishes attachment to active DM/Group/Channel)
   const sendTorrentAttachment = useCallback(
-    async (file: File, caption?: string, dm?: DmSendContext): Promise<boolean> => {
+    async (files: readonly File[], caption?: string, dm?: DmSendContext): Promise<boolean> => {
       if (!pool) return false
 
       const view = dm ? { type: 'dm' as const, peerPubkey: dm.peerPubkey } : activeViewRef.current
@@ -6743,7 +6743,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         beginMediaSend()
         try {
           setVoiceSendPhase('encrypting')
-          const torrent = await torrentsEngine.createAndSeedFile(file, ctx)
+          const torrent = await torrentsEngine.createAndSeedFile(files, ctx)
           if (!torrent || identityManager.getWipeGeneration() !== wipeGen) return false
 
           setVoiceSendPhase('publishing')
@@ -6775,7 +6775,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         beginMediaSend()
         try {
           setVoiceSendPhase('encrypting')
-          const torrent = await torrentsEngine.createAndSeedFile(file, ctx)
+          const torrent = await torrentsEngine.createAndSeedFile(files, ctx)
           if (!torrent || identityManager.getWipeGeneration() !== wipeGen) return false
 
           setVoiceSendPhase('publishing')
@@ -6818,7 +6818,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       beginMediaSend()
       try {
         setVoiceSendPhase('encrypting')
-        const torrent = await torrentsEngine.createAndSeedFile(file, ctx)
+        const torrent = await torrentsEngine.createAndSeedFile(files, ctx)
         if (!torrent || identityManager.getWipeGeneration() !== wipeGen) return false
 
         const replyTarget = replyingToRef.current

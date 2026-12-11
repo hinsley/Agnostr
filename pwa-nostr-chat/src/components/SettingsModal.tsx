@@ -3839,7 +3839,7 @@ export function SettingsModal({
               {bitchatEnabled
                 ? 'No active shares, peer seeds, or downloads yet. Click the attach icon in any Bitchat channel, group, or DM composer and choose '
                 : 'No active shares, peer seeds, or downloads yet. Click the attach icon in any group or DM composer and choose '}
-              <strong>Share File (P2P Torrent)</strong> to share any file with no expiry.
+              <strong>Share Files (P2P Torrent)</strong> to share one or more files with no expiry.
             </p>
           </SettingsSection>
         )}

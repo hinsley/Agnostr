@@ -31,7 +31,7 @@ import {
   formatTorrentBytes,
   formatTorrentFallbackText,
   getTorrentFileExtension,
-  MAX_TORRENT_FILE_BYTES,
+  validateTorrentSelection,
 } from '../lib/torrentProtocol'
 import {
   formatVoiceDuration,
@@ -98,7 +98,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [cameraModalOpen, setCameraModalOpen] = useState(false)
   const [pendingImage, setPendingImage] = useState<PreparedImage | null>(null)
   const [preparingImage, setPreparingImage] = useState(false)
-  const [pendingTorrentFile, setPendingTorrentFile] = useState<File | null>(null)
+  const [pendingTorrentFiles, setPendingTorrentFiles] = useState<File[] | null>(null)
   const [seedingTorrent, setSeedingTorrent] = useState(false)
   const [translatingOutgoing, setTranslatingOutgoing] = useState(false)
   const [dragActive, setDragActive] = useState(false)
@@ -108,7 +108,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const cameraInputRef = useRef<HTMLInputElement | null>(null)
   const attachWrapRef = useRef<HTMLDivElement | null>(null)
   const pendingImageRef = useRef<PreparedImage | null>(null)
-  const pendingTorrentFileRef = useRef<File | null>(null)
+  const pendingTorrentFilesRef = useRef<File[] | null>(null)
   const seedingCountRef = useRef<number>(0)
   const composerQueueRef = useRef<KeyedFifoQueue>(new KeyedFifoQueue())
   const translatingCountRef = useRef<number>(0)
@@ -135,15 +135,15 @@ export const Composer: React.FC<ComposerProps> = ({
     setPendingImage(null)
   }, [])
 
-  const clearPendingTorrentFile = useCallback(() => {
-    pendingTorrentFileRef.current = null
-    setPendingTorrentFile(null)
+  const clearPendingTorrentFiles = useCallback(() => {
+    pendingTorrentFilesRef.current = null
+    setPendingTorrentFiles(null)
   }, [])
 
-  const detachPendingTorrentFile = useCallback((): File | null => {
-    const staged = pendingTorrentFileRef.current
-    pendingTorrentFileRef.current = null
-    setPendingTorrentFile(null)
+  const detachPendingTorrentFiles = useCallback((): File[] | null => {
+    const staged = pendingTorrentFilesRef.current
+    pendingTorrentFilesRef.current = null
+    setPendingTorrentFiles(null)
     return staged
   }, [])
 
@@ -245,12 +245,12 @@ export const Composer: React.FC<ComposerProps> = ({
       setAttachMenuOpen(false)
       setCameraModalOpen(false)
       clearPendingImage()
-      clearPendingTorrentFile()
+      clearPendingTorrentFiles()
       setPreparingImage(false)
       dragDepthRef.current = 0
       setDragActive(false)
     }
-  }, [engine.identity.masterPubkey, activeTargetKey, clearPendingImage, clearPendingTorrentFile])
+  }, [engine.identity.masterPubkey, activeTargetKey, clearPendingImage, clearPendingTorrentFiles])
 
   // Close attach-media popover on outside tap/click or Escape
   useEffect(() => {
@@ -445,7 +445,7 @@ export const Composer: React.FC<ComposerProps> = ({
         return
       }
       const prepEpoch = ++contextEpochRef.current
-      clearPendingTorrentFile()
+      clearPendingTorrentFiles()
       setVoiceMode(false)
       setPreparingImage(true)
       try {
@@ -473,33 +473,33 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }
     },
-    [canSign, clearPendingTorrentFile, preparingImage, pushToast]
+    [canSign, clearPendingTorrentFiles, preparingImage, pushToast]
   )
 
-  const stageTorrentFile = useCallback(
-    (file: File) => {
-      if (!canSign) return
-      if (file.size <= 0) {
-        pushToast('warning', 'Empty file', 'Choose a non-empty file to share via P2P.')
-        return
-      }
-      if (file.size > MAX_TORRENT_FILE_BYTES) {
-        pushToast(
-          'warning',
-          'File too large for P2P share',
-          `${file.name} (${formatTorrentBytes(file.size)}) exceeds the ${formatTorrentBytes(MAX_TORRENT_FILE_BYTES)} P2P limit.`
-        )
+  const stageTorrentFiles = useCallback(
+    (files: File[]) => {
+      if (!canSign || !files.length) return
+      const staged = [...(pendingTorrentFilesRef.current ?? []), ...files]
+      const invalid = validateTorrentSelection(staged)
+      if (invalid) {
+        pushToast('warning', 'Cannot add files to P2P share', invalid)
         return
       }
       clearPendingImage()
       setPreparingImage(false)
       setVoiceMode(false)
-      pendingTorrentFileRef.current = file
-      setPendingTorrentFile(file)
+      pendingTorrentFilesRef.current = staged
+      setPendingTorrentFiles(staged)
       requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }))
     },
     [canSign, clearPendingImage, pushToast]
   )
+
+  const removeStagedTorrentFile = (index: number) => {
+    const remaining = (pendingTorrentFilesRef.current ?? []).filter((_, i) => i !== index)
+    pendingTorrentFilesRef.current = remaining.length ? remaining : null
+    setPendingTorrentFiles(pendingTorrentFilesRef.current)
+  }
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -510,11 +510,9 @@ export const Composer: React.FC<ComposerProps> = ({
   }
 
   const handleTorrentFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
+    const files = Array.from(e.target.files ?? [])
     e.target.value = ''
-    if (file) {
-      stageTorrentFile(file)
-    }
+    stageTorrentFiles(files)
   }
 
   const handleTakePhoto = () => {
@@ -598,10 +596,10 @@ export const Composer: React.FC<ComposerProps> = ({
     const dropped = Array.from(e.dataTransfer.files)
     const firstFile = dropped[0]
     if (!firstFile) return
-    if (isSupportedImageFile(firstFile)) {
+    if (dropped.length === 1 && !pendingTorrentFilesRef.current && isSupportedImageFile(firstFile)) {
       void stageImageFile(firstFile)
     } else {
-      stageTorrentFile(firstFile)
+      stageTorrentFiles(dropped)
     }
   }
 
@@ -612,7 +610,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const handleSubmit = (keepFocus = false) => {
     const trimmed = draft.trim()
     const stagedSnapshot = pendingImageRef.current ?? pendingImage
-    const stagedTorrentSnapshot = pendingTorrentFileRef.current ?? pendingTorrentFile
+    const stagedTorrentSnapshot = pendingTorrentFilesRef.current ?? pendingTorrentFiles
     if ((!trimmed && !stagedSnapshot && !stagedTorrentSnapshot) || !canSign) return
 
     const textarea = textareaRef.current
@@ -668,7 +666,15 @@ export const Composer: React.FC<ComposerProps> = ({
     engine.notifyTypingStopped()
 
     if (stagedTorrentSnapshot) {
-      const stagedFile = detachPendingTorrentFile() ?? stagedTorrentSnapshot
+      const stagedFiles = detachPendingTorrentFiles() ?? stagedTorrentSnapshot
+      const submitEpoch = contextEpochRef.current
+      const restoreTorrentIfSafe = () => {
+        restoreDraftIfSafe()
+        if (activeTargetKeyRef.current !== submitTargetKey || submitSeqRef.current !== submitSeq ||
+            contextEpochRef.current !== submitEpoch || pendingTorrentFilesRef.current) return
+        pendingTorrentFilesRef.current = stagedFiles
+        setPendingTorrentFiles(stagedFiles)
+      }
       const caption = trimmed || undefined
       const submitDmContext = dmContext
       setDraft('')
@@ -676,16 +682,16 @@ export const Composer: React.FC<ComposerProps> = ({
       restoreFocusSynchronously()
       adjustSeeding(1)
       void engine
-        .sendTorrentAttachment(stagedFile, caption, submitDmContext)
+        .sendTorrentAttachment(stagedFiles, caption, submitDmContext)
         .then((ok) => {
           if (ok) {
             onSent?.(submitIsViolet)
           } else {
-            restoreDraftIfSafe()
+            restoreTorrentIfSafe()
           }
         })
         .catch(() => {
-          restoreDraftIfSafe()
+          restoreTorrentIfSafe()
         })
         .finally(() => {
           adjustSeeding(-1)
@@ -939,7 +945,7 @@ export const Composer: React.FC<ComposerProps> = ({
       autocomplete.type === 'none' &&
       draft.length === 0 &&
       !pendingImage &&
-      !pendingTorrentFile
+      !pendingTorrentFiles
     ) {
       e.preventDefault()
       onEditPreviousMessage?.()
@@ -947,9 +953,9 @@ export const Composer: React.FC<ComposerProps> = ({
     }
 
     if (e.key === 'Escape') {
-      if (pendingTorrentFile) {
+      if (pendingTorrentFiles) {
         e.preventDefault()
-        clearPendingTorrentFile()
+        clearPendingTorrentFiles()
         return
       }
       if (pendingImage) {
@@ -1188,7 +1194,7 @@ export const Composer: React.FC<ComposerProps> = ({
     ? engine.identity.signMode === 'extension'
       ? 'No NIP-07 extension — switch signer in Settings…'
       : 'Enter a valid nsec key in Settings to send…'
-    : pendingImage || pendingTorrentFile
+    : pendingImage || pendingTorrentFiles
       ? 'Add a caption…'
       : isDm && dmThread
         ? `Message ${dmThread.peerNickname}…`
@@ -1199,9 +1205,10 @@ export const Composer: React.FC<ComposerProps> = ({
             : 'Message…'
 
   const hasContentToSend =
-    draft.trim().length > 0 || pendingImage !== null || pendingTorrentFile !== null
+    draft.trim().length > 0 || pendingImage !== null || pendingTorrentFiles !== null
   const hasTopBanner = Boolean(activeReply)
-  const pendingTorrentExt = pendingTorrentFile ? getTorrentFileExtension(pendingTorrentFile.name) : ''
+  const pendingTorrentExt = pendingTorrentFiles?.length === 1 ? getTorrentFileExtension(pendingTorrentFiles[0].name) : ''
+  const pendingTorrentBytes = pendingTorrentFiles?.reduce((bytes, file) => bytes + file.size, 0) ?? 0
 
   return (
     <div className="ag-composer-dock">
@@ -1236,6 +1243,7 @@ export const Composer: React.FC<ComposerProps> = ({
         <input
           ref={torrentFileInputRef}
           type="file"
+          multiple
           className="sr-only"
           onChange={handleTorrentFileInputChange}
           aria-hidden="true"
@@ -1388,7 +1396,7 @@ export const Composer: React.FC<ComposerProps> = ({
         {/* Outgoing Translation Indicator Strip (Double-Column Translator Mode) */}
         {outgoingTranslateActive && !voiceMode && (
           <div
-            className={`ag-composer-translate-strip ${isViolet ? 'dm' : ''} ${activeReply || pendingImage || pendingTorrentFile ? 'has-next' : ''}`}
+            className={`ag-composer-translate-strip ${isViolet ? 'dm' : ''} ${activeReply || pendingImage || pendingTorrentFiles ? 'has-next' : ''}`}
             role="status"
           >
             <div className="ag-composer-translate-left truncate">
@@ -1419,7 +1427,7 @@ export const Composer: React.FC<ComposerProps> = ({
         {/* Contextual Reply Strip */}
         {activeReply && (
           <div
-            className={`ag-composer-reply-strip ${isViolet ? 'dm' : ''} ${(pendingImage || pendingTorrentFile) && !voiceMode ? 'has-next' : ''}`}
+            className={`ag-composer-reply-strip ${isViolet ? 'dm' : ''} ${(pendingImage || pendingTorrentFiles) && !voiceMode ? 'has-next' : ''}`}
           >
             <div className="ag-composer-reply-left">
               <CornerUpLeft size={14} className="ag-composer-reply-icon" />
@@ -1495,7 +1503,7 @@ export const Composer: React.FC<ComposerProps> = ({
         )}
 
         {/* Staged P2P Torrent File Preview Strip */}
-        {pendingTorrentFile && !voiceMode && (
+        {pendingTorrentFiles && !voiceMode && (
           <div
             className={`ag-composer-file-preview ${isViolet ? 'dm' : ''} ${hasTopBanner ? 'stacked' : ''}`}
             role="region"
@@ -1510,7 +1518,7 @@ export const Composer: React.FC<ComposerProps> = ({
               </div>
               <div className="ag-composer-img-meta">
                 <div className="ag-composer-img-name-row">
-                  <span className="ag-composer-img-name truncate">{pendingTorrentFile.name}</span>
+                  <span className="ag-composer-img-name truncate">{pendingTorrentFiles.length === 1 ? pendingTorrentFiles[0].name : `${pendingTorrentFiles.length} files`}</span>
                   <span
                     className={`ag-badge ${isViolet ? 'dm' : ''}`}
                     title="End-to-end encrypted AES-256-GCM P2P torrent · No automatic expiry"
@@ -1519,10 +1527,22 @@ export const Composer: React.FC<ComposerProps> = ({
                     E2EE P2P
                   </span>
                 </div>
+                {pendingTorrentFiles.length > 1 && (
+                  <ul className="ag-torrent-file-list">
+                    {pendingTorrentFiles.map((file, index) => (
+                      <li key={index}>
+                        <span className="truncate" title={file.name}>{file.name}</span>
+                        <button type="button" className="ag-torrent-btn" onClick={() => removeStagedTorrentFile(index)} aria-label={`Remove ${file.name}`}>
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <div className="ag-composer-img-sub tabular">
                   <span>
-                    {formatTorrentBytes(pendingTorrentFile.size)} · No expiry · Close anytime
-                    {pendingTorrentFile.size > 100 * 1024 * 1024
+                    {formatTorrentBytes(pendingTorrentBytes)} · No expiry · Close anytime
+                    {pendingTorrentBytes > 100 * 1024 * 1024
                       ? ' · Large file (keep tab open while peers download)'
                       : ''}
                   </span>
@@ -1534,9 +1554,9 @@ export const Composer: React.FC<ComposerProps> = ({
               className="ag-composer-img-discard"
               onPointerDown={keepTextareaFocused}
               onMouseDown={keepTextareaFocused}
-              onClick={clearPendingTorrentFile}
-              title="Discard file (Esc)"
-              aria-label="Discard staged file"
+              onClick={clearPendingTorrentFiles}
+              title="Discard P2P files (Esc)"
+              aria-label="Discard staged P2P files"
             >
               <X size={15} />
             </button>
@@ -1571,7 +1591,7 @@ export const Composer: React.FC<ComposerProps> = ({
           />
         ) : (
           <form
-            className={`ag-composer-bar ${isViolet ? 'dm' : ''} ${activeReply || pendingImage || pendingTorrentFile || outgoingTranslateActive ? 'with-strip' : ''}`}
+            className={`ag-composer-bar ${isViolet ? 'dm' : ''} ${activeReply || pendingImage || pendingTorrentFiles || outgoingTranslateActive ? 'with-strip' : ''}`}
             onSubmit={(e) => {
               e.preventDefault()
               handleSubmit(true)
@@ -1626,7 +1646,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       <FileUp size={16} />
                     </span>
                     <span className="ag-attach-menu-copy">
-                      <span className="ag-attach-menu-label">Share File (P2P Torrent)</span>
+                      <span className="ag-attach-menu-label">Share Files (P2P Torrent)</span>
                       <span className="ag-attach-menu-sub">E2EE · Any file · No expiry</span>
                     </span>
                   </button>
@@ -1654,7 +1674,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               <button
                 type="button"
-                className={`ag-composer-icon-btn ${isViolet ? 'dm' : ''} ${pendingImage || pendingTorrentFile || attachMenuOpen ? 'active' : ''}`}
+                className={`ag-composer-icon-btn ${isViolet ? 'dm' : ''} ${pendingImage || pendingTorrentFiles || attachMenuOpen ? 'active' : ''}`}
                 disabled={!canSign || preparingImage}
                 onPointerDown={keepTextareaFocused}
                 onMouseDown={keepTextareaFocused}
@@ -1712,7 +1732,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 onClick={() => {
                   setAttachMenuOpen(false)
                   clearPendingImage()
-                  clearPendingTorrentFile()
+                  clearPendingTorrentFiles()
                   setPreparingImage(false)
                   engine.notifyTypingStopped()
                   setVoiceMode(true)

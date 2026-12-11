@@ -186,7 +186,7 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
                   onClick={() => void torrents.saveLocalFile(swarmId)}
                 >
                   <Download size={12} aria-hidden="true" />
-                  <span>Save</span>
+                  <span>{share.files ? 'Save Files' : 'Save'}</span>
                 </button>
               )}
 
@@ -231,7 +231,7 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
                   onClick={() => void torrents.saveLocalFile(swarmId)}
                 >
                   <Download size={12} aria-hidden="true" />
-                  <span>Save</span>
+                  <span>{share.files ? 'Save Files' : 'Save'}</span>
                 </button>
               )}
 

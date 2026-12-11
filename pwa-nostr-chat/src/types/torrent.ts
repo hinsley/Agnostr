@@ -33,8 +33,16 @@ export interface TorrentEncryption {
   noncePrefixB64: string
 }
 
+export interface TorrentFileEntry {
+  fileName: string
+  mime: string
+  size: number
+}
+
 export interface TorrentAttachment {
-  v: 1
+  v: 1 | 2
+  /** Ordered files in v2; their sizes define contiguous offsets in the piece stream. */
+  files?: TorrentFileEntry[]
   /** 64-hex canonical infoHash binding file metadata + piece Merkle root + plaintext hash */
   infoHash: string
   /** 32-hex blinded swarm routing identifier derived from infoHash + fileKey */
@@ -55,6 +63,7 @@ export interface TorrentAttachment {
 }
 
 export interface TorrentShareRecord {
+  files?: TorrentFileEntry[]
   infoHash: string
   swarmId: string
   fileName: string
@@ -127,7 +136,7 @@ export interface TorrentEngine {
   sharesModalOpen: boolean
   setSharesModalOpen: (open: boolean) => void
   createAndSeedFile: (
-    file: File,
+    files: readonly File[],
     ctx: TorrentCreateScopeContext
   ) => Promise<TorrentAttachment | null>
   requestDownload: (
@@ -140,6 +149,9 @@ export interface TorrentEngine {
   cancelPendingDownload: () => void
   cancelDownload: (swarmId: string) => void
   saveLocalFile: (swarmId: string) => Promise<boolean>
+  pendingSaveShareId: string | null
+  closePendingSave: () => void
+  prepareLocalFile: (swarmId: string, fileIndex: number) => Promise<Blob | null>
   closeShareDownloads: (swarmId: string) => Promise<void>
   reopenShareDownloads: (swarmId: string) => Promise<void>
   deleteShareLocalData: (swarmId: string) => Promise<void>
