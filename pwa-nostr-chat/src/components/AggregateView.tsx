@@ -240,6 +240,61 @@ function detectClientOs(): InstallOs {
   return 'macos'
 }
 
+function desktopOs(): InstallOs | null {
+  if (typeof navigator === 'undefined' || /android|iphone|ipad|ipod/i.test(navigator.userAgent)) return null
+  const os = detectClientOs()
+  if (os === 'macos' && navigator.maxTouchPoints > 1) return null
+  return os
+}
+
+function useLocalComputerCheck({ aggregate, identity }: AgnostrEngine) {
+  const { hosts, checkHostLocality, activeSession } = aggregate
+  const os = desktopOs()
+  const eligible = !activeSession && os && identity.signMode !== 'extension'
+    ? hosts.filter(h => h.authorized && h.online && h.os === os && h.capabilities.includes('locality-v1'))
+    : []
+  const ids = eligible.map(h => h.hostPubkey).sort().join(',')
+  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set())
+
+  useEffect(() => {
+    if (!ids) return
+    let live = true
+    const hosts = ids.split(',')
+    const timers = new Set<number>()
+    const finish = (id: string) => {
+      if (live) setChecked(prev => prev.has(id) ? prev : new Set(prev).add(id))
+    }
+    const check = async (id: string, attempt = 0) => {
+      if (!live || document.hidden) return
+      const result = await checkHostLocality(id)
+      if (!live) return
+      finish(id)
+      if (result === null && attempt < 2) {
+        timers.add(window.setTimeout(() => void check(id, attempt + 1), 35_000 * (attempt + 1)))
+      }
+    }
+    const start = () => {
+      if (document.hidden) return
+      for (const timer of timers) window.clearTimeout(timer)
+      timers.clear()
+      // Keep setup and storage usable if an online announcement outlives the connection.
+      timers.add(window.setTimeout(() => hosts.forEach(finish), 6500))
+      for (const id of hosts) void check(id)
+    }
+    start()
+    document.addEventListener('visibilitychange', start)
+    window.addEventListener('online', start)
+    return () => {
+      live = false
+      for (const timer of timers) window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', start)
+      window.removeEventListener('online', start)
+    }
+  }, [checkHostLocality, ids])
+
+  return eligible.filter(h => !h.isLocalMachine && !checked.has(h.hostPubkey)).map(h => h.hostPubkey)
+}
+
 function detectCoarsePointer(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
   return window.matchMedia('(pointer: coarse)').matches
@@ -3644,7 +3699,8 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     sortedHosts.some((host) => host.isLocalMachine) ||
     aggregate.pendingHosts.some((host) => host.isLocalMachine) ||
     aggregate.androidHost.enabled
-  const localOs = isMobileViewport ? null : detectClientOs()
+  const checkingLocal = useLocalComputerCheck(engine)
+  const showSetup = !hasLocalHost && checkingLocal.length === 0
 
   const outdatedHosts = useMemo(
     () => sortedHosts.filter((h) => h.updateAvailable),
@@ -3855,7 +3911,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
               <span className="ag-agg-hide-sm">Refresh</span>
             </button>
 
-            {!hasLocalHost && (
+            {showSetup && (
               <button
                 type="button"
                 className="ag-agg-btn primary"
@@ -4279,7 +4335,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
               </div>
 
               <div className="ag-agg-empty-actions">
-                {!hasLocalHost && (
+                {showSetup && (
                   <button
                     type="button"
                     className="ag-agg-btn primary lg"
@@ -4700,21 +4756,6 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                               </span>
                             </button>
                           )}
-
-                          {(host.isLocalMachine || (!hasLocalHost && host.os === localOs)) && (
-                            <button
-                              type="button"
-                              className="ag-agg-not-local-btn"
-                              onClick={() => {
-                                onPlaySound?.('click')
-                                aggregate.setHostIsLocalMachine(host.hostPubkey, !host.isLocalMachine)
-                              }}
-                            >
-                              {host.isLocalMachine
-                                ? isAndroidCard ? 'Not this device?' : 'Not this computer?'
-                                : 'Mark as this computer'}
-                            </button>
-                          )}
                         </div>
                       )}
                     </article>
@@ -4818,7 +4859,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
               <PersonalCloud
                 key={`${engine.identity.masterPubkey}:${engine.identity.signMode}`}
                 engine={engine}
-                localOs={hasLocalHost ? null : localOs}
+                checkingLocal={checkingLocal}
                 onBusyChange={setCloudBusy}
               />
             </React.Suspense>

@@ -1158,6 +1158,20 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setLocalHostPubkeys(Array.from(next))
   }, [])
 
+  const checkHostLocality = useCallback(async (hostPubkey: string) => {
+    const live = livePresenceRef.current[hostPubkey]
+    if (!live?.capabilities.includes('locality-v1') ||
+        Date.now() - live.lastSeenAt > AGGREGATE_PRESENCE_TTL_MS ||
+        identityManager.getSignMode() === 'extension') return null
+    const deviceId = live.deviceId
+    const result = await cloud.checkLocality(hostPubkey)
+    if (result === null || myPubkeyRef.current !== myPubkey ||
+        livePresenceRef.current[hostPubkey]?.deviceId !== deviceId ||
+        !authorizedRecordsRef.current.some(h => h.hostPubkey === hostPubkey)) return null
+    setHostIsLocalMachine(hostPubkey, result)
+    return result
+  }, [cloud, identityManager, myPubkey, setHostIsLocalMachine])
+
   const clearHostUpdateTimer = useCallback((hostPk: string) => {
     const existing = updateTimersRef.current.get(hostPk)
     if (existing !== undefined) {
@@ -2692,7 +2706,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
           const announcedName = payload.name.trim()
           const fallbackLabel = !announcedName ? pairing.suggestedName || undefined : undefined
           const ok = await authorizeHostInternal(senderPubkey, fallbackLabel, payload)
-          if (ok && pairing.isThisComputer) {
+          if (ok && pairing.isThisComputer && !payload.capabilities.includes('locality-v1')) {
             setHostIsLocalMachine(senderPubkey, true)
           }
           if (ok && !alreadyMatched) {
@@ -3945,7 +3959,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       disconnectAndroidHostSession,
       openAndroidAccessibilitySettings,
       refreshAndroidHostStatus,
-      setHostIsLocalMachine,
+      checkHostLocality,
       updateHost,
       updateAllOutdatedHosts,
       clearHostUpdateError,
@@ -4009,7 +4023,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       disconnectAndroidHostSession,
       openAndroidAccessibilitySettings,
       refreshAndroidHostStatus,
-      setHostIsLocalMachine,
+      checkHostLocality,
       updateHost,
       updateAllOutdatedHosts,
       clearHostUpdateError,

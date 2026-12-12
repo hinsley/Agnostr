@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { generateSecretKey } from 'nostr-tools'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools'
+import { buildAggregateSignalTemplate, parseAggregateSignalEvent, LATEST_AGGREGATE_HOST_VERSION } from '../src/lib/aggregateProtocol.ts'
 
 const base = new URL(process.argv[2] || 'http://127.0.0.1:4175/')
 assert.equal(base.hostname, '127.0.0.1')
@@ -52,7 +53,12 @@ try {
     throw Error('Timed out: ' + input + '\n' + await run(() => document.body.innerText.slice(-2000)))
   }
   await cdp('Page.enable')
-  const setup = secret => {
+  const ownerKey = generateSecretKey()
+  const secretKey = generateSecretKey()
+  const host = { mode: 'local', pubkey: getPublicKey(secretKey), secretKey }
+  const setup = ({ secret, hostPubkey }) => {
+    window.hostSubscriptions = new Map()
+    window.hostEvents = new Map()
     window.capturedSubFilters = []
     window.WebSocket = class extends EventTarget {
       static CONNECTING = 0
@@ -66,13 +72,19 @@ try {
       send(raw) {
         const [type, id, ...filters] = JSON.parse(raw)
         if (type === 'REQ') window.capturedSubFilters.push(...filters)
+        if (type === 'REQ' && filters.some(f => f.kinds?.includes(25058))) window.hostSubscriptions.set(id, this)
+        if (type === 'CLOSE') window.hostSubscriptions.delete(id)
+        if (type === 'EVENT' && id.kind === 25058) {
+          window.hostEvents.set(id.id, id)
+          queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(['OK', id.id, true, 'accepted']) })))
+        }
         if (type === 'REQ') queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(['EOSE', id]) })))
       }
       close() { this.readyState = 3 }
     }
     const os = navigator.platform.startsWith('Win') ? 'windows' : navigator.platform.startsWith('Linux') ? 'linux' : 'macos'
     localStorage.setItem('agnostr:v1:aggregate_hosts', JSON.stringify([{
-      hostPubkey: 'a'.repeat(64), os, name: 'Saved workstation', version: '0.2.9',
+      hostPubkey, os, name: 'Saved workstation', version: '0.2.9',
       addedAt: Date.now(), capabilities: ['remote-update'],
     }, {
       hostPubkey: 'b'.repeat(64), os: 'android', name: 'Phone', version: '0.2.9',
@@ -83,7 +95,8 @@ try {
     localStorage.setItem('agnostr:v2:active_geohash', 'u4pr')
     localStorage.setItem('agnostr_bitchat_radar_mode', 'list')
   }
-  await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setup})(${JSON.stringify(Buffer.from(generateSecretKey()).toString('hex'))})` })
+  const fixture = { secret: Buffer.from(ownerKey).toString('hex'), hostPubkey: host.pubkey }
+  await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setup})(${JSON.stringify(fixture)})` })
   if (mobile) {
     await cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 650, deviceScaleFactor: 1, mobile: true })
     await cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
@@ -160,6 +173,7 @@ try {
     .filter(el => el.textContent.trim() === 'Set Up This Computer').length
   assert.equal(await run(setupCount), 1)
   assert.equal(await run(() => document.querySelectorAll('.ag-agg-device-card .ag-agg-update-btn').length), 1)
+  assert.equal(await run(() => /Mark as this computer|Not this computer/.test(document.body.innerText)), false)
   const selectSection = name => run(label => Array.from(document.querySelectorAll('.ag-agg-sections button'))
     .find(button => button.textContent === label).click(), name)
   const inspectCloud = async () => {
@@ -173,8 +187,14 @@ try {
   assert.deepEqual(await inspectCloud(), ['This device', 'Phone', 'Saved workstation'])
   await selectSection('Computers')
   await wait(() => !!document.querySelector('.ag-agg-device-card'))
+  const setLocalRecord = keys => {
+    const key = 'agnostr:v1:aggregate_local_hosts'
+    const newValue = JSON.stringify(keys)
+    localStorage.setItem(key, newValue)
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue }))
+  }
   if (!mobile) {
-    await run(() => document.querySelector('.ag-agg-not-local-btn').click())
+    await run(setLocalRecord, [host.pubkey])
     await wait(() => !!document.querySelector('.ag-agg-device-card.is-local'))
     assert.equal(await run(setupCount), 0)
     assert.ok(await run(() => !!document.querySelector('.ag-agg-device-card .ag-agg-update-btn')))
@@ -184,9 +204,61 @@ try {
     assert.match(await run(() => document.querySelector('.ac-libraries button:disabled').textContent), /Offline/)
     await run(() => window.dispatchEvent(new Event('agnostr:back', { cancelable: true })))
     await wait(() => !!document.querySelector('.ag-agg-device-card.is-local'))
-    await run(() => document.querySelector('.ag-agg-not-local-btn').click())
+    await run(setLocalRecord, [])
     await wait(() => !document.querySelector('.ag-agg-device-card.is-local'))
     assert.equal(await run(setupCount), 1)
+
+    // Simulate a host coming online after a fresh browser has synced the owner's computer list.
+    const sendHostEvent = async payload => {
+      const template = await buildAggregateSignalTemplate({
+        senderMaterial: host, targetPubkey: getPublicKey(ownerKey), payload: { ...payload, v: 1, ts: Date.now() },
+      })
+      await run(event => {
+        for (const [id, socket] of window.hostSubscriptions) {
+          socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(['EVENT', id, event]) }))
+        }
+      }, finalizeEvent(template, secretKey))
+    }
+    const sdp = 'v=0\r\na=fingerprint:sha-256 ' + Array(32).fill('ab').join(':') + '\r\n'
+    const os = await run(sdp => {
+      window.hostEvents.clear()
+      window.hostOps = []
+      window.RTCPeerConnection = class {
+        iceGatheringState = 'complete'
+        createDataChannel() {
+          const channel = {
+            readyState: 'open',
+            close() {},
+            send(raw) {
+              const { op } = JSON.parse(raw)
+              window.hostOps.push(op)
+              const bytes = new TextEncoder().encode(JSON.stringify({ sameMachine: true }))
+              channel.onmessage({ data: JSON.stringify({ ok: true, size: bytes.length }) })
+              channel.onmessage({ data: bytes.buffer })
+            },
+          }
+          return this.channel = channel
+        }
+        async createOffer() { return { sdp, type: 'offer' } }
+        async setLocalDescription(desc) { this.localDescription = desc }
+        async setRemoteDescription() { this.channel.onopen() }
+        close() {}
+      }
+      return navigator.platform.startsWith('Win') ? 'windows' : navigator.platform.startsWith('Linux') ? 'linux' : 'macos'
+    }, sdp)
+    await sendHostEvent({ type: 'presence', deviceId: '123456789abcdef0', name: 'Saved workstation',
+      os, version: LATEST_AGGREGATE_HOST_VERSION, capabilities: ['locality-v1', 'cloud-disabled'], displays: [], busy: false })
+    await wait(() => window.hostEvents.size > 0)
+    const outgoing = await run(() => Array.from(window.hostEvents.values()))
+    const signals = await Promise.all(outgoing.map(event => parseAggregateSignalEvent(event, host)))
+    const offer = signals.find(event => event?.payload.type === 'cloud-offer')
+    assert.equal(offer?.senderPubkey, getPublicKey(ownerKey))
+    await sendHostEvent({ type: 'cloud-answer', sessionId: offer.payload.sessionId, sdp })
+    await wait(() => !!document.querySelector('.ag-agg-device-card.is-local'))
+    assert.equal(await run(setupCount), 0)
+    assert.deepEqual(await inspectCloud(), ['Saved workstation', 'Phone'])
+    assert.deepEqual(await run(() => window.hostOps), ['locality'])
+    assert.deepEqual(await run(() => JSON.parse(localStorage.getItem('agnostr:v1:aggregate_local_hosts'))), [host.pubkey])
   }
   console.log(`PASS ${mobile ? '320px phone' : 'desktop'}: stable order and positions, focus, preserved view, and workspace navigation`)
 } finally {

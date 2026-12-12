@@ -17,6 +17,7 @@ interface Options {
 }
 
 type Request =
+  | { op: 'locality' }
   | { op: 'stat' }
   | { op: 'list'; after: string }
   | { op: 'get' | 'remove'; id: string }
@@ -171,7 +172,7 @@ class CloudSession {
               if (header.size !== 0) throw new Error()
             } else {
               checkSize(header.size)
-              if (request.op === 'stat' && header.size > 1024) throw new Error()
+              if ((request.op === 'stat' || request.op === 'locality') && header.size > 1024) throw new Error()
               if (request.op === 'list' && header.size > 128 * 1024) throw new Error()
             }
             data = new Uint8Array(header.size)
@@ -204,6 +205,7 @@ export class CloudHostTransport implements CloudHostClient {
   private readonly options: Options
   private readonly sessions = new Map<string, CloudSession>()
   private readonly queue = new Map<string, Promise<void>>()
+  private readonly checks = new Map<string, { expires: number; result: Promise<boolean | null> }>()
   private generation = 0
 
   constructor(options: Options) {
@@ -218,6 +220,9 @@ export class CloudHostTransport implements CloudHostClient {
   }
 
   closeUnauthorized() {
+    for (const host of this.checks.keys()) {
+      if (!this.options.authorize(host)) this.checks.delete(host)
+    }
     for (const [key, session] of this.sessions) {
       if (!key.startsWith('pickup-') && !this.options.authorize(key)) {
         session.close()
@@ -228,6 +233,7 @@ export class CloudHostTransport implements CloudHostClient {
   closeAll() {
     this.generation++
     for (const session of this.sessions.values()) session.close()
+    this.checks.clear()
     this.sessions.clear()
     this.queue.clear()
   }
@@ -264,6 +270,23 @@ export class CloudHostTransport implements CloudHostClient {
     } finally {
       if (this.queue.get(key) === done) this.queue.delete(key)
     }
+  }
+
+  async checkLocality(host: string): Promise<boolean | null> {
+    if (!this.options.authorize(host)) return null
+    const cached = this.checks.get(host)
+    if (cached && cached.expires > Date.now()) return cached.result
+
+    // Share the data channel with storage requests and coalesce repeated presence announcements.
+    const result = this.run(host, { op: 'locality' }).then(bytes => {
+      const reply = JSON.parse(decoder.decode(bytes))
+      return typeof reply?.sameMachine === 'boolean' ? reply.sameMachine as boolean : null
+    }).catch(() => null)
+    const entry = { result, expires: Infinity }
+    this.checks.set(host, entry)
+    const value = await result
+    entry.expires = Date.now() + (value === null ? 30_000 : 300_000)
+    return value
   }
 
   async stat(host: string) {

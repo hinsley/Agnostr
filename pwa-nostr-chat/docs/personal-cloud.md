@@ -15,8 +15,10 @@ persistent storage** asks the browser to reduce automatic eviction.
 When Aggregate recognizes a local host, the computer has one device card.
 Choose **This browser** for local files or **Aggregate Host** to make files
 available to other devices. Each library has its own encrypted index.
-If the host was paired elsewhere, select **Mark as this computer** on its
-card under **Computers**. Use **Not this computer?** to undo that choice.
+Aggregate Host 0.3.2 and later check for a local browser automatically
+over the owner's authenticated data channel. A confirmed match stays in
+that browser during restarts. A relayed connection or an offline host
+can delay first recognition until a direct connection is available.
 
 For a computer that stays available while your phone is asleep, install
 [Aggregate Host 0.3.1 or newer](../../aggregate-host/README.md#personal-cloud-and-file-pickup)

@@ -9,8 +9,9 @@ key locally from your profile’s private key. Back up your profile key
 from another device.
 
 Select **This device** or a paired [Aggregate Host](aggregate-host/README.md#personal-cloud-and-file-pickup)
-running version 0.3.1 or newer. When the host runs on this computer,
-choose **This browser** or **Aggregate Host** under the same device card.
+running version 0.3.1 or newer. Starting in 0.3.2, Aggregate automatically
+recognizes the host on this computer. Choose **This browser** or
+**Aggregate Host** under the same device card.
 **Add files** and **Back up chats** save to that location only.
 For redundancy, open a file’s **Copies** panel, choose
 a different computer and select **Add copy**. Browse the other computer

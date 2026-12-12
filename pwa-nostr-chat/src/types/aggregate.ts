@@ -252,7 +252,7 @@ export interface AggregateEngine {
   addHostByNpub: (npubOrHex: string, customLabel?: string) => Promise<{ ok: boolean; error?: string }>
   renameHost: (hostPubkey: string, label: string) => Promise<void>
   removeHost: (hostPubkey: string) => Promise<void>
-  setHostIsLocalMachine: (hostPubkey: string, isLocal: boolean) => void
+  checkHostLocality: (hostPubkey: string) => Promise<boolean | null>
   updateSettings: (patch: AggregateSettingsPatch) => Promise<void>
   setHostPreferredDisplay: (hostPubkey: string, displayIndex: number) => Promise<void>
   setHostPreferredQuality: (hostPubkey: string, preset: AggregateQualityPreset) => Promise<void>

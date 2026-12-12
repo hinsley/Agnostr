@@ -44,9 +44,10 @@ const frameSize = 16 * 1024
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const sharedId = token => hash(Buffer.from(token, 'hex'))
 
-function mockHost(t) {
+function mockHost(t, sameMachine = true) {
   const objects = new Map()
   const offers = []
+  const requests = []
   let authorized = true
   class Peer {
     iceGatheringState = 'complete'
@@ -93,7 +94,9 @@ function mockHost(t) {
       }
       const req = JSON.parse(message)
       assert.ok(!this.writing)
+      requests.push(req.op)
       switch (req.op) {
+        case 'locality': return this.reply({ sameMachine })
         case 'stat': {
           const usedBytes = [...objects.values()].reduce((sum, { bytes }) => sum + bytes.length, 0)
           return this.reply({ usedBytes, availableBytes: 500000 - usedBytes, capacityBytes: 500000 })
@@ -135,7 +138,28 @@ function mockHost(t) {
     client.closeAll()
     globalThis.RTCPeerConnection = old
   })
-  return { client, offers, objects, revoke() { authorized = false; client.closeUnauthorized() } }
+  return { client, offers, objects, requests, revoke() { authorized = false; client.closeUnauthorized() } }
+}
+
+test('local computer detection uses the owner channel, coalesces requests and stops on revocation', async t => {
+  const { client, offers, requests, revoke } = mockHost(t)
+  const [a, b, stats] = await Promise.all([client.checkLocality(host), client.checkLocality(host), client.stat(host)])
+  assert.equal(a, true)
+  assert.equal(b, true)
+  assert.equal(stats.usedBytes, 0)
+  assert.equal(await client.checkLocality(host), true)
+  assert.deepEqual(requests, ['locality', 'stat'])
+  assert.deepEqual(offers.map(o => o.type), ['cloud-offer'])
+  revoke()
+  assert.equal(await client.checkLocality(host), null)
+  assert.equal(offers.length, 1)
+})
+
+for (const answer of [false, null, 'true', 1]) {
+  test(`locality response ${JSON.stringify(answer)} cannot mark a remote computer as local`, async t => {
+    const { client } = mockHost(t, answer)
+    assert.equal(await client.checkLocality(host), answer === false ? false : null)
+  })
 }
 
 test('serialized framed requests reuse an authenticated connection and preserve CAS errors', async (t) => {

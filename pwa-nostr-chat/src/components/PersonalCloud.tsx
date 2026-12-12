@@ -54,9 +54,9 @@ async function downloadFile(vault: PersonalVault, entry: CloudEntry, progress: (
   }
 }
 
-export default function PersonalCloud({ engine, localOs, onBusyChange }: {
+export default function PersonalCloud({ engine, checkingLocal, onBusyChange }: {
   engine: AgnostrEngine
-  localOs: 'macos' | 'linux' | 'windows' | null
+  checkingLocal: readonly string[]
   onBusyChange: (busy: boolean) => void
 }) {
   const { aggregate, identity, deviceSync } = engine
@@ -94,14 +94,14 @@ export default function PersonalCloud({ engine, localOs, onBusyChange }: {
     return () => { live = false; abort.current?.abort() }
   }, [getProfileCloudKey])
 
-  const devices = cloudDevices(aggregate.hosts)
+  const devices = cloudDevices(aggregate.hosts.filter(h =>
+    h.hostPubkey === location || !checkingLocal.includes(h.hostPubkey)))
   const locations = devices.flatMap(d => d.locations)
   const selectedDevice = devices.find(d => d.locations.some(l => l.id === location))
   const targets = locations.filter(l => !l.problem)
   const locationIds = targets.map(l => l.id).sort().join(',')
   const selected = locations.find(l => l.id === location)
   const active = selected && !selected.problem
-  const canMarkLocal = localOs && aggregate.hosts.some(h => h.authorized && h.hostPubkey === location && h.os === localOs)
   const storeFor = useCallback((id: string) => ({
     ...(id === 'local' ? localCloudStore(owner) : hostStore(cloud, id)),
     journal: uploadJournal(owner, `profile/${id}`),
@@ -207,10 +207,7 @@ export default function PersonalCloud({ engine, localOs, onBusyChange }: {
           </button>
         })}
       </div>
-      {canMarkLocal && <div className="ac-row">
-        <button disabled={busy} onClick={() => aggregate.setHostIsLocalMachine(location, true)}>Mark as this computer</button>
-        <small className="ac-grow">Group this host with the browser if both run on this computer.</small>
-      </div>}
+      {checkingLocal.length > 0 && <small role="status">Checking which storage is on this computer…</small>}
       {selected && selectedDevice && selectedDevice.locations.length > 1 && <div className="ac-libraries">
         <div role="group" aria-label="Storage on this computer" className="ac-row">
           {selectedDevice.locations.map(l => <button key={l.id} disabled={busy || !!l.problem}
@@ -245,7 +242,7 @@ export default function PersonalCloud({ engine, localOs, onBusyChange }: {
       </details>}
       <details>
         <summary>Connect another computer</summary>
-        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host 0.3.1 or newer</a> on a computer you own, pair it under Computers, then refresh here. Use the same Agnostr profile on your other devices. Keep the host running for remote access. Use Cloud Storage in its tray menu to choose a folder and limit.</small>
+        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host {aggregate.latestHostVersion}</a> on a computer you own, pair it under Computers, then refresh here. Use the same Agnostr profile on your other devices. Keep the host running for remote access. Use Cloud Storage in its tray menu to choose a folder and limit.</small>
       </details>
     </section>
 

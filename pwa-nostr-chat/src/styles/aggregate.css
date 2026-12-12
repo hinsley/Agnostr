@@ -823,24 +823,6 @@
   flex-shrink: 0;
 }
 
-.ag-agg-not-local-btn {
-  padding: 0.2rem 0.35rem;
-  border-radius: var(--radius-sm);
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--text-muted);
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color var(--dur-fast) ease;
-}
-
-.ag-agg-not-local-btn:hover {
-  color: var(--text-primary);
-  text-decoration: underline;
-}
-
 .ag-agg-device-status-row {
   display: flex;
   align-items: center;

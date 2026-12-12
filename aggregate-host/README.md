@@ -94,6 +94,12 @@ computer must be awake, online and running the daemon. The sender's browser
 can be closed, and no screen capture or desktop session is needed. Devices
 need at least one common signaling relay and a working WebRTC route.
 
+Starting in 0.3.2, the owner's browser can check whether a paired host
+runs on the same machine. The host checks the selected direct WebRTC
+connection and returns a yes, no or unknown result. This works with cloud
+storage turned off and opens no desktop session. Guest and file pickup
+connections have no access to this check.
+
 The client derives an AES key locally from the Agnostr profile’s private
 key and encrypts files and their index before upload. Back up the profile’s
 private key (`nsec`). The daemon stores ciphertext, opaque object
