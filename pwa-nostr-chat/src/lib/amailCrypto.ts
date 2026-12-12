@@ -115,6 +115,8 @@ export function sanitizeAmailAttachments(raw: unknown, senderPubkey?: string): A
     if (rec.kind === 'torrent') {
       const torrent = normalizeTorrentAttachment(rec.torrent, senderPubkey)
       if (!torrent || !torrent.senderPubkey || seenIds.has(torrent.swarmId)) continue
+      const host = (rec.torrent as { pickupHost?: unknown }).pickupHost
+      if (typeof host === 'string' && /^[0-9a-f]{64}$/i.test(host)) torrent.pickupHost = host.toLowerCase()
       seenIds.add(torrent.swarmId)
       clean.push(mailTorrentAttachment(torrent))
       continue
@@ -221,6 +223,9 @@ export function outgoingAmailAttachments(raw: AmailAttachment[] | undefined, sen
   }
   // Keep the list of file descriptors small even when a message includes several multi-file shares.
   const torrents = clean.filter(att => att.kind === 'torrent')
+  if (torrents.some(att => att.torrent.pickupHost !== torrents[0].torrent.pickupHost)) {
+    throw new Error('Choose one Personal Cloud host for all files in this message.')
+  }
   if (utf8Encoder.encode(JSON.stringify(torrents)).byteLength > 12 * 1024) {
     throw new Error('Too many file details for one Agmail. Split the torrents across messages.')
   }

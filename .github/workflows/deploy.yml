@@ -72,6 +72,10 @@ jobs:
         working-directory: pwa-nostr-chat
         run: node --experimental-strip-types --test scripts/check-device-sync.mjs scripts/check-private-dm-actions.mjs scripts/check-chat-delivery.mjs
 
+      - name: Encrypted storage, group recovery and Agmail tests
+        working-directory: pwa-nostr-chat
+        run: npm run test:cloud && npm run test:group-retrieval && npm run test:agmail-torrents
+
       - name: Globe route regression tests
         working-directory: pwa-nostr-chat
         run: node --experimental-strip-types --test scripts/check-globe-routes.mjs

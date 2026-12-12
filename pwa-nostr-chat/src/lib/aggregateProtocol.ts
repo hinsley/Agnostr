@@ -225,6 +225,8 @@ export interface AggregateGuestInviteStatusSignal {
 }
 
 export type AggregateSignalPayload =
+  | { v: 1; type: 'cloud-offer' | 'cloud-answer'; sessionId: string; sdp: string; ts: number }
+  | { v: 1; type: 'pickup-offer'; sessionId: string; sdp: string; token: string; ts: number }
   | AggregatePresencePayload
   | AggregatePingHostsPayload
   | AggregateConnectOfferPayload
@@ -1049,6 +1051,21 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
     }
     case 'ping-hosts':
       return { v: 1, type: 'ping-hosts', ts }
+    case 'cloud-offer':
+    case 'cloud-answer':
+    case 'pickup-offer': {
+      const { sessionId, sdp, token } = r
+      if (
+        typeof sessionId !== 'string' || !/^[a-f0-9]{32}$/.test(sessionId) ||
+        typeof sdp !== 'string' || !sdp || sdp.length > 32768 ||
+        extractSdpDtlsFingerprints(sdp).length === 0
+      ) return null
+      if (r.type === 'pickup-offer') {
+        if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return null
+        return { v: 1, type: r.type, sessionId, sdp, token, ts }
+      }
+      return { v: 1, type: r.type, sessionId, sdp, ts }
+    }
     case 'connect-offer': {
       if (
         typeof r.sessionId !== 'string' ||

@@ -207,7 +207,26 @@ export interface AggregateSettingsPatch {
   touchBarCollapsed?: boolean
 }
 
+export interface CloudHostInventory {
+  capacityBytes: number
+  availableBytes: number
+  usedBytes: number
+  objects: { id: string; size: number; updatedAt: number }[]
+}
+
+export interface CloudHostClient {
+  stat(host: string): Promise<Omit<CloudHostInventory, 'objects'>>
+  list(host: string): Promise<CloudHostInventory>
+  get(host: string, id: string): Promise<Uint8Array>
+  /** Omit the digest to replace, pass null to create, or require the current SHA-256. */
+  put(host: string, id: string, bytes: Uint8Array, expectedSha256?: string | null): Promise<void>
+  remove(host: string, id: string): Promise<void>
+  putShared(host: string, token: string, bytes: Uint8Array): Promise<string>
+  pickup(host: string, token: string): Promise<Uint8Array>
+}
+
 export interface AggregateEngine {
+  cloud: CloudHostClient
   active: boolean
   activate: () => void
   myPubkey: string

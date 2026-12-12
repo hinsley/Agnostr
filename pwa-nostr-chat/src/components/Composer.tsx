@@ -1,3 +1,4 @@
+import { OutboxPanel } from './OutboxPanel'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
@@ -607,7 +608,7 @@ export const Composer: React.FC<ComposerProps> = ({
     e.preventDefault()
   }
 
-  const handleSubmit = (keepFocus = false) => {
+  const handleSubmit = (keepFocus = false, scheduledAt?: number) => {
     const trimmed = draft.trim()
     const stagedSnapshot = pendingImageRef.current ?? pendingImage
     const stagedTorrentSnapshot = pendingTorrentFilesRef.current ?? pendingTorrentFiles
@@ -751,28 +752,19 @@ export const Composer: React.FC<ComposerProps> = ({
     const isSlashCmd = trimmed.startsWith('/')
     const shouldTranslate = outgoingTranslateActive && !isSlashCmd
 
-    let outboxOwnsMessage = false
+    const recordOriginal = engine.translator.recordOutgoingOriginal
     const dispatchText = (
       outgoingBody: string,
       translatedMeta?: { originalText: string; translatedToLang: string; sourceLang: string }
     ): Promise<boolean> => {
-      const onPublishedId = (id: string) => {
-        outboxOwnsMessage = true
-        if (translatedMeta) {
-          engine.translator.recordOutgoingOriginal(
-            id,
-            translatedMeta.originalText,
-            outgoingBody,
-            translatedMeta.translatedToLang,
-            translatedMeta.sourceLang
-          )
-        }
-      }
+      const onPublishedId = translatedMeta
+        ? (id: string) => recordOriginal(id, translatedMeta.originalText, outgoingBody, translatedMeta.translatedToLang, translatedMeta.sourceLang)
+        : undefined
       if (submitIsServer) {
         if (outgoingBody.startsWith('/')) {
-          return engine.sendInput(outgoingBody, { onPublishedId })
+          return engine.sendInput(outgoingBody, { onPublishedId, scheduledAt })
         }
-        return engine.servers.sendMessage(outgoingBody, { onPublishedId })
+        return engine.servers.sendMessage(outgoingBody, { onPublishedId, scheduledAt })
       }
       if (submitIsDm && submitDmThread) {
         if (outgoingBody.startsWith('/')) {
@@ -787,10 +779,11 @@ export const Composer: React.FC<ComposerProps> = ({
           outgoingBody,
           submitDmThread.protocol,
           onPublishedId,
-          dmContext?.replyToId
+          dmContext?.replyToId,
+          scheduledAt
         )
       }
-      return engine.sendInput(outgoingBody, { onPublishedId })
+      return engine.sendInput(outgoingBody, { onPublishedId, scheduledAt })
     }
 
     // Slash commands execute immediately without waiting behind queued message publishes
@@ -798,28 +791,26 @@ export const Composer: React.FC<ComposerProps> = ({
       void dispatchText(trimmed).then((ok) => {
         if (ok) {
           onSent?.(submitIsViolet)
-        } else if (!outboxOwnsMessage) {
+        } else {
           restoreDraftIfSafe()
         }
       })
       return
     }
 
-    // Fast path: no outgoing translation active or pending -> dispatch synchronously (0ms optimistic bubble!)
-    // Engine's own per-conversation KeyedFifoQueue guarantees strict 1 -> 2 -> 3 wire order.
+    // Restore the draft only if the engine could not save it in the outbox.
     if (!shouldTranslate && composerQueueRef.current.getPendingCount(submitTargetKey) === 0) {
       void dispatchText(trimmed).then((ok) => {
         if (ok) {
           onSent?.(submitIsViolet)
-        } else if (!outboxOwnsMessage) {
+        } else {
           restoreDraftIfSafe()
         }
       })
       return
     }
 
-    // Queued path: serialize translation + handoff strictly FIFO per conversation (zero deadlock:
-    // handoff returns as soon as the message enters the engine's inner FIFO queue!)
+    // Translate messages in order so a later send cannot overtake an earlier one.
     let innerSendPromise: Promise<boolean> | null = null
     void composerQueueRef.current
       .enqueue(
@@ -883,7 +874,7 @@ export const Composer: React.FC<ComposerProps> = ({
         if (ok === null) return
         if (ok) {
           onSent?.(submitIsViolet)
-        } else if (!outboxOwnsMessage) {
+        } else {
           restoreDraftIfSafe()
         }
       })
@@ -1725,6 +1716,10 @@ export const Composer: React.FC<ComposerProps> = ({
 
             {/* Right Compact Action Cluster: Mic + Accent Send (stably mounted; never blocked while prior messages confirm) */}
             <div className="ag-composer-right">
+              <OutboxPanel
+                canSchedule={canSign && hasContentToSend && !pendingImage && !pendingTorrentFiles && !draft.trim().startsWith('/')}
+                onSchedule={when => handleSubmit(false, when)}
+              />
               <button
                 type="button"
                 className={`ag-composer-icon-btn ${isViolet ? 'dm' : ''}`}

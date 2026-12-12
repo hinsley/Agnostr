@@ -1,3 +1,4 @@
+import { chatOutbox } from './chatOutbox.ts'
 import type { DeliveryFailureInfo, RelayRejectionDetail } from '../types/protocol.ts'
 
 export type { DeliveryFailureInfo, RelayRejectionDetail }
@@ -13,7 +14,7 @@ const TRANSPORT_REASON_RE =
   /^(offline|not connected\b|connect timeout|timeout\b|socket closed\b|socket recycled|pool closed)/i
 const PRE_SEND_NETWORK_REASON_RE = /^(offline|not connected\b|connect timeout)/i
 
-/** An in-session outbox. Retrying a signed payload must not create a second event. */
+// Hold callbacks for the current message view. The encrypted outbox owns durable retries.
 export class ChatRetryRegistry {
   private readonly entries = new Map<string, ChatRetryEntry>()
   private readonly failures = new Map<string, DeliveryFailureInfo>()
@@ -35,9 +36,9 @@ export class ChatRetryRegistry {
     }
   }
 
-  has(id: string) { return this.entries.has(id) }
+  has(id: string) { return this.entries.has(id) || (this === chatRetries && Boolean(chatOutbox.find(id))) }
 
-  canDiscard(id: string) { return Boolean(this.entries.get(id)?.onDiscard) }
+  canDiscard(id: string) { return Boolean(this.entries.get(id)?.onDiscard || (this === chatRetries && chatOutbox.find(id))) }
 
   isDiscarded(id: string) { return this.discarded.has(id) }
 
@@ -60,6 +61,7 @@ export class ChatRetryRegistry {
     this.failures.delete(id)
     this.discarded.delete(id)
     entry?.onConfirm?.()
+    if (this === chatRetries) chatOutbox.confirm(id)
   }
 
   discard(id: string): boolean {
@@ -72,7 +74,8 @@ export class ChatRetryRegistry {
       const oldest = this.discarded.values().next().value
       if (oldest !== undefined) this.discarded.delete(oldest)
     }
-    if (!entry) return false
+    const cancelled = this === chatRetries && chatOutbox.cancel(id)
+    if (!entry) return cancelled
     entry.onDiscard?.()
     return true
   }
@@ -85,6 +88,7 @@ export class ChatRetryRegistry {
   }
 
   async retry(id: string): Promise<boolean> {
+    if (this === chatRetries && chatOutbox.find(id)) return chatOutbox.retry(id)
     const attempt = this.entries.get(id)
     if (!attempt || this.retrying.has(id)) return false
     this.retrying.add(id)
@@ -97,6 +101,8 @@ export class ChatRetryRegistry {
 }
 
 export const chatRetries = new ChatRetryRegistry()
+chatOutbox.getFailure = (id) => chatRetries.getFailure(id)
+chatOutbox.onRemoved = (id) => { chatRetries.discard(id) }
 
 export type PublishResult = {
   acceptedRelays: readonly string[]

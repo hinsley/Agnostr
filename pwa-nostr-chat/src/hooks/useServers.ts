@@ -1,3 +1,4 @@
+import { chatOutbox, OutboxPaused, type OutboxTicket } from '../lib/chatOutbox.ts'
 import {
   acceptChatEcho,
   buildDeliveryFailureInfo,
@@ -75,6 +76,9 @@ import type { PresenceTracker } from '../lib/presenceService.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
 import { earlierGroupFilters, groupChatFilters, groupHistoryCursor, groupPageLimit } from '../lib/groupRetrieval.ts'
 import { watchRelayRead, type RelayReadStatus } from '../lib/relayRead.ts'
+import { clearGroupRepairProfile, loadGroupWires, rememberGroupWire } from '../lib/groupRepairStore.ts'
+import { applyGroupChanges, isRepairMember, verifyRepairOriginal } from '../lib/groupRepair.ts'
+import { startGroupRepair, type RepairChannel } from '../lib/groupRepairSession.ts'
 import {
   KeyedFifoQueue,
   sortChannelMessagesWithPending,
@@ -145,7 +149,6 @@ import {
   MAX_V2_DELETED_IDS,
   MAX_V2_MESSAGE_EDITS,
   normalizePermissionSetV2,
-  parseV2ChatEvent,
   parseV2EpochBundleEvent,
   parseV2JoinEnrollmentEvent,
   parseV2LeaveNoticeEvent,
@@ -742,6 +745,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     key: string
     items: ServerMessage[]
   }>({ key: '', items: [] })
+  const repairSession = useRef<ReturnType<typeof startGroupRepair>>(null)
+  const repairChannel = useRef<RepairChannel | null>(null)
   const groupChatRef = useRef<ReturnType<typeof watchRelayRead> | null>(null)
   const groupStateRef = useRef<ReturnType<typeof watchRelayRead> | null>(null)
   const joinReadRef = useRef<ReturnType<typeof watchRelayRead> | null>(null)
@@ -3056,6 +3061,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const updateStatus = (status: RelayReadStatus) => setChatRead({ key: targetKey, status })
     updateStatus('loading')
 
+    const profile = identityManager.getMasterKeyMaterial().pubkey
     const local = rawMessagesKeyRef.current === targetKey ? rawMessagesRef.current : cached
     const cachedIds = new Set(local.filter(m => !m.decryptFailed && !m.isBlockedPlaceholder && !isUnconfirmed(m)).map(m => m.id))
     const seenIds = new Set(cachedIds)
@@ -3160,23 +3166,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         for (const { id, edits, reactions } of actions) {
           const target = byId.get(id)
           if (!target || target.isSystem || target.isBlockedPlaceholder) continue
-          let next = target
-          if (live) {
-            for (const mut of edits) {
-              if (blockedSetRef.current.has(mut.actorPubkey) ||
-                  !canActorMutateMessage(live, mut.actorPubkey, target.pubkey, mut.op, mut.at)) continue
-              if (mut.op === 'delete') {
-                byId.delete(id)
-                changed = true
-                break
-              }
-              if (mut.text !== undefined && mut.at >= (next.editedAt ?? 0)) {
-                next = { ...next, content: mut.text, isEmote: isEmoteContent(mut.text),
-                  mentions: extractMentions(mut.text), editedAt: mut.at, editedBy: mut.actorPubkey, editedByModerator: false }
-              }
-            }
+          let next = live ? applyGroupChanges(live, target, edits, blockedSetRef.current) : target
+          if (!next) {
+            byId.delete(id)
+            changed = true
+            continue
           }
-          if (!byId.has(id)) continue
           for (const reaction of reactions) {
             if (!blockedSetRef.current.has(reaction.pubkey)) next = applyReaction(next, reaction, ownPubkeysRef.current)
           }
@@ -3197,11 +3192,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
     const inFlight = new Set<string>()
     const awaitingMembership = new Map<string, NostrEvent>()
-    const receive = async (ev: NostrEvent, relay?: string) => {
+    const receive = async (ev: NostrEvent, relay?: string, repaired = false) => {
       const older = relay === undefined
       if (isStale() || (ev.kind !== KIND_VIRTUAL_CHAT && ev.kind !== KIND_EPHEMERAL_REACTION) ||
-          !verifyEventCached(ev) || !matchesChannelTag(ev.tags)) return
-      if (relay && ev.kind === KIND_VIRTUAL_CHAT) cursor.observe(relay, ev, cachedIds.has(ev.id))
+          (!repaired && !verifyEventCached(ev)) || !matchesChannelTag(ev.tags)) return
+      if (relay && ev.kind === KIND_VIRTUAL_CHAT) {
+        cursor.observe(relay, ev, cachedIds.has(ev.id))
+        if (isV2 && cachedIds.has(ev.id) && !blockedSetRef.current.has(ev.pubkey)) {
+          rememberGroupWire(profile, serverSnapshot.id, chanId, ev)
+        }
+      }
+      if (repaired && (seenIds.has(ev.id) || blockedSetRef.current.has(ev.pubkey) ||
+          rawMessagesRef.current.some(m => m.id === ev.id && !m.decryptFailed))) return
       if (inFlight.has(ev.id) || (!older && seenIds.has(ev.id))) return
       const pk = ev.pubkey.toLowerCase()
       if (bannedSet.has(pk)) return
@@ -3238,9 +3240,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             ? await parseV2ChannelEvent(ev, { state, channelId: chanId, ownPubkeys: ownPubkeysRef.current })
             : await parseVirtualChatEvent(ev, serverSnapshot, chanId, ownPubkeysRef.current)
           if (!parsed || isStale() || blockedSetRef.current.has(pk)) return
+          if (repaired) {
+            const latest = getLiveV2State()
+            if (!latest || !state || latest.rev !== state.rev || latest.epoch !== state.epoch ||
+                !isRepairMember(latest, profile, ev.created_at, parsed.epoch) ||
+                !isRepairMember(latest, pk, ev.created_at, parsed.epoch)) return
+          }
           if ('op' in parsed) {
             const list = pendingMutations.get(parsed.targetId) ?? []
             if (list.some(edit => edit.eventId === parsed.eventId)) return
+            if (state && isRepairMember(state, pk, ev.created_at, parsed.epoch)) {
+              rememberGroupWire(profile, serverSnapshot.id, chanId, ev, 'mutation')
+            }
             list.push(parsed)
             list.sort((a, b) => a.at - b.at || a.eventId.localeCompare(b.eventId))
             pendingMutations.set(parsed.targetId, list)
@@ -3257,7 +3268,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               }
               return
             }
-            onIngestEventTagsRef.current?.(pk, ev.tags)
+            if (latest) rememberGroupWire(profile, serverSnapshot.id, chanId, ev)
+            if (older) parsed.fromHistory = true
+            if (!repaired) onIngestEventTagsRef.current?.(pk, ev.tags)
             recordServerNickname(serverSnapshot.id, pk, parsed.nickname, parsed.createdAt)
             if (!older && latest && parsed.epoch === latest.epoch) {
               const countKey = `${serverSnapshot.id}:${latest.epoch}`
@@ -3272,6 +3285,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         seenIds.add(ev.id)
         if (pendingReactions.size > 1000) pendingReactions.delete(pendingReactions.keys().next().value!)
         if (pendingMutations.size > 1000) pendingMutations.delete(pendingMutations.keys().next().value!)
+        return true
       } finally {
         inFlight.delete(ev.id)
       }
@@ -3283,6 +3297,27 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       onRelayReset: cursor.reset,
     }, updateStatus)
     groupChatRef.current = watch
+    if (isV2) {
+      // Restore signed changes before accepting peer history, including deletes whose original is missing.
+      const restore = loadGroupWires(profile, serverSnapshot.id, chanId, 'mutation').then(async events => {
+        for (const event of events) {
+          if (isStale()) return
+          const state = joinedServersRef.current.find(s => s.id === serverSnapshot.id)?.v2State
+          if (!state || seenIds.has(event.id) || blockedSetRef.current.has(event.pubkey)) continue
+          const original = await verifyRepairOriginal(event, state, chanId, [profile], Math.floor(Date.now() / 1000))
+          if (original && 'op' in original.parsed) await receive(original.wire, undefined, true)
+        }
+      }).catch(() => undefined)
+      repairChannel.current = {
+        server: serverSnapshot.id,
+        channel: chanId,
+        receive: async event => {
+          await restore
+          return !!await receive(event, undefined, true)
+        },
+      }
+      repairSession.current?.schedule()
+    }
     retryMembersRef.current = () => {
       if (!awaitingMembership.size) return
       const state = getLiveV2State()
@@ -3352,14 +3387,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       window.clearTimeout(flushTimer)
       earlierRequestRef.current = null
       groupChatRef.current = null
+      repairChannel.current = null
       retryMembersRef.current = null
       watch.stop()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pool, activeServerKey, activeChannelId, activeEncKey, activeBannedKey, activeBlockedKey, activeV2HistoryKey, activeRelaysKey,
-    identityManager, presenceTracker, updateServerChannelMessages, getEffectiveEpochHistory, recordServerNickname])
+    identityManager, ownPubkeys, presenceTracker, updateServerChannelMessages, getEffectiveEpochHistory, recordServerNickname])
 
-  useEffect(() => { retryMembersRef.current?.() }, [activeServer?.v2State])
+  useEffect(() => {
+    retryMembersRef.current?.()
+    repairSession.current?.schedule()
+  }, [activeServer?.v2State])
 
   // Clear active server channel unread & mention badges whenever user focuses that channel
   useEffect(() => {
@@ -3382,14 +3421,44 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
   useEffect(() => {
     if (!pool || !bgWatchKey) return
+    const master = identityManager.getMasterKeyMaterial()
+    if (!master.secretKey || !ownPubkeys.has(master.pubkey)) return
+    const wipeGen = identityManager.getWipeGeneration()
+    const session = startGroupRepair({
+      pool, me: master.pubkey, key: master.secretKey, subId: `agnostr-repair-${++serverSubSeqRef.current}`,
+      groups: joinedServersRef.current.filter(isV2Server).map(s => ({
+        state: s.v2State, relays: resolveGroupRelays(s.relays),
+      })),
+      state: server => {
+        if (identityManager.getWipeGeneration() !== wipeGen || !ownPubkeysRef.current.has(master.pubkey)) return
+        return joinedServersRef.current.find(s => s.id === server)?.v2State
+      },
+      active: () => repairChannel.current,
+      blocked: pk => blockedSetRef.current.has(pk),
+      rows: (server, channel) => rawMessagesKeyRef.current === makeServerChanKey(server, channel)
+        ? rawMessagesRef.current : loadServerChannelMessages(server, channel),
+      report: text => pushToast('info', 'Group history', text),
+    })
+    repairSession.current = session
+    return () => {
+      session?.stop()
+      repairSession.current = null
+    }
+  }, [pool, bgWatchKey, identityManager, ownPubkeys, pushToast])
+
+  useEffect(() => {
+    if (!pool || !bgWatchKey) return
     const currentServers = joinedServersRef.current
     if (currentServers.length === 0) return
 
     let cancelled = false
     const wipeGen = identityManager.getWipeGeneration()
     const since = Math.floor(Date.now() / 1000) - 30
+    const profile = identityManager.getMasterKeyMaterial().pubkey
+    if (!ownPubkeys.has(profile)) return
     const inFlight = new Set<string>()
     const pending = new Map<string, Map<string, ServerMessage>>()
+    const changes = new Map<string, ParsedV2MessageMutation[]>()
     let timer: number | undefined
 
     const markUnread = (parsed: ServerMessage, cached: ServerMessage[]) => {
@@ -3431,9 +3500,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const { serverId, channelId } = first
         const srv = joinedServersRef.current.find(s => s.id === serverId)
         if (!srv?.channels.some(c => c.id === channelId)) continue
-        const rows = [...batch.values()].filter(m => !blockedSetRef.current.has(m.pubkey) &&
-          !srv.bannedPubkeys.includes(m.pubkey) && !srv.v2State?.deletedMessageIds.includes(m.id) &&
-          !(srv.v2State && isIncomingV2SenderMuted(srv.v2State, m.pubkey, m.createdAt)))
+        const rows = [...batch.values()].flatMap(m => {
+          if (blockedSetRef.current.has(m.pubkey) || srv.bannedPubkeys.includes(m.pubkey) ||
+              srv.v2State?.deletedMessageIds.includes(m.id) ||
+              (srv.v2State && isIncomingV2SenderMuted(srv.v2State, m.pubkey, m.createdAt))) return []
+          const edits = changes.get(m.id)
+          const next = srv.v2State && edits ? applyGroupChanges(srv.v2State, m, edits, blockedSetRef.current) : m
+          return next ? [next] : []
+        })
         if (!rows.length) continue
         const merge = (prev: ServerMessage[]) => {
           const ids = new Set(prev.map(m => m.id))
@@ -3518,12 +3592,36 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           if (!latest || latest.bannedPubkeys.includes(pk)) return
           inFlight.add(ev.id)
           const result = isV2Server(latest)
-            ? parseV2ChatEvent(ev, {
+            ? parseV2ChannelEvent(ev, {
                 state: { ...latest.v2State, epochHistory: getEffectiveEpochHistory(latest) },
                 channelId, ownPubkeys: ownPubkeysRef.current,
               })
             : parseVirtualChatEvent(ev, latest, channelId, ownPubkeysRef.current)
-          void result.then(enqueue).catch(() => undefined).finally(() => inFlight.delete(ev.id))
+          void result.then(parsed => {
+            if (cancelled || !parsed || identityManager.getWipeGeneration() !== wipeGen) return
+            if ('op' in parsed) {
+              const live = joinedServersRef.current.find(s => s.id === server.id)?.v2State
+              if (!live || blockedSetRef.current.has(pk) || !isRepairMember(live, pk, ev.created_at, parsed.epoch)) return
+              rememberGroupWire(profile, server.id, channelId, ev, 'mutation')
+              const edits = [...(changes.get(parsed.targetId) ?? []), parsed].slice(-32)
+              changes.set(parsed.targetId, edits)
+              if (changes.size > 512) changes.delete(changes.keys().next().value!)
+              bgSeenIdsRef.current.add(ev.id)
+              if (bgSeenIdsRef.current.size > 1200) bgSeenIdsRef.current.delete(bgSeenIdsRef.current.values().next().value!)
+              updateServerChannelMessages(server.id, channelId, prev => {
+                const target = prev.find(m => m.id === parsed.targetId)
+                if (!target) return null
+                const next = applyGroupChanges(live, target, edits, blockedSetRef.current)
+                if (next === target) return null
+                return next ? prev.map(m => m === target ? next : m) : prev.filter(m => m !== target)
+              }, { allowBackgroundPersist: true })
+              return
+            }
+            if (isV2Server(latest) && !isIncomingV2SenderMuted(latest.v2State, pk, ev.created_at)) {
+              rememberGroupWire(profile, server.id, channelId, ev)
+            }
+            enqueue(parsed)
+          }).catch(() => undefined).finally(() => inFlight.delete(ev.id))
         },
       }
     )
@@ -3533,7 +3631,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       cancelled = true
       watch.stop()
     }
-  }, [pool, bgWatchKey, identityManager, incrementServerChannelUnread, getEffectiveEpochHistory, recordServerNickname, updateServerChannelMessages])
+  }, [pool, bgWatchKey, identityManager, ownPubkeys, incrementServerChannelUnread, getEffectiveEpochHistory, recordServerNickname, updateServerChannelMessages])
 
   // Apply ban list + tombstones + blocked list + Trusted Peers Only mode + live v2 role badges
   const { visibleMessages, hiddenByTrustCount } = useMemo(() => {
@@ -4606,6 +4704,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
       }
 
+      void clearGroupRepairProfile(identityManager.getMasterKeyMaterial().pubkey, target.id)
       for (const ch of target.channels) {
         clearServerChannelMessagesStorage(target.id, ch.id)
         serverUnreadItemsRef.current.delete(makeServerChanKey(target.id, ch.id))
@@ -4623,7 +4722,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   // Messaging (text + voice + image + reactions + delete)
   // Internal non-enqueuing publish step executed strictly inside `serverSendQueueRef`
   const publishServerMessageDirect = useCallback(
-    async function publishDirect(params: {
+    async (params: {
       server: ServerSummary
       channel: ServerChannel
       tempId?: string
@@ -4632,15 +4731,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       voiceAttachment?: VoiceMemoAttachment
       imageAttachment?: ImageAttachment
       torrentAttachment?: TorrentAttachment
-      onPublishedId?: (id: string) => void
       wipeGen: number
       nick: string
       masterPk: string
       powEnabled: boolean
       powTargetBits: number
       lightningAddr: string | null
-      attempt?: number
-    }): Promise<boolean> {
+      ticket?: OutboxTicket
+    }): Promise<boolean> => {
       const {
         server,
         channel,
@@ -4650,7 +4748,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         voiceAttachment,
         imageAttachment,
         torrentAttachment,
-        onPublishedId,
         wipeGen,
         nick,
         masterPk,
@@ -4661,9 +4758,29 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       if (!pool) return false
       if (identityManager.getWipeGeneration() !== wipeGen) return false
 
-      const attemptNum = params.attempt ?? 1
       const chanId = channel.id
-      let liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? server
+      const { ticket } = params
+      if (!ticket) {
+        const id = tempId ?? `pending-srv-${crypto.randomUUID()}`
+        const accepted = await chatOutbox.add({
+          owner: masterPk, id, body, voiceAttachment, imageAttachment, torrentAttachment,
+          destination: { kind: 'group', serverId: server.id, channelId: chanId, encrypted: server.encrypted, reply: replyTarget },
+          label: `${server.name} · #${channel.name}`,
+        })
+        if (!accepted) throw new Error('Could not save attachment to the outbox.')
+        chatRetries.hold(id, () => chatOutbox.retry(id), undefined, () => removeUnconfirmedServerMessage(server.id, chanId, id))
+        return true
+      }
+      const attemptNum = ticket.job.attempts
+      const canSend = (current?: ServerSummary) => {
+        if (!current || current.encrypted !== server.encrypted || current.bannedPubkeys.includes(masterPk) ||
+            !current.channels.some(c => c.id === chanId)) return false
+        if (!isV2Server(current)) return true
+        const auth = getSelfEffectiveV2Auth(current, masterPk)
+        return !auth.isMuted && auth.permissions.sendMessages
+      }
+      let liveServer = joinedServersRef.current.find((s) => s.id === server.id)
+      if (!liveServer || !canSend(liveServer)) throw new OutboxPaused('You can no longer send to this group channel.')
       if (liveServer.kind !== 'virtual') return false
       let targetRelays = resolveGroupRelays(liveServer.relays)
       if (targetRelays.length === 0) return false
@@ -4679,7 +4796,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       let discarded = false
       let activeMsgId: string | null = tempId ?? null
       const isCancelled = () =>
-        discarded ||
+        !ticket.current() || discarded ||
         (tempId ? chatRetries.isDiscarded(tempId) : false) ||
         (activeMsgId ? chatRetries.isDiscarded(activeMsgId) : false)
       const onDiscardTemp = tempId
@@ -4713,7 +4830,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
 
-        liveServer = joinedServersRef.current.find((s) => s.id === server.id) ?? liveServer
+        const refreshed = joinedServersRef.current.find((s) => s.id === server.id)
+        if (!refreshed || !canSend(refreshed)) throw new OutboxPaused('You can no longer send to this group channel.')
+        liveServer = refreshed
         targetRelays = resolveGroupRelays(liveServer.relays)
         const isV2Group = isV2GroupSummary(liveServer)
         failureStage = isV2Group || liveServer.encrypted ? 'encrypt' : 'sign'
@@ -4753,44 +4872,57 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           throw new Error('Missing group encryption key — sync from your other device or re-join via invite.')
         }
 
-        const tmpl = isV2Group
-          ? await buildV2ChatTemplate({
-              groupId: liveServer.id,
-              epoch: v2EpochUsed!,
-              epochSecretB64: v2SecretUsed!,
-              channelId: chanId,
-              content: body,
-              nickname: nick,
-              replyTo: replyTarget,
-              voiceMemo: voiceAttachment,
-              imageAttachment,
-              torrentAttachment,
-            })
-          : await buildVirtualChatTemplate({
-              server: liveServer,
-              channelId: chanId,
-              content: body,
-              nickname: nick,
-              replyTo: replyTarget,
-              voiceMemo: voiceAttachment,
-              imageAttachment,
-              torrentAttachment,
-              lightningAddress: lightningAddr,
-            })
-
-        failureStage = 'sign'
-        if (powEnabled && powTargetBits > 0 && masterPk) {
-          const nonceTag = await mineNip13NonceTag(tmpl, masterPk, powTargetBits, 450)
-          if (nonceTag) tmpl.tags = [...tmpl.tags, nonceTag]
+        let signed = ticket.job.wire?.event
+        if (signed && ticket.job.wire?.epoch !== v2EpochUsed) {
+          throw new OutboxPaused('Group keys changed after signing. Check the chat before sending again.')
         }
+        if (!signed) {
+          const tmpl = isV2Group
+            ? await buildV2ChatTemplate({
+                groupId: liveServer.id,
+                epoch: v2EpochUsed!,
+                epochSecretB64: v2SecretUsed!,
+                channelId: chanId,
+                content: body,
+                nickname: nick,
+                replyTo: replyTarget,
+                voiceMemo: voiceAttachment,
+                imageAttachment,
+                torrentAttachment,
+              })
+            : await buildVirtualChatTemplate({
+                server: liveServer,
+                channelId: chanId,
+                content: body,
+                nickname: nick,
+                replyTo: replyTarget,
+                voiceMemo: voiceAttachment,
+                imageAttachment,
+                torrentAttachment,
+                lightningAddress: lightningAddr,
+              })
 
-        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-        const signed = await identityManager.signEvent(tmpl)
-        if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          failureStage = 'sign'
+          if (powEnabled && powTargetBits > 0 && masterPk) {
+            const nonceTag = await mineNip13NonceTag(tmpl, masterPk, powTargetBits, 450)
+            if (nonceTag) tmpl.tags = [...tmpl.tags, nonceTag]
+          }
+
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          signed = await identityManager.signEvent(tmpl)
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+
+          if (signed.pubkey.toLowerCase() !== masterPk) throw new OutboxPaused('The signing account changed.')
+          await ticket.saveWire({ event: signed, epoch: v2EpochUsed })
+          if (isCancelled()) return false
+        }
+        const current = joinedServersRef.current.find(s => s.id === server.id)
+        if (!canSend(current) || (isV2Group && (current?.v2Epoch ?? current?.v2State?.epoch) !== v2EpochUsed)) {
+          throw new OutboxPaused('Group membership or keys changed. Check the chat before sending again.')
+        }
 
         activeMsgId = signed.id
         if (tempId) chatRetries.confirm(tempId)
-        onPublishedId?.(signed.id)
 
         // Atomically promote tempId -> signed.id into confirmed messages BEFORE publishing,
         // keeping any remaining queued pending-srv-* placeholders pinned at the tail.
@@ -4865,7 +4997,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           rowId: signed.id,
           publish: async (ack) => {
             wireAttempt += 1
-            const latest = joinedServersRef.current.find((s) => s.id === server.id) ?? liveServer
+            const latest = joinedServersRef.current.find((s) => s.id === server.id) ?? server
             const freshRelays = resolveGroupRelays(latest.relays)
             if (wireAttempt > 1) {
               pool.ensureRelaysAlive(freshRelays, { staleMs: 5_000 })
@@ -4896,9 +5028,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             ), 'pending-srv-'),
             { allowBackgroundPersist: true }
           ),
-          onFailure: (reason) => pushToast('error', 'Message failed to send', reason, signed.id),
+          onFailure: (reason) => attemptNum === 1 && pushToast('error', 'Message failed to send', reason, signed.id),
           onDiscard: onDiscardSigned,
           onSuccess: () => {
+          if (isV2Group) rememberGroupWire(masterPk, server.id, chanId, signed)
           const pingPokeSet = new Set<string>()
           const broadcastPokeSet = new Set<string>()
           const excluded = new Set([...server.bannedPubkeys, ...blockedSetRef.current])
@@ -5002,6 +5135,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           },
         })
       } catch (err) {
+        if (err instanceof OutboxPaused) throw err
         if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
           const failure = buildDeliveryFailureInfo({
             stage: failureStage,
@@ -5014,7 +5148,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           if (tempId && activeMsgId === tempId) {
             chatRetries.hold(
               tempId,
-              () => queueRetry(() => publishDirect({ ...params, attempt: attemptNum + 1 })),
+              () => chatOutbox.retry(tempId),
               undefined,
               onDiscardTemp
             )
@@ -5047,7 +5181,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
               { allowBackgroundPersist: true }
             )
           }
-          pushToast(
+          if (attemptNum === 1) pushToast(
             'error',
             'Failed to send message',
             failure.summary,
@@ -5072,7 +5206,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const sendMessage = useCallback(
     async (
       rawText: string,
-      options?: { onPublishedId?: (id: string) => void }
+      options?: { onPublishedId?: (id: string) => void; scheduledAt?: number }
     ): Promise<boolean> => {
       const text = rawText.trim()
       const server = activeServer
@@ -5100,8 +5234,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       const targetRelays = resolveGroupRelays(server.relays)
       if (targetRelays.length === 0) return false
 
-      // Synchronously capture channel, reply target, signer metadata & append optimistic message
-      // BEFORE awaiting the per-channel FIFO queue so rapid sends appear in exact 1 -> 2 -> 3 order.
       const replyTarget = replyingToRef.current
       replyingToRef.current = null
       if (activeServerChanKeyRef.current === targetKey) {
@@ -5109,12 +5241,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
 
       const nick = identityManager.getNickname()
-      const wipeGen = identityManager.getWipeGeneration()
-      const powEnabled = settings.powEnabled
-      const powTargetBits = settings.powTargetBits
-      const lightningAddr = lightningAddressRef.current
-
-      const tempId = `pending-srv-${Date.now()}-${++optimisticSeqRef.current}`
+      const tempId = `pending-srv-${crypto.randomUUID()}`
       const nowSec = clampTimestamp(Math.floor(Date.now() / 1000))
       const optimistic: ServerMessage = {
         id: tempId,
@@ -5144,7 +5271,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         deliveryStatus: 'sending',
       }
 
-      options?.onPublishedId?.(tempId)
+      const accepted = await chatOutbox.add({
+        owner: masterPk, id: tempId, body: text, scheduledAt: options?.scheduledAt,
+        destination: { kind: 'group', serverId: server.id, channelId: chanId, encrypted: server.encrypted, reply: replyTarget },
+        label: `${server.name} · #${channel.name}`,
+      }, options?.onPublishedId)
+      if (!accepted || options?.scheduledAt || !chatOutbox.find(tempId)) return accepted
+      chatRetries.hold(tempId, () => chatOutbox.retry(tempId), undefined, () => removeUnconfirmedServerMessage(server.id, chanId, tempId))
       updateServerChannelMessages(
         server.id,
         chanId,
@@ -5159,44 +5292,42 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         { allowBackgroundPersist: true }
       )
 
+      return true
+    },
+    [activeServer, activeChannel, pool, identityManager, updateServerChannelMessages, removeUnconfirmedServerMessage, pushToast]
+  )
+
+  useEffect(() => {
+    if (!pool) return
+    return chatOutbox.register('group', async ticket => {
+      const { destination, body, id, owner, voiceAttachment, imageAttachment, torrentAttachment } = ticket.job
+      if (destination.kind !== 'group') return false
+      const server = joinedServersRef.current.find(s => s.id === destination.serverId)
+      const channel = server?.channels.find(c => c.id === destination.channelId)
+      if (!server || !channel || server.encrypted !== destination.encrypted) {
+        throw new OutboxPaused('Group channel unavailable or encryption changed.')
+      }
       adjustInFlightSend(1)
       try {
         return await serverSendQueueRef.current.enqueue(
-          `srv:${server.id}:${chanId}`,
-          () =>
-            publishServerMessageDirect({
-              server,
-              channel,
-              tempId,
-              body: text,
-              replyTarget,
-              onPublishedId: options?.onPublishedId,
-              wipeGen,
-              nick,
-              masterPk,
-              powEnabled,
-              powTargetBits,
-              lightningAddr,
-            }),
+          `srv:${server.id}:${channel.id}`,
+          () => publishServerMessageDirect({
+            server, channel, tempId: id, body, replyTarget: destination.reply, ticket,
+            voiceAttachment, imageAttachment, torrentAttachment,
+            wipeGen: identityManager.getWipeGeneration(),
+            nick: identityManager.getNickname(),
+            masterPk: owner,
+            powEnabled: settings.powEnabled,
+            powTargetBits: settings.powTargetBits,
+            lightningAddr: lightningAddressRef.current,
+          }),
           () => false
         )
       } finally {
         adjustInFlightSend(-1)
       }
-    },
-    [
-      activeServer,
-      activeChannel,
-      pool,
-      identityManager,
-      settings.powEnabled,
-      settings.powTargetBits,
-      updateServerChannelMessages,
-      adjustInFlightSend,
-      publishServerMessageDirect,
-      pushToast,
-    ]
-  )
+    })
+  }, [pool, adjustInFlightSend, publishServerMessageDirect, identityManager, settings.powEnabled, settings.powTargetBits])
 
   const sendVoiceMemo = useCallback(
     async (recorded: RecordedVoiceMemo, caption?: string): Promise<boolean> => {
@@ -5936,6 +6067,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         const signed = await identityManager.signEvent(tmpl)
         const targetRelays = resolveGroupRelays(server.relays)
         await pool.publish(targetRelays, signed, 6500)
+        rememberGroupWire(myPk, server.id, chanId, signed, 'mutation')
 
         updateServerChannelMessages(
           server.id,
@@ -6009,6 +6141,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           const signed = await identityManager.signEvent(tmpl)
           const targetRelays = resolveGroupRelays(server.relays)
           await pool.publish(targetRelays, signed, 6500)
+          rememberGroupWire(myPk, server.id, chanId, signed, 'mutation')
 
           updateServerChannelMessages(
             server.id,
@@ -6073,7 +6206,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const key = makeServerChanKey(activeServer.id, activeChannel.id)
     setServerMessagesState({ key, items: [] })
     clearServerChannelMessagesStorage(activeServer.id, activeChannel.id)
-  }, [activeServer, activeChannel])
+    void clearGroupRepairProfile(identityManager.getMasterKeyMaterial().pubkey, activeServer.id, activeChannel.id)
+  }, [activeServer, activeChannel, identityManager])
 
   // Moderation & admin actions
   const mutateVirtualServer = useCallback(
@@ -6338,6 +6472,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           { successToast: `Channel #${channelId} deleted` }
         )
         if (res.ok) {
+          void clearGroupRepairProfile(identityManager.getMasterKeyMaterial().pubkey, serverId, channelId)
           clearServerChannelMessagesStorage(serverId, channelId)
           serverUnreadItemsRef.current.delete(makeServerChanKey(serverId, channelId))
           if (
@@ -6365,7 +6500,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         `Channel #${channelId} deleted`
       )
     },
-    [mutateVirtualServer, publishV2StateUpdate, activeView, setActiveView, pushToast]
+    [mutateVirtualServer, publishV2StateUpdate, activeView, setActiveView, pushToast, identityManager]
   )
 
   const createRole = useCallback(
@@ -7426,6 +7561,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       // Clean up cached messages & unread items for servers left on another device
       for (const prevServer of joinedServersRef.current) {
         if (!nextIds.has(prevServer.id)) {
+          void clearGroupRepairProfile(identityManager.getMasterKeyMaterial().pubkey, prevServer.id)
           for (const ch of prevServer.channels) {
             clearServerChannelMessagesStorage(prevServer.id, ch.id)
             serverUnreadItemsRef.current.delete(makeServerChanKey(prevServer.id, ch.id))
@@ -7499,7 +7635,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         setActiveView({ type: 'dm', peerPubkey: '' })
       }
     },
-    [setActiveView, recordExtraEpochSecret, syncActiveChannelMessagesWithV2State]
+    [setActiveView, identityManager, recordExtraEpochSecret, syncActiveChannelMessagesWithV2State]
   )
 
   const mergeSyncedServerMessages = useCallback(
@@ -7582,6 +7718,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   )
 
   const resetAllServers = useCallback(() => {
+    repairSession.current?.stop()
+    repairSession.current = null
+    void clearGroupRepairProfile(identityManager.getMasterKeyMaterial().pubkey)
     serverSendQueueRef.current.clearAll()
     v2JoinEnrollQueueRef.current.clearAll()
     extraEpochSecretsRef.current.clear()
@@ -7609,7 +7748,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     setServerMessagesState({ key: '', items: [] })
     setReplyingTo(null)
     setPendingInvite(null)
-  }, [revokeAllOptimisticVoiceUrls])
+  }, [identityManager, revokeAllOptimisticVoiceUrls])
 
   const totalServerUnread = useMemo(
     () => joinedServers.reduce((sum, s) => sum + s.unreadCount, 0),
@@ -7647,9 +7786,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     groupStateRef.current?.refresh()
     groupChatRef.current?.refresh()
     joinReadRef.current?.refresh()
+    repairSession.current?.check(true)
     setHistoryStatus(status => status === 'retry' || status === 'exhausted' ? 'available' : status)
     refreshMemberProfiles()
   }, [activeServer, pool, refreshMemberProfiles])
+
+  const repairHistory = useCallback(() => {
+    if (!repairSession.current) pushToast('info', 'Group history', 'Peer recovery requires a connected local identity.')
+    else repairSession.current.check(true)
+  }, [pushToast])
 
   const engine: ServersEngine = useMemo(
     () => ({
@@ -7659,6 +7804,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       messages: visibleMessages,
       retrieval,
       retryRetrieval,
+      repairHistory,
       historyStatus,
       loadOlderMessages,
       hiddenByTrustCount,
@@ -7736,6 +7882,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       visibleMessages,
       retrieval,
       retryRetrieval,
+      repairHistory,
       historyStatus,
       loadOlderMessages,
       hiddenByTrustCount,

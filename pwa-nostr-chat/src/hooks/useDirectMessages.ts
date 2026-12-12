@@ -1,3 +1,4 @@
+import { chatOutbox, OutboxPaused, type OutboxTicket } from '../lib/chatOutbox.ts'
 import {
   buildDeliveryFailureInfo,
   chatRetries,
@@ -1286,32 +1287,57 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       rawContent: string,
       protocolOverride?: DmProtocol,
       onPublishedId?: (id: string) => void,
-      replyToId?: string
+      replyToId?: string,
+      scheduledAt?: number,
+      internal?: {
+        ticket?: OutboxTicket
+        id?: string
+        voiceAttachment?: VoiceMemoAttachment
+        imageAttachment?: ImageAttachment
+        torrentAttachment?: TorrentAttachment
+        replyTarget?: string
+      }
     ): Promise<boolean> => {
       const content = rawContent.trim()
-      if (!content || !pool) return false
+      const ticket = internal?.ticket
+      const { voiceAttachment, imageAttachment, torrentAttachment } = ticket?.job ?? internal ?? {}
+      if ((!content && !voiceAttachment && !imageAttachment && !torrentAttachment) || !pool) return false
       const pk = peerPubkey.trim().toLowerCase()
       if (!/^[0-9a-f]{64}$/.test(pk)) return false
 
       const existingThread = threadsRef.current.find((t) => t.peerPubkey.toLowerCase() === pk)
       const parent = replyToId ? existingThread?.messages.find(m => m.id === replyToId) : undefined
-      const target = parent && dmTargetId(parent)
+      const saved = ticket?.job.destination
+      if (saved && saved.kind !== 'dm') return false
+      const target = saved?.replyToId ?? internal?.replyTarget ?? (parent && dmTargetId(parent))
       if (replyToId && !target) {
         onErrorRef.current?.('Cannot reply', 'This message has no shared ID in this conversation.')
         return false
       }
-      const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
+      const geohash = saved?.geohash ?? activeGeohash
+      const signer = identityManager.getKeyMaterialForGeohash(geohash)
+      if (saved && (saved.signer !== signer.pubkey || blockedRef.current.has(pk))) {
+        throw new OutboxPaused('The sending identity changed or the recipient is blocked.')
+      }
       const wipeGen = identityManager.getWipeGeneration()
       const chosenProtocol: DmProtocol =
         protocolOverride ??
         existingThread?.protocol ??
         (signer.mode === 'extension' ? 'nip17' : 'bitchat')
 
-      const localMsgId = bytesToHex(crypto.getRandomValues(new Uint8Array(8)))
-      onPublishedId?.(localMsgId)
-      const nowMs = Date.now()
+      const localMsgId = ticket?.job.id ?? internal?.id ?? bytesToHex(crypto.getRandomValues(new Uint8Array(8)))
+      const nowMs = ticket?.job.scheduledAt ?? ticket?.job.createdAt ?? Date.now()
       const nowSec = Math.floor(nowMs / 1000)
-      markPeerReadSync(pk, nowSec)
+      if (!ticket) {
+        const accepted = await chatOutbox.add({
+          owner: identityManager.getMasterKeyMaterial().pubkey.toLowerCase(),
+          id: localMsgId, body: content, scheduledAt, voiceAttachment, imageAttachment, torrentAttachment,
+          label: existingThread?.peerDisplayHandle ?? formatDisplayHandle(presenceTracker.getNickname(pk) || 'DM', pk),
+          destination: { kind: 'dm', peer: pk, geohash, signer: signer.pubkey, protocol: chosenProtocol, replyToId: target },
+        }, onPublishedId)
+        if (!accepted || scheduledAt || !chatOutbox.find(localMsgId)) return accepted
+        markPeerReadSync(pk, nowSec)
+      }
 
       const optimisticBase: DmMessage = {
         id: localMsgId,
@@ -1319,6 +1345,9 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         peerPubkey: pk,
         senderPubkey: signer.pubkey,
         content,
+        voiceMemo: voiceAttachment,
+        imageAttachment,
+        torrentAttachment,
         createdAt: nowSec,
         orderMs: nowMs,
         isOwn: true,
@@ -1330,10 +1359,10 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         existingThread?.peerNickname || presenceTracker.getNickname(pk) || `anon${pk.slice(-4)}`
       const handle = formatDisplayHandle(nick, pk)
 
-      // Append optimistic message synchronously BEFORE entering FIFO queue so rapid sends appear in exact 1 -> 2 -> 3 order
       setThreads((prev) => {
         const idx = prev.findIndex((t) => t.peerPubkey.toLowerCase() === pk)
         if (idx !== -1) {
+          if (prev[idx].messages.some(m => m.id === localMsgId)) return prev
           const lastOrder = getMaxOrderMs(prev[idx].messages)
           const optimistic: DmMessage = {
             ...optimisticBase,
@@ -1347,7 +1376,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             messages: nextMsgs,
             lastMessageAt: tail.createdAt,
             lastPreview: formatDmPreview(tail),
-            unreadCount: 0,
+            unreadCount: ticket ? prev[idx].unreadCount : 0,
           }
           const copy = [...prev]
           copy[idx] = updated
@@ -1368,15 +1397,20 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         return [created, ...prev]
       })
 
+      if (!ticket) {
+        chatRetries.hold(localMsgId, () => chatOutbox.retry(localMsgId), undefined, () => removeUnconfirmedDm(pk, localMsgId))
+        return true
+      }
+
       const queueAttempt = (attempt: () => Promise<boolean>) =>
         dmSendQueueRef.current.enqueue(`dm:${pk}`, attempt, () => false)
       let discarded = false
-      const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
+      const isCancelled = () => !ticket.current() || discarded || chatRetries.isDiscarded(localMsgId)
       const onDiscard = () => {
         discarded = true
         removeUnconfirmedDm(pk, localMsgId)
       }
-      let attemptNum = 0
+      let attemptNum = ticket.job.attempts - 1
       const attempt = async (): Promise<boolean> => {
         attemptNum += 1
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
@@ -1397,15 +1431,24 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           failureStage = 'encrypt'
-          const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
-            content,
-            recipientPubkey: pk,
-            signer,
-            protocol: chosenProtocol,
-            messageId: localMsgId,
-            action: target ? { type: 'reply', targetId: target } : undefined,
-          })
+          const wireContent = voiceAttachment ? encodeDmVoicePayload(voiceAttachment, content)
+            : imageAttachment ? encodeDmImagePayload(imageAttachment, content)
+            : torrentAttachment ? encodeDmTorrentPayload(torrentAttachment, content)
+            : content
+          const previous = ticket.job.wire
+          const { event, protocol, wireId, orderMs } = previous?.dm
+            ? { event: previous.event, ...previous.dm }
+            : await createEncryptedDmEvent({
+                content: wireContent,
+                recipientPubkey: pk,
+                signer,
+                protocol: chosenProtocol,
+                messageId: localMsgId,
+                action: target ? { type: 'reply', targetId: target } : undefined,
+              })
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          if (!previous) await ticket.saveWire({ event, dm: { protocol, wireId, orderMs } })
+          if (isCancelled()) return false
           markWrapIdSeen(event.id, true)
           recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
           let wireAttempt = 0
@@ -1450,7 +1493,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               category: 'dm',
               eventId: localMsgId,
             }),
-            onFailure: (reason) => onErrorRef.current?.('DM failed to publish', reason, localMsgId),
+            onFailure: (reason) => attemptNum === 1 && onErrorRef.current?.('DM failed to publish', reason, localMsgId),
             onDiscard,
           })
         } catch (err) {
@@ -1477,7 +1520,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
               }
             })
           )
-          onErrorRef.current?.(
+          if (attemptNum === 1) onErrorRef.current?.(
             'DM failed to send',
             failure.summary,
             localMsgId
@@ -1489,6 +1532,15 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     },
     [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
   )
+
+  useEffect(() => {
+    if (!pool) return
+    return chatOutbox.register('dm', async (ticket) => {
+      const { destination, body } = ticket.job
+      if (destination.kind !== 'dm') return false
+      return sendDirectMessage(destination.peer, body, destination.protocol, undefined, undefined, undefined, { ticket })
+    })
+  }, [pool, sendDirectMessage])
 
   const sendDirectVoiceMemo = useCallback(
     async (
@@ -1631,7 +1683,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
           return false
         }
         let failureStage: DeliveryFailureInfo['stage'] = resolvedVoiceMemo ? 'network' : 'upload'
-        let prePublishRejected: RelayRejectionDetail[] = []
         try {
           if (inserted) {
             setThreads((prev) =>
@@ -1686,99 +1737,11 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             }
           }
 
-          const voiceMemo = resolvedVoiceMemo
-          const wireContent = encodeDmVoicePayload(voiceMemo, cleanCaption)
-          failureStage = 'network'
-          const freshRelays = resolveDmPublishRelays()
-          if (
-            !(await pool.waitForChatRelay(freshRelays, {
-              forceWake: attemptNum > 1,
-              timeoutMs: 4500,
-            }))
-          ) {
-            prePublishRejected = pool.getRelayDiagnosticReasons(freshRelays)
-            throw new Error('No connected DM relay accepted the message.')
-          }
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-          failureStage = 'encrypt'
-          const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
-            content: wireContent,
-            recipientPubkey: pk,
-            signer,
-            protocol: chosenProtocol,
-            messageId: localMsgId,
-            action: target ? { type: 'reply', targetId: target } : undefined,
+          const accepted = await sendDirectMessage(pk, cleanCaption, chosenProtocol, undefined, undefined, undefined, {
+            id: localMsgId, voiceAttachment: resolvedVoiceMemo, replyTarget: target,
           })
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-          markWrapIdSeen(event.id, true)
-          recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
-          let wireAttempt = 0
-          const dmVoiceBytes = JSON.stringify(event).length
-          return await publishChatWire({
-            rowId: localMsgId,
-            publish: async (ack) => {
-              wireAttempt += 1
-              const publishRelays = resolveDmPublishRelays()
-              if (wireAttempt > 1) {
-                pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
-                await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
-              }
-              return await pool.publish(publishRelays, event, 6500, ack)
-            },
-            meta: () => ({
-              eventKind: event.kind,
-              eventCreatedAt: event.created_at,
-              eventBytes: dmVoiceBytes,
-              protocol: 'DM (NIP-59)',
-            }),
-            isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
-            queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-            update: (deliveryStatus, _accepted, failure) =>
-              setThreads((prev) =>
-                prev
-                  .map((t) => {
-                    if (t.peerPubkey.toLowerCase() !== pk) return t
-                    const messages = t.messages
-                      .map((m) => {
-                        if (m.id !== localMsgId) return m
-                        const nextStatus =
-                          m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                            ? m.deliveryStatus
-                            : deliveryStatus
-                        return {
-                          ...m,
-                          wireId,
-                          protocol,
-                          orderMs,
-                          createdAt: Math.floor(orderMs / 1000),
-                          voiceMemo,
-                          content: cleanCaption,
-                          deliveryStatus: nextStatus,
-                          deliveryFailure: nextStatus === 'failed' ? failure : undefined,
-                        }
-                      })
-                      .sort(compareDmMessages)
-                    const tail = messages.at(-1)
-                    return {
-                      ...t,
-                      protocol,
-                      messages,
-                      lastMessageAt: tail?.createdAt ?? 0,
-                      lastPreview: tail ? formatDmPreview(tail) : '',
-                    }
-                  })
-                  .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
-              ),
-            onSuccess: () =>
-              onNotifyPushPokeRef.current?.({
-                recipientPubkeys: [pk],
-                category: 'dm',
-                eventId: localMsgId,
-              }),
-            onFailure: (reason) =>
-              onErrorRef.current?.('Encrypted voice DM failed', reason, localMsgId),
-            onDiscard,
-          })
+          if (!accepted) throw new Error('Could not save voice memo to the outbox.')
+          return true
         } catch (err) {
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
             releaseOptimisticOnce()
@@ -1788,7 +1751,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
             stage: failureStage,
             error: err,
             attemptCount: attemptNum,
-            rejectedRelays: prePublishRejected,
             meta: { protocol: 'DM (NIP-59)' },
           })
           if (inserted) {
@@ -1822,7 +1784,7 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
 
       return await queueAttempt(attempt)
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
+    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, removeUnconfirmedDm, sendDirectMessage]
   )
 
   const sendDirectImageAttachment = useCallback(
@@ -1844,192 +1806,30 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
         onErrorRef.current?.('Cannot reply', 'This message has no shared ID in this conversation.')
         return false
       }
-      markPeerReadSync(pk)
-      const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
       const wipeGen = identityManager.getWipeGeneration()
-      const chosenProtocol: DmProtocol =
-        protocolOverride ??
-        existingThread?.protocol ??
-        (signer.mode === 'extension' ? 'nip17' : 'bitchat')
-
-      const localMsgId = bytesToHex(crypto.getRandomValues(new Uint8Array(8)))
-
+      const owner = identityManager.getMasterKeyMaterial().pubkey
       return await dmSendQueueRef.current.enqueue(
         `dm:${pk}`,
         async () => {
           if (identityManager.getWipeGeneration() !== wipeGen) return false
-          let inserted = false
-          let failureStage: DeliveryFailureInfo['stage'] = 'upload'
           try {
             const imageAttachment =
               typeof imageOrLoader === 'function' ? await imageOrLoader() : imageOrLoader
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
-
-            const nowMs = Date.now()
-            const nowSec = Math.floor(nowMs / 1000)
-            const msgBase: DmMessage = {
-              id: localMsgId,
-              replyToId: target,
-              peerPubkey: pk,
-              senderPubkey: signer.pubkey,
-              content: cleanCaption,
-              createdAt: nowSec,
-              orderMs: nowMs,
-              isOwn: true,
-              protocol: chosenProtocol,
-              imageAttachment,
-              deliveryStatus: 'sending',
-            }
-            const currentThread = threadsRef.current.find((t) => t.peerPubkey.toLowerCase() === pk)
-            const nick =
-              currentThread?.peerNickname ||
-              presenceTracker.getNickname(pk) ||
-              `anon${pk.slice(-4)}`
-            const handle = formatDisplayHandle(nick, pk)
-
-            inserted = true
-            setThreads((prev) => {
-              const idx = prev.findIndex((t) => t.peerPubkey.toLowerCase() === pk)
-              if (idx !== -1) {
-                const lastOrder = getMaxOrderMs(prev[idx].messages)
-                const placed: DmMessage = {
-                  ...msgBase,
-                  orderMs: Math.max(nowMs, lastOrder + 1),
-                }
-                const nextMsgs = [...prev[idx].messages, placed].sort(compareDmMessages)
-                const tail = nextMsgs[nextMsgs.length - 1]
-                const updated: DmThread = {
-                  ...prev[idx],
-                  peerPubkey: pk,
-                  messages: nextMsgs,
-                  lastMessageAt: tail.createdAt,
-                  lastPreview: formatDmPreview(tail),
-                  unreadCount: 0,
-                }
-                const copy = [...prev]
-                copy[idx] = updated
-                copy.sort((a, b) => b.lastMessageAt - a.lastMessageAt)
-                return copy
-              }
-              const created: DmThread = {
-                peerPubkey: pk,
-                peerNpub: encodeNpubSafe(pk),
-                peerNickname: nick,
-                peerDisplayHandle: handle,
-                protocol: chosenProtocol,
-                messages: [msgBase],
-                unreadCount: 0,
-                lastMessageAt: nowSec,
-                lastPreview: formatDmPreview(msgBase),
-              }
-              return [created, ...prev]
-            })
-
-            let discarded = false
-            const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
-            const onDiscard = () => {
-              discarded = true
-              removeUnconfirmedDm(pk, localMsgId)
-            }
-            const wireContent = encodeDmImagePayload(imageAttachment, cleanCaption)
-            failureStage = 'network'
-            const freshRelays = resolveDmPublishRelays()
-            await pool.waitForChatRelay(freshRelays, { forceWake: false, timeoutMs: 4500 })
-            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-            failureStage = 'encrypt'
-            const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
-              content: wireContent,
-              recipientPubkey: pk,
-              signer,
-              protocol: chosenProtocol,
-              messageId: localMsgId,
-              action: target ? { type: 'reply', targetId: target } : undefined,
-            })
-            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-            markWrapIdSeen(event.id, true)
-            recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
-            let wireAttempt = 0
-            const dmImageBytes = JSON.stringify(event).length
-            return await publishChatWire({
-              rowId: localMsgId,
-              publish: async (ack) => {
-                wireAttempt += 1
-                const publishRelays = resolveDmPublishRelays()
-                if (wireAttempt > 1) {
-                  pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
-                  await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
-                }
-                return await pool.publish(publishRelays, event, 6500, ack)
-              },
-              meta: () => ({
-                eventKind: event.kind,
-                eventCreatedAt: event.created_at,
-                eventBytes: dmImageBytes,
-                protocol: 'DM (NIP-59)',
-              }),
-              isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
-              queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-              update: (deliveryStatus, _accepted, failure) => setThreads((prev) => prev.map((t) => {
-                if (t.peerPubkey.toLowerCase() !== pk) return t
-                const messages = t.messages.map((m) => {
-                  if (m.id !== localMsgId) return m
-                  const nextStatus = m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                    ? m.deliveryStatus : deliveryStatus
-                  return {
-                    ...m, wireId, protocol, orderMs, createdAt: Math.floor(orderMs / 1000),
-                    imageAttachment, content: cleanCaption,
-                    deliveryStatus: nextStatus,
-                    deliveryFailure: nextStatus === 'failed' ? failure : undefined,
-                  }
-                }).sort(compareDmMessages)
-                const tail = messages.at(-1)
-                return { ...t, protocol, messages, lastMessageAt: tail?.createdAt ?? 0,
-                  lastPreview: tail ? formatDmPreview(tail) : '' }
-              }).sort((a, b) => b.lastMessageAt - a.lastMessageAt)),
-              onSuccess: () => onNotifyPushPokeRef.current?.({
-                recipientPubkeys: [pk],
-                category: 'dm',
-                eventId: localMsgId,
-              }),
-              onFailure: (reason) => onErrorRef.current?.('Encrypted image DM failed', reason, localMsgId),
-              onDiscard,
+            if (identityManager.getWipeGeneration() !== wipeGen || identityManager.getMasterKeyMaterial().pubkey !== owner) return false
+            return sendDirectMessage(pk, cleanCaption, protocolOverride, undefined, undefined, undefined, {
+              imageAttachment, replyTarget: target,
             })
           } catch (err) {
-            if (chatRetries.isDiscarded(localMsgId) || identityManager.getWipeGeneration() !== wipeGen) return false
-            const failure = buildDeliveryFailureInfo({
-              stage: failureStage,
-              error: err,
-              attemptCount: 1,
-              meta: { protocol: 'DM (NIP-59)' },
-            })
-            if (inserted) {
-              chatRetries.setFailure(localMsgId, failure)
-              setThreads((prev) =>
-                prev.map((t) => {
-                  if (t.peerPubkey.toLowerCase() !== pk) return t
-                  return {
-                    ...t,
-                    messages: t.messages.map((m) =>
-                      m.id === localMsgId
-                        ? { ...m, deliveryStatus: 'failed', deliveryFailure: failure }
-                        : m
-                    ),
-                  }
-                })
-              )
+            if (identityManager.getWipeGeneration() === wipeGen) {
+              onErrorRef.current?.('Encrypted image DM error', err instanceof Error ? err.message : 'Upload failed.')
             }
-            onErrorRef.current?.(
-              'Encrypted image DM error',
-              failure.summary,
-              inserted ? localMsgId : undefined
-            )
             return false
           }
         },
         () => false
       )
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
+    [pool, identityManager, sendDirectMessage]
   )
 
   const sendTorrentMessage = useCallback(
@@ -2041,223 +1841,12 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
       protocolOverride?: DmProtocol
     ): Promise<boolean> => {
       if (!pool) return false
-      const pk = peerPubkey.trim().toLowerCase()
-      const cleanCaption = caption?.trim() ?? ''
-
-      const existingThread = threadsRef.current.find((t) => t.peerPubkey.toLowerCase() === pk)
-      const parent = replyToId ? existingThread?.messages.find((m) => m.id === replyToId) : undefined
-      const target = parent && dmTargetId(parent)
-      if (replyToId && !target) {
-        onErrorRef.current?.('Cannot reply', 'This message has no shared ID in this conversation.')
-        return false
-      }
-      markPeerReadSync(pk)
       const signer = identityManager.getKeyMaterialForGeohash(activeGeohash)
-      const wipeGen = identityManager.getWipeGeneration()
-      const chosenProtocol: DmProtocol =
-        protocolOverride ??
-        existingThread?.protocol ??
-        (signer.mode === 'extension' ? 'nip17' : 'bitchat')
-
-      const localMsgId = bytesToHex(crypto.getRandomValues(new Uint8Array(8)))
-      const localTorrent: TorrentAttachment = {
-        ...torrent,
-        senderPubkey: torrent.senderPubkey ?? signer.pubkey.toLowerCase(),
-      }
-
-      return await dmSendQueueRef.current.enqueue(
-        `dm:${pk}`,
-        async () => {
-          if (identityManager.getWipeGeneration() !== wipeGen) return false
-          let inserted = false
-          let failureStage: DeliveryFailureInfo['stage'] = 'network'
-          try {
-            const nowMs = Date.now()
-            const nowSec = Math.floor(nowMs / 1000)
-            const msgBase: DmMessage = {
-              id: localMsgId,
-              replyToId: target,
-              peerPubkey: pk,
-              senderPubkey: signer.pubkey,
-              content: cleanCaption,
-              createdAt: nowSec,
-              orderMs: nowMs,
-              isOwn: true,
-              protocol: chosenProtocol,
-              torrentAttachment: localTorrent,
-              deliveryStatus: 'sending',
-            }
-            const currentThread = threadsRef.current.find((t) => t.peerPubkey.toLowerCase() === pk)
-            const nick =
-              currentThread?.peerNickname ||
-              presenceTracker.getNickname(pk) ||
-              `anon${pk.slice(-4)}`
-            const handle = formatDisplayHandle(nick, pk)
-
-            inserted = true
-            setThreads((prev) => {
-              const idx = prev.findIndex((t) => t.peerPubkey.toLowerCase() === pk)
-              if (idx !== -1) {
-                const lastOrder = getMaxOrderMs(prev[idx].messages)
-                const placed: DmMessage = {
-                  ...msgBase,
-                  orderMs: Math.max(nowMs, lastOrder + 1),
-                }
-                const nextMsgs = [...prev[idx].messages, placed].sort(compareDmMessages)
-                const tail = nextMsgs[nextMsgs.length - 1]
-                const updated: DmThread = {
-                  ...prev[idx],
-                  peerPubkey: pk,
-                  messages: nextMsgs,
-                  lastMessageAt: tail.createdAt,
-                  lastPreview: formatDmPreview(tail),
-                  unreadCount: 0,
-                }
-                const copy = [...prev]
-                copy[idx] = updated
-                copy.sort((a, b) => b.lastMessageAt - a.lastMessageAt)
-                return copy
-              }
-              const created: DmThread = {
-                peerPubkey: pk,
-                peerNpub: encodeNpubSafe(pk),
-                peerNickname: nick,
-                peerDisplayHandle: handle,
-                protocol: chosenProtocol,
-                messages: [msgBase],
-                unreadCount: 0,
-                lastMessageAt: nowSec,
-                lastPreview: formatDmPreview(msgBase),
-              }
-              return [created, ...prev]
-            })
-
-            let discarded = false
-            const isCancelled = () => discarded || chatRetries.isDiscarded(localMsgId)
-            const onDiscard = () => {
-              discarded = true
-              removeUnconfirmedDm(pk, localMsgId)
-            }
-            const wireContent = encodeDmTorrentPayload(localTorrent, cleanCaption)
-            failureStage = 'network'
-            const freshRelays = resolveDmPublishRelays()
-            await pool.waitForChatRelay(freshRelays, { forceWake: false, timeoutMs: 4500 })
-            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-            failureStage = 'encrypt'
-            const { event, protocol, wireId, orderMs } = await createEncryptedDmEvent({
-              content: wireContent,
-              recipientPubkey: pk,
-              signer,
-              protocol: chosenProtocol,
-              messageId: localMsgId,
-              action: target ? { type: 'reply', targetId: target } : undefined,
-            })
-            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-            markWrapIdSeen(event.id, true)
-            recordProfileSeenEventIds(identityManager.getMasterKeyMaterial().pubkey, [event.id])
-            let wireAttempt = 0
-            const dmTorrentBytes = JSON.stringify(event).length
-            return await publishChatWire({
-              rowId: localMsgId,
-              publish: async (ack) => {
-                wireAttempt += 1
-                const publishRelays = resolveDmPublishRelays()
-                if (wireAttempt > 1) {
-                  pool.ensureRelaysAlive(publishRelays, { staleMs: 5_000 })
-                  await pool.waitForChatRelay(publishRelays, { forceWake: true, timeoutMs: 4500 })
-                }
-                return await pool.publish(publishRelays, event, 6500, ack)
-              },
-              meta: () => ({
-                eventKind: event.kind,
-                eventCreatedAt: event.created_at,
-                eventBytes: dmTorrentBytes,
-                protocol: 'DM (NIP-59)',
-              }),
-              isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
-              queueRetry: (retry) => dmSendQueueRef.current.enqueue(`dm:${pk}`, retry, () => false),
-              update: (deliveryStatus, _accepted, failure) =>
-                setThreads((prev) =>
-                  prev
-                    .map((t) => {
-                      if (t.peerPubkey.toLowerCase() !== pk) return t
-                      const messages = t.messages
-                        .map((m) => {
-                          if (m.id !== localMsgId) return m
-                          const nextStatus =
-                            m.deliveryStatus === 'read' || m.deliveryStatus === 'delivered'
-                              ? m.deliveryStatus
-                              : deliveryStatus
-                          return {
-                            ...m,
-                            wireId,
-                            protocol,
-                            orderMs,
-                            createdAt: Math.floor(orderMs / 1000),
-                            torrentAttachment: localTorrent,
-                            content: cleanCaption,
-                            deliveryStatus: nextStatus,
-                            deliveryFailure: nextStatus === 'failed' ? failure : undefined,
-                          }
-                        })
-                        .sort(compareDmMessages)
-                      const tail = messages.at(-1)
-                      return {
-                        ...t,
-                        protocol,
-                        messages,
-                        lastMessageAt: tail?.createdAt ?? 0,
-                        lastPreview: tail ? formatDmPreview(tail) : '',
-                      }
-                    })
-                    .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
-                ),
-              onSuccess: () =>
-                onNotifyPushPokeRef.current?.({
-                  recipientPubkeys: [pk],
-                  category: 'dm',
-                  eventId: localMsgId,
-                }),
-              onFailure: (reason) =>
-                onErrorRef.current?.('Encrypted file DM failed', reason, localMsgId),
-              onDiscard,
-            })
-          } catch (err) {
-            if (chatRetries.isDiscarded(localMsgId) || identityManager.getWipeGeneration() !== wipeGen) return false
-            const failure = buildDeliveryFailureInfo({
-              stage: failureStage,
-              error: err,
-              attemptCount: 1,
-              meta: { protocol: 'DM (NIP-59)' },
-            })
-            if (inserted) {
-              chatRetries.setFailure(localMsgId, failure)
-              setThreads((prev) =>
-                prev.map((t) => {
-                  if (t.peerPubkey.toLowerCase() !== pk) return t
-                  return {
-                    ...t,
-                    messages: t.messages.map((m) =>
-                      m.id === localMsgId
-                        ? { ...m, deliveryStatus: 'failed', deliveryFailure: failure }
-                        : m
-                    ),
-                  }
-                })
-              )
-            }
-            onErrorRef.current?.(
-              'Encrypted file DM error',
-              failure.summary,
-              inserted ? localMsgId : undefined
-            )
-            return false
-          }
-        },
-        () => false
-      )
+      return sendDirectMessage(peerPubkey, caption ?? '', protocolOverride, undefined, replyToId, undefined, {
+        torrentAttachment: { ...torrent, senderPubkey: torrent.senderPubkey ?? signer.pubkey.toLowerCase() },
+      })
     },
-    [pool, identityManager, activeGeohash, presenceTracker, markPeerReadSync, markWrapIdSeen, removeUnconfirmedDm, resolveDmPublishRelays]
+    [pool, identityManager, activeGeohash, sendDirectMessage]
   )
 
   const sendDmReaction = useCallback(async (peer: string, messageId: string, emoji: string) => {

@@ -1,6 +1,37 @@
 # Agnostr
 Cross-platform Bitchat client (Nostr)
 
+## Personal Cloud
+
+Open **Apps → Personal Cloud**. Create and save a separate cloud key, or
+paste your saved key on another device using the same Agnostr profile.
+Losing that key can make your files unrecoverable.
+
+Select **This device** or a paired [Aggregate Host](aggregate-host/README.md#personal-cloud-and-file-pickup)
+running version 0.3.0 or newer. **Add files** and **Back up chats** save to
+that location only. For redundancy, open a file’s **Copies** panel, choose
+a different computer and select **Add copy**. Browse the other computer
+directly when the original goes offline. **Move** verifies the new copy
+before removing the old one. [Storage, privacy and recovery details](pwa-nostr-chat/docs/personal-cloud.md).
+
+## Message delivery and recovery
+
+Use the clock beside the chat composer to inspect queued DMs, group messages
+and Bitchat messages, schedule text, retry or cancel. Each profile has an
+encrypted outbox on this device. It saves a message before relay delivery
+and reuses the same signed event after a disconnect or restart. Media enters
+the queue once its upload or torrent preparation has completed. If the app
+is closed or suspended, scheduled sends resume when the app can run again.
+Stopping retries cannot recall a message already accepted by a relay.
+
+Encrypted V2 groups check for missing messages when you open or resume a
+channel. You can also choose **Check for missing messages**. A connected
+member with a cached signed copy can supply recent events missing from
+relays. The app verifies the original events and checks membership, bans,
+key epochs and deletions. This requires a local signing key and overlapping
+online time with a compatible peer. Each check covers up to 80 recent
+messages and excludes events larger than 8 KiB, including most inline media.
+
 ## Bitchat room history
 
 Scroll upward to pause following the live feed. Incoming messages are counted

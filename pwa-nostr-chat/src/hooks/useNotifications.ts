@@ -755,7 +755,7 @@ export function useNotifications(
     (msg: ServerMessage, mentionedMe: boolean, repliedToMe: boolean) => {
       const server = joinedServersRef.current.find(s => s.id === msg.serverId)
       const pk = msg.pubkey.toLowerCase()
-      if (!server || msg.isSystem || msg.isOwn || msg.decryptFailed ||
+      if (!server || msg.isSystem || msg.isOwn || msg.decryptFailed || msg.fromHistory ||
           ownPubkeysRef.current.has(pk) || blockedSetRef.current.has(pk) ||
           (strictWhitelistRef.current && !trustedSetRef.current.has(pk)) ||
           msg.createdAt < sessionBootSecRef.current - LIVE_RECENCY_WINDOW_SEC) return

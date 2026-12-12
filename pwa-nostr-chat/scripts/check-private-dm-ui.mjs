@@ -165,9 +165,21 @@ try {
   await wait(id=>document.getElementById('msg-'+id)?.querySelector('.ag-reaction-pill')?.textContent?.includes('🐬1'),lateParent.wireId)
   assert.equal(await run(()=>!!document.querySelector('#msg-fixture0 .ag-reaction-pill')),false)
   assert.equal(await run(()=>!!document.querySelector('.ag-composer-reply-strip')),false)
+  await run(()=>{
+    window.holdTestAcks=true
+    const t=document.querySelector('.ag-composer-bar textarea')
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t,'Private recovery fixture')
+    t.dispatchEvent(new Event('input',{bubbles:true}))
+  })
+  await run(()=>document.querySelector('[aria-label="Send message"]').click())
+  const beforeReload=await wait(()=>window.testEvents[window.testAcks.at(0)?.id])
+  assert.equal(await run(()=>Object.values(localStorage).some(v=>v.includes('Private recovery fixture'))),false)
   await cdp('Page.navigate',{url:base.href.split('#')[0]+'?reload=1#'+base.hash.slice(1)})
   await wait(()=>[...document.querySelectorAll('article')].find(a=>a.textContent.includes('Reply from fixture'))?.querySelector('.ag-reaction-pill')?.textContent?.includes('💜'))
-  console.log('PASS: real People DM entry, targeted composer/quote, optimistic reactions before ACK, reject rollback preserves incoming reaction, reload, no public action.')
+  await wait(()=>window.storedMessages().some(m=>m.content==='Private recovery fixture'&&m.deliveryStatus==='sent'))
+  assert.deepEqual(await run(id=>window.testEvents[id],beforeReload.id),beforeReload,'the encrypted gift wrap must survive reload unchanged')
+  assert.equal(await run(()=>window.storedMessages().filter(m=>m.content==='Private recovery fixture').length),1)
+  console.log('PASS: encrypted outbox reload, real People DM entry, targeted composer/quote, optimistic reactions before ACK, reject rollback preserves incoming reaction, reload, no public action.')
 } finally {
   ws?.close();chrome.kill();await new Promise(r=>chrome.exitCode!==null?r():chrome.once('exit',r))
   rmSync(tmp,{recursive:true,force:true,maxRetries:4,retryDelay:100})

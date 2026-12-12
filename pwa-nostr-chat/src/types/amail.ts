@@ -2,7 +2,7 @@
    Agmail — E2EE Store-and-Forward Meshnet Mail Types
    ========================================================================== */
 
-import type { TorrentAttachment } from './torrent.ts'
+import type { TorrentAttachment, TorrentEngine } from './torrent.ts'
 import type { VoiceMemoEncryption } from './protocol.ts'
 
 export type AmailBuiltinFolder = 'inbox' | 'starred' | 'sent' | 'drafts' | 'archive' | 'trash'
@@ -230,7 +230,7 @@ export interface AmailSendInput {
   requestReadReceipt?: boolean
   ttlSec?: number
   draftId?: string
-  startMailShares?: (swarmIds: string[], recipientPubkeys: string[]) => Promise<void>
+  startMailShares?: TorrentEngine['startMailShares']
 }
 
 export interface AmailDraftInput {

@@ -1,6 +1,8 @@
 import { sha256 } from '@noble/hashes/sha256'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, EventTemplate, Filter } from 'nostr-tools'
+import type { CloudHostClient } from '../types/aggregate.ts'
+import { fetchMailPickup, MailPickupCleanupError, removeMailPickup, uploadMailPickup } from '../lib/amailPickup.ts'
 import type { TurnServerConfig } from '../types/calls.ts'
 import type { ToastLevel } from '../types/protocol.ts'
 import type {
@@ -54,6 +56,7 @@ import { TorrentSwarmManager } from '../lib/torrentSwarm.ts'
 import { readVerifiedTorrentFile } from '../lib/torrentFile.ts'
 
 export interface UseTorrentEngineOptions {
+  cloud?: CloudHostClient
   relayPool: RelayPool | null
   identityManager: IdentityManager
   masterPubkey: string
@@ -88,6 +91,7 @@ function sortSharesActiveFirst(list: TorrentShareRecord[]): TorrentShareRecord[]
 
 export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
   const {
+    cloud,
     relayPool,
     identityManager,
     masterPubkey,
@@ -126,6 +130,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     activeScope
   )
   const meshBridgeRef = useRef<TorrentMeshBridge | undefined>(meshBridge)
+  const cloudRef = useRef(cloud)
+  const updatingPickup = useRef(new Set<string>())
   const pushToastRef = useRef(pushToast)
   const saveLocalFileRef = useRef<(infoHash: string) => Promise<boolean>>(async () => false)
   const allSharesRef = useRef<Map<string, StoredTorrentShare>>(new Map())
@@ -161,8 +167,10 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     extraRelaysRef.current = extraRelays
     activeScopeRef.current = activeScope
     meshBridgeRef.current = meshBridge
+    cloudRef.current = cloud
     pushToastRef.current = pushToast
   }, [
+    cloud,
     relayPool,
     masterPkLower,
     ownPubkeys,
@@ -1007,18 +1015,71 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
   const discardMailDraftShare = useCallback(async (swarmId: string) => {
     const share = allSharesRef.current.get(swarmId)
     if (share?.scope !== 'amail' || share.isReSeed || share.mailRecipients) return
+    const store = storeRef.current
+    if (share.pickupRemovalPending) {
+      const discarded = { ...share, hasLocalData: false, pieceHashes: [] }
+      allSharesRef.current.set(swarmId, discarded)
+      syncSharesStateFromRef()
+      await store?.putShare(discarded)
+      await store?.deletePiecesForSwarm(swarmId)
+      return
+    }
     allSharesRef.current.delete(swarmId)
     syncSharesStateFromRef()
-    await storeRef.current?.deleteShare(swarmId)
+    await store?.deleteShare(swarmId)
   }, [syncSharesStateFromRef])
 
-  const startMailShares = useCallback(async (ids: string[], recipients: string[]) => {
+  const activateMailShares = useCallback(async (
+    store: TorrentVaultStore,
+    staged: StoredTorrentShare[],
+    activated: StoredTorrentShare[],
+    progress?: (bytes: number, total: number) => void,
+  ) => {
+    const pickupHost = activated[0]?.pickupHost
+    const check = () => {
+      if (storeRef.current !== store || masterPkRef.current !== staged[0]?.senderPubkey) throw new Error('Your active profile changed.')
+      if (staged.some(share => allSharesRef.current.get(share.swarmId) !== share)) throw new Error('The local files changed.')
+    }
+    const persist = async (records: StoredTorrentShare[]) => {
+      check()
+      const saved = await Promise.all(records.map(s => store.putShare(s)))
+      if (!saved.every(Boolean)) throw new Error('Could not save the shares. Check device storage and try again.')
+      check()
+    }
+    check()
+    const pending = staged.map(share => ({ ...share, pickupHost, pickupRemovalPending: true }))
+    try {
+      if (pickupHost) {
+        const client = cloudRef.current
+        if (!client) throw new Error('Personal Cloud is unavailable.')
+        // A restart during the upload must leave enough information to remove any stored batches.
+        await persist(pending)
+        await uploadMailPickup(client, pickupHost, staged, store, { check, progress, commit: () => persist(activated) })
+      } else {
+        await persist(activated)
+      }
+    } catch (error) {
+      const restore = error instanceof MailPickupCleanupError ? pending : staged
+      await Promise.all(restore.map(s => store.putShare(s)))
+      if (restore === pending && store === storeRef.current) {
+        for (const s of pending) allSharesRef.current.set(s.swarmId, s)
+        syncSharesStateFromRef()
+      }
+      throw error
+    }
+  }, [syncSharesStateFromRef])
+
+  const startMailShares = useCallback<TorrentEngine['startMailShares']>(async (ids, recipients, pickupHost, progress) => {
     const store = storeRef.current
     const sender = masterPkRef.current
     if (!store) throw new Error('Local file storage is unavailable.')
     const staged: StoredTorrentShare[] = []
     for (const id of ids) {
       const share = allSharesRef.current.get(id)
+      if (share?.pickupRemovalPending) {
+        setSharesModalOpen(true)
+        throw new Error('Retry Personal Cloud removal for these files before resending.')
+      }
       if (share?.scope !== 'amail' || share.isReSeed || share.senderPubkey !== sender ||
           share.mailRecipients || !share.hasLocalData || !(await store.hasAllPieces(id, share.pieceCount))) {
         throw new Error('This draft needs its local files. Send from the original device or select the files again.')
@@ -1026,15 +1087,9 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       staged.push(share)
     }
     const activated = staged.map(share => ({
-      ...share, status: 'active' as const, mailRecipients: [...recipients], targetLabel: 'Agmail',
+      ...share, status: 'active' as const, mailRecipients: [...recipients], targetLabel: 'Agmail', pickupHost,
     }))
-    for (const share of activated) {
-      if (storeRef.current !== store || !await store.putShare(share)) {
-        if (storeRef.current === store) await Promise.all(staged.map(s => store.putShare(s)))
-        throw new Error('Could not start sharing these files. Check device storage and try again.')
-      }
-    }
-    if (storeRef.current !== store) throw new Error('Your active profile changed.')
+    await activateMailShares(store, staged, activated, progress)
     for (const share of activated) {
       allSharesRef.current.set(share.swarmId, share)
       const status = buildTorrentStatusEventTemplate({
@@ -1043,7 +1098,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       void signAndPublishTemplate(status, share.relays)
     }
     syncSharesStateFromRef()
-  }, [signAndPublishTemplate, syncSharesStateFromRef])
+  }, [activateMailShares, signAndPublishTemplate, syncSharesStateFromRef])
 
   const requestDownload = useCallback(
     (
@@ -1149,7 +1204,10 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       },
     }))
 
+    const store = storeRef.current
+    const current = () => store === storeRef.current && activeDownloadTorrentsRef.current.get(swarmId)?.torrent === req.torrent
     const remoteStatus = await checkRemoteStatus(req.torrent, senderPk)
+    if (!current()) return
     if (remoteStatus === 'closed' || closedBySenderRef.current[swarmId]) {
       activeDownloadTorrentsRef.current.delete(swarmId)
       setTransfers((prev) => ({
@@ -1173,6 +1231,41 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       return
     }
 
+    const client = cloudRef.current
+    const host = req.torrent.mailOnly && req.torrent.pickupHost
+    if (store && host && client && initialTransport !== 'ble-mesh') {
+      const started = Date.now()
+      const check = () => {
+        if (!current() || !isTrustedOrOwnSender(senderPk) || closedBySenderRef.current[swarmId]) {
+          throw new Error('Pickup cancelled.')
+        }
+      }
+      const progress = (bytes: number) => {
+        const speed = Math.round(bytes * 1000 / Math.max(1, Date.now() - started))
+        setTransfers(prev => ({
+          ...prev,
+          [swarmId]: {
+            ...prev[swarmId], phase: 'downloading', transport: 'personal-cloud',
+            piecesCompleted: Math.ceil(bytes / req.torrent.pieceLength),
+            bytesTransferred: bytes, speedBytesPerSec: speed, updatedAt: Date.now(),
+          },
+        }))
+      }
+      try {
+        check()
+        progress(0)
+        await fetchMailPickup(client, host, req.torrent, store, { check, progress })
+      } catch {
+        // The sender can supply missing pieces if the host disconnects or returns invalid ciphertext.
+      }
+    }
+    if (!current()) return
+    if (!isTrustedOrOwnSender(senderPk) || closedBySenderRef.current[swarmId]) {
+      activeDownloadTorrentsRef.current.delete(swarmId)
+      setTransfers(prev => ({ ...prev, [swarmId]: { ...prev[swarmId], phase: 'idle' } }))
+      return
+    }
+    // The swarm verifies the full plaintext digest and Merkle root before releasing the file.
     await swarmRef.current?.startDownload(req.torrent, senderPk, relays)
   }, [isTrustedOrOwnSender, getSignalRelays, checkRemoteStatus])
 
@@ -1180,6 +1273,11 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     const clean = swarmId.trim().toLowerCase()
     activeDownloadTorrentsRef.current.delete(clean)
     swarmRef.current?.cancelDownload(clean, true)
+    setTransfers(prev => {
+      const transfer = prev[clean]
+      if (transfer?.phase !== 'checking' && transfer?.transport !== 'personal-cloud') return prev
+      return { ...prev, [clean]: { ...transfer, phase: 'idle', speedBytesPerSec: 0 } }
+    })
   }, [])
 
   const stopReSeeding = useCallback(
@@ -1328,14 +1426,46 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     [syncSharesStateFromRef]
   )
 
+  const clearHostedShare = useCallback(async (store: TorrentVaultStore | null, share: StoredTorrentShare) => {
+    const { swarmId, pickupHost } = share
+    if (!pickupHost) return
+    updatingPickup.current.add(swarmId)
+    try {
+      const client = cloudRef.current
+      if (!client || !store || store !== storeRef.current) throw new Error('Personal Cloud is unavailable.')
+      await removeMailPickup(client, pickupHost, share)
+      const latest = allSharesRef.current.get(swarmId)
+      if (storeRef.current !== store || !latest?.pickupRemovalPending || latest.closedAt !== share.closedAt) return
+      if (!latest.mailRecipients && !latest.hasLocalData) {
+        allSharesRef.current.delete(swarmId)
+        await store.deleteShare(swarmId)
+      } else {
+        const removed = { ...latest, pickupRemovalPending: false, pickupHost: latest.mailRecipients ? pickupHost : undefined }
+        allSharesRef.current.set(swarmId, removed)
+        await store.putShare(removed)
+      }
+      syncSharesStateFromRef()
+    } catch {
+      pushToastRef.current('error', 'Personal Cloud removal pending',
+        'Encrypted data may remain on the host. Retry removal in File Shares when the host is online.')
+    } finally {
+      updatingPickup.current.delete(swarmId)
+    }
+  }, [syncSharesStateFromRef])
+
   const closeShareDownloads = useCallback(
     async (swarmId: string): Promise<void> => {
       const clean = swarmId.trim().toLowerCase()
       const store = storeRef.current
+      if (updatingPickup.current.has(clean)) return
       const existing = allSharesRef.current.get(clean) ?? (await store?.getShare(clean)) ?? null
       if (existing?.isReSeed) {
         // Peer seeds NEVER publish a sender-signed kind:30078 revocation
         stopReSeeding(clean)
+        return
+      }
+      if (existing?.scope === 'amail' && !existing.mailRecipients) {
+        if (existing.pickupRemovalPending) await clearHostedShare(store, existing)
         return
       }
       const closedAt = Date.now()
@@ -1344,6 +1474,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         const updated: StoredTorrentShare = {
           ...existing,
           status: 'closed',
+          pickupRemovalPending: Boolean(existing.pickupHost),
           closedAt,
           activePeerCount: 0,
         }
@@ -1355,6 +1486,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           closedBySenderRef.current = next
           return next
         })
+        if (updated.pickupHost) updatingPickup.current.add(clean)
         await store?.putShare(updated)
 
         // Immediately send { t: 'closed' } over every open DataChannel and close all RTCPeerConnections
@@ -1375,23 +1507,26 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           status: 'closed',
           updatedAt: closedAt,
         })
-        await Promise.all([
+        const published = Promise.all([
           signAndPublishTemplate(broadcastTmpl, relays),
           signAndPublishTemplate(statusTmpl, relays),
         ])
+        if (updated.pickupHost) await clearHostedShare(store, updated)
+        await published
       } else {
         swarmRef.current?.closeShareConnections(clean, 'sender-closed')
       }
     },
-    [getSignalRelays, signAndPublishTemplate, stopReSeeding, syncSharesStateFromRef]
+    [clearHostedShare, getSignalRelays, signAndPublishTemplate, stopReSeeding, syncSharesStateFromRef]
   )
 
   const reopenShareDownloads = useCallback(
     async (swarmId: string): Promise<void> => {
       const clean = swarmId.trim().toLowerCase()
       const store = storeRef.current
+      if (updatingPickup.current.has(clean)) return
       const existing = allSharesRef.current.get(clean) ?? (await store?.getShare(clean)) ?? null
-      if (existing?.scope === 'amail' && !existing.mailRecipients) return
+      if (existing?.pickupRemovalPending || (existing?.scope === 'amail' && !existing.mailRecipients)) return
       if (existing?.isReSeed) {
         await resumeReSeeding(clean)
         return
@@ -1429,10 +1564,24 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         closedAt: undefined,
         activePeerCount: 0,
       }
+      if (existing.pickupHost) {
+        if (!store || existing.status === 'active' || updatingPickup.current.has(clean)) return
+        updatingPickup.current.add(clean)
+        try {
+          await activateMailShares(store, [existing], [reopened])
+        } catch (err) {
+          pushToastRef.current('error', 'Could not reopen downloads', err instanceof Error ? err.message : undefined)
+          return
+        } finally {
+          updatingPickup.current.delete(clean)
+        }
+      } else {
+        await store?.putShare(reopened)
+      }
+      if (storeRef.current !== store) return
       allSharesRef.current.set(clean, reopened)
       syncSharesStateFromRef()
       clearClosedBySender(clean)
-      await store?.putShare(reopened)
 
       const relays = getSignalRelays(reopened.relays)
       const statusTmpl = buildTorrentStatusEventTemplate({
@@ -1442,19 +1591,23 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       })
       await signAndPublishTemplate(statusTmpl, relays)
     },
-    [getSignalRelays, resumeReSeeding, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender]
+    [activateMailShares, getSignalRelays, resumeReSeeding, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender]
   )
 
   const deleteShareLocalData = useCallback(
     async (swarmId: string): Promise<void> => {
       const clean = swarmId.trim().toLowerCase()
+      if (updatingPickup.current.has(clean)) return
       const existing = allSharesRef.current.get(clean)
       if (existing?.isReSeed) {
         await removeDownloadedSeed(clean)
         return
       }
-      if (existing && existing.status === 'active') {
+      const store = storeRef.current
+      if (existing?.status === 'active' || existing?.pickupRemovalPending) {
         await closeShareDownloads(clean)
+        const latest = allSharesRef.current.get(clean)
+        if (storeRef.current !== store || latest?.pickupRemovalPending || latest?.status === 'active') return
       } else {
         swarmRef.current?.closeShareConnections(clean, 'sender-closed')
       }
@@ -1525,7 +1678,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
 
   const shares = useMemo<TorrentShareRecord[]>(
     () => sortSharesActiveFirst(allStoredShares
-      .filter(s => s.scope !== 'amail' || s.isReSeed || s.mailRecipients)
+      .filter(s => s.scope !== 'amail' || s.isReSeed || s.mailRecipients || s.pickupRemovalPending)
       .map(stripStoredPieceHashes)),
     [allStoredShares]
   )

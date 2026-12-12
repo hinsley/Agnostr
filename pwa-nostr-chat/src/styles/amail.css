@@ -1983,10 +1983,29 @@
 }
 
 .ag-amail-torrent-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
   flex: 1 0 100%;
   font-size: 12px;
   line-height: 1.4;
   color: var(--text-secondary);
+}
+
+.ag-amail-torrent-note select {
+  max-width: 100%;
+  min-height: 30px;
+  font: inherit;
+  color: var(--text-primary);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding-inline: 6px;
+}
+
+.ag-amail-compose-attachments:has(.ag-amail-torrent-note select) {
+  max-height: min(32dvh, 200px);
 }
 
 /* Pending Compose Attachments Tray */

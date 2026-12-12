@@ -117,11 +117,11 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
                   <span className="ag-torrent-status-pill is-muted">Not seeding</span>
                 )
               ) : isActive ? (
-                <span className="ag-torrent-status-pill is-seeding">No expiry</span>
+                <span className="ag-torrent-status-pill is-seeding">{share.pickupHost ? 'Personal Cloud' : 'No expiry'}</span>
               ) : (
                 <span className="ag-torrent-status-pill is-closed">
                   <Lock size={10} aria-hidden="true" />
-                  <span>Closed</span>
+                  <span>{share.pickupRemovalPending ? 'Cloud removal pending' : 'Closed'}</span>
                 </span>
               )}
             </div>
@@ -202,14 +202,14 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
             </>
           ) : (
             <>
-              {isActive ? (
+              {isActive || share.pickupRemovalPending ? (
                 <button
                   type="button"
                   className="ag-torrent-btn danger-ghost"
                   onClick={() => void torrents.closeShareDownloads(swarmId)}
                 >
                   <Lock size={12} aria-hidden="true" />
-                  <span>Close Downloads</span>
+                  <span>{share.pickupRemovalPending ? 'Retry cloud removal' : 'Close Downloads'}</span>
                 </button>
               ) : (
                 share.hasLocalData && (
@@ -238,6 +238,7 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
               <button
                 type="button"
                 className="ag-torrent-btn danger-ghost"
+                disabled={share.pickupRemovalPending}
                 onClick={() => void torrents.deleteShareLocalData(swarmId)}
               >
                 <Trash2 size={12} aria-hidden="true" />

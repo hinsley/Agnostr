@@ -913,6 +913,17 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     return hiddenEarlierCount > 0 ? displayMessages.slice(hiddenEarlierCount) : displayMessages
   }, [displayMessages, hiddenEarlierCount, isBitchat, isHistoryVisible, publicPage])
   const { retrieval, historyStatus, retryRetrieval, loadOlderMessages } = engine.servers
+  const repairButton = engine.identity.signMode !== 'extension' && activeServer?.v2State &&
+    activeServer.v2State.members.length > 1 && activeServer.v2State.members.some(m => m.pubkey === engine.identity.masterPubkey) && (
+    <button
+      type="button"
+      className="ag-trusted-filter-btn"
+      title="Check other online members for missing messages in this channel"
+      onClick={engine.servers.repairHistory}
+    >
+      Check for missing messages
+    </button>
+  )
   const groupPage = isServer && hiddenEarlierCount === 0 && historyStatus !== 'exhausted' &&
     retrieval !== 'keys' && visibleMessages.some(archivedCursor)
   const firstArchivable = isBitchat ? visibleMessages.find(archivedCursor) : undefined
@@ -2450,6 +2461,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       <UserPlus size={15} />
                       <span>Invite People</span>
                     </button>
+                    {repairButton}
                   </div>
                 )}
               </div>
@@ -2524,6 +2536,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
             )
           ) : (
             <div>
+              {repairButton && <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 8 }}>{repairButton}</div>}
               {(hiddenEarlierCount > 0 || canLoadOlder || groupPage) && (
                 <div
                   className="ag-load-earlier-wrap"

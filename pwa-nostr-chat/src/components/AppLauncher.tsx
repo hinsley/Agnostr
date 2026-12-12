@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react'
-import { Bell, Check, LayoutGrid, Mail, Monitor, Search, Settings, Wallet, X } from 'lucide-react'
+import { Bell, Check, Cloud, LayoutGrid, Mail, Monitor, Search, Settings, Wallet, X } from 'lucide-react'
 import type { ActiveWorkspace } from './AppRail'
 
 interface AppLauncherProps {
@@ -13,13 +13,14 @@ interface AppLauncherProps {
   onOpen: (workspace: 'mail' | 'wallet' | 'aggregate') => void
   includeAggregate?: boolean
   onOpenSearch?: () => void
+  onOpenCloud: () => void
   onOpenSettings?: () => void
   onOpenNotificationOptions?: () => void
 }
 
 export function AppLauncher({
   variant, workspace, settingsActive, mailUnread, walletSats, aggregateOnline,
-  aggregateUpdates, onOpen, includeAggregate = true, onOpenSearch, onOpenSettings,
+  aggregateUpdates, onOpenCloud, onOpen, includeAggregate = true, onOpenSearch, onOpenSettings,
   onOpenNotificationOptions,
 }: AppLauncherProps) {
   const [open, setOpen] = useState(false)
@@ -125,6 +126,10 @@ export function AppLauncher({
               {active && workspace === id && <Check size={16} className="ag-launcher-current" aria-hidden="true" />}
             </button>
           ))}
+          <button type="button" className="ag-launcher-option" onClick={() => choose(onOpenCloud)}>
+            <Cloud size={19} aria-hidden="true" />
+            <span><strong>Personal Cloud</strong><small>Encrypted files and backups</small></span>
+          </button>
         </div>
         {(onOpenSearch || onOpenSettings || onOpenNotificationOptions) && (
           <div className="ag-launcher-utilities" aria-label="Utilities">

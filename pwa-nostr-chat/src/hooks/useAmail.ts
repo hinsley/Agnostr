@@ -1027,10 +1027,10 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
           sealedCapsules.push(capsule)
         }
 
-        const swarmIds = cleanAttachments?.filter(a => a.kind === 'torrent').map(a => a.id) ?? []
-        if (swarmIds.length) {
+        const shares = cleanAttachments?.filter(a => a.kind === 'torrent') ?? []
+        if (shares.length) {
           if (!input.startMailShares) throw new Error('Cannot seed these files. Select them again on this device.')
-          await input.startMailShares(swarmIds, remoteRecipients.map(r => r.pubkey))
+          await input.startMailShares(shares.map(a => a.id), remoteRecipients.map(r => r.pubkey), shares[0].torrent.pickupHost)
         }
 
         // Store outbound sealed capsules in relayVault so couriers can pick them up via anti-entropy

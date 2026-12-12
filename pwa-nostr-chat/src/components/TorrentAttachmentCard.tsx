@@ -302,7 +302,7 @@ function TrustedTorrentCard({
             {isClosed ? (
               <span className="ag-torrent-status-pill is-closed">
                 <Lock size={11} aria-hidden="true" />
-                <span>Downloads closed</span>
+                <span>{ownShare?.pickupRemovalPending ? 'Cloud removal pending' : 'Downloads closed'}</span>
               </span>
             ) : torrent.mailOnly && !ownShare ? (
               <span className="ag-torrent-status-pill is-muted">Shared from another device</span>
@@ -314,7 +314,7 @@ function TrustedTorrentCard({
             ) : (
               <span className="ag-torrent-status-pill is-seeding">
                 <span className="ag-torrent-live-dot" aria-hidden="true" />
-                <span>Seeding · No expiry</span>
+                <span>{ownShare?.pickupHost ? 'Seeding · Personal Cloud' : 'Seeding · No expiry'}</span>
               </span>
             )}
 
@@ -342,15 +342,15 @@ function TrustedTorrentCard({
           </div>
 
           <div className="ag-torrent-actions">
-            {!isClosed && (!torrent.mailOnly || ownShare) ? (
+            {ownShare?.pickupRemovalPending || (!isClosed && (!torrent.mailOnly || ownShare)) ? (
               <button
                 type="button"
                 className="ag-torrent-btn danger-ghost"
                 onClick={() => void torrents.closeShareDownloads(swarmId)}
-                title="Immediately disconnect peers and prevent future downloads"
+                title={ownShare?.pickupHost ? 'Disconnect peers and remove encrypted copies from the host' : 'Close downloads'}
               >
                 <Lock size={12} aria-hidden="true" />
-                <span>Close Downloads</span>
+                <span>{ownShare?.pickupRemovalPending ? 'Retry cloud removal' : 'Close Downloads'}</span>
               </button>
             ) : (
               <>
@@ -398,7 +398,9 @@ function TrustedTorrentCard({
           <div className="ag-torrent-progress-head">
             <span className="ag-torrent-progress-label">
               <Loader2 size={12} className="ag-spin" aria-hidden="true" />
-              <span>{torrent.mailOnly && transfer.phase === 'connecting'
+              <span>{transfer.transport === 'personal-cloud'
+                ? 'Downloading from Personal Cloud…'
+                : torrent.mailOnly && transfer.phase === 'connecting'
                 ? 'Connecting to the sender…' : phaseStatusText(transfer.phase, isBleMeshTransport)}</span>
             </span>
             <span className="ag-torrent-progress-pct mono tabular">{pct}%</span>
@@ -556,7 +558,9 @@ function TrustedTorrentCard({
         /* Receiver Idle / Error — ALWAYS invokes requestDownload (never bypasses disclaimer!) */
         <div className="ag-torrent-card-footer">
           {torrent.mailOnly && (
-            <span className="ag-torrent-stats">The sender needs to keep Agnostr open for this download.</span>
+            <span className="ag-torrent-stats">{torrent.pickupHost
+              ? 'Download from the sender’s Personal Cloud or directly from the sender.'
+              : 'The sender needs to keep Agnostr open for this download.'}</span>
           )}
           {transfer?.phase === 'error' && transfer.error && (
             <div className="ag-torrent-error-row" role="alert">

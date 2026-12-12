@@ -255,7 +255,9 @@ export function TorrentDownloadModal({
             </span>
             <span>
               <strong>Direct P2P connection</strong>{' '}
-              {torrent.mailOnly
+              {torrent.mailOnly && torrent.pickupHost
+                ? 'This contacts the sender’s Personal Cloud host first, then the sender if needed. WebRTC may reveal your IP address to both.'
+                : torrent.mailOnly
                 ? 'WebRTC can reveal your IP address to the sender. Keep Agnostr open until the download finishes.'
                 : 'WebRTC can reveal your IP address to the sender and any connected trusted swarm peers.'}
             </span>

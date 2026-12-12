@@ -1014,6 +1014,9 @@ export async function deleteStoredProfile(
   await clearProfileChannelHistory(tgtPk)
   await deleteIndexedDbByName(amailDbName)
   await deleteProfileTorrentDb(tgtPk)
+  await (await import('./groupRepairStore.ts')).clearGroupRepairProfile(tgtPk)
+  if (typeof indexedDB !== 'undefined') await (await import('./chatOutbox.ts')).chatOutbox.clear(tgtPk)
+  await (await import('./cloudLocal.ts')).deleteCloudStorage(tgtPk)
 
   if (tgtPk !== curPk) {
     return { deleted: true, reloaded: false, profiles: remaining }

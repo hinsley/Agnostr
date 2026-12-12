@@ -82,6 +82,7 @@ import {
   type AmailRecipient,
 } from '../types/amail.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
+import { mailPickupSize } from '../lib/amailPickup.ts'
 import { mailTorrentAttachment } from '../lib/amailCrypto.ts'
 import { isSupportedImageFile, MAX_RAW_IMAGE_BYTES } from '../lib/imageProcessor.ts'
 import { validateTorrentSelection } from '../lib/torrentProtocol.ts'
@@ -671,6 +672,29 @@ export function AmailView({
 
   // Compose E2EE Attachments & Live Voicemail Recorder state
   const [composeAttachments, setComposeAttachments] = useState<AmailAttachment[]>([])
+  const [pickupHost, setPickupHost] = useState('')
+  const [pickupSpace, setPickupSpace] = useState<{ host: string; bytes?: number | null } | null>(null)
+  const [pickupProgress, setPickupProgress] = useState<number | null>(null)
+  const pickupHosts = pickupHost ? engine.aggregate.hosts.filter(host =>
+    host.online && host.authorized && host.capabilities.includes('cloud-v1')) : []
+  const pickupReady = pickupHosts.some(host => host.hostPubkey === pickupHost)
+  const choosePickupHost = (host: string) => {
+    setPickupHost(host)
+    const selected = { host }
+    setPickupSpace(selected)
+    if (!host) return
+    if (host === 'choose') {
+      if (engine.aggregate.active) engine.aggregate.refreshHosts()
+      else engine.aggregate.activate()
+      return
+    }
+    const report = (bytes: number | null) => {
+      setPickupSpace(current => current === selected ? { host, bytes } : current)
+    }
+    void engine.aggregate.cloud.stat(host)
+      .then(({ availableBytes }) => report(availableBytes))
+      .catch(() => report(null))
+  }
   const draftController = useRef<AbortController | null>(null)
   const getDraftSignal = () => (draftController.current ??= new AbortController()).signal
   const unsavedShares = useRef(new Set<string>())
@@ -1090,6 +1114,8 @@ export function AmailView({
       const attachments = original.filter(a =>
         a.kind === 'image' || a.kind === 'voice' || (a.kind === 'torrent' && !!opts?.draftId),
       )
+      setPickupHost('')
+      setPickupSpace(null)
       setComposeAttachments(attachments.slice(0, MAX_AMAIL_ATTACHMENTS))
       setComposeDraftId(opts?.draftId)
       setComposeThreadId(opts?.threadId)
@@ -2479,6 +2505,7 @@ export function AmailView({
 
   const handleRemoveComposeAttachment = (attachmentId: string) => {
     onPlaySound?.('click')
+    if (!composeAttachments.some(att => att.kind === 'torrent' && att.id !== attachmentId)) choosePickupHost('')
     if (unsavedShares.current.delete(attachmentId)) void discardMailDraftShare(attachmentId)
     setComposeAttachments((prev) => prev.filter((a) => a.id !== attachmentId))
     const previewUrl = composeLocalPreviewsRef.current[attachmentId]
@@ -2644,6 +2671,13 @@ export function AmailView({
       return
     }
 
+    if (pickupHost && !pickupReady) {
+      setComposeError('Choose an online Personal Cloud host or turn off Personal Cloud for this message.')
+      return
+    }
+    const attachments = composeAttachments.map(att => att.kind === 'torrent'
+      ? mailTorrentAttachment({ ...att.torrent, pickupHost: pickupHost || undefined })
+      : att)
     const primary = to[0] ?? cc[0] ?? bcc[0]
     setComposeError(null)
     const signal = getDraftSignal()
@@ -2657,13 +2691,15 @@ export function AmailView({
         bccPubkeys: bcc.map((r) => r.pubkey),
         subject: subjectDraft.trim() || '(no subject)',
         body: bodyDraft,
-        attachments: composeAttachments.length > 0 ? composeAttachments : undefined,
+        attachments: attachments.length ? attachments : undefined,
         inReplyTo: composeInReplyTo,
         threadId: composeThreadId,
         requestReadReceipt: requestReceipt,
         ttlSec: composeTtlSec,
         draftId: composeDraftId,
-        startMailShares: torrents.startMailShares,
+        startMailShares: (ids, recipients, host) => torrents.startMailShares(ids, recipients, host, (bytes, total) => {
+          setPickupProgress(Math.floor(100 * bytes / total))
+        }),
       })
       if (sent) {
         unsavedShares.current.clear()
@@ -2704,6 +2740,7 @@ export function AmailView({
     } finally {
       composingBusy.current = false
       if (signal.aborted) releaseUnsentShares()
+      setPickupProgress(null)
       setSendingMail(false)
     }
   }
@@ -3859,6 +3896,9 @@ export function AmailView({
   }
 
   const renderCompose = () => {
+    const shares = composeAttachments.filter(att => att.kind === 'torrent').map(att => att.torrent)
+    const required = mailPickupSize(shares)
+    const free = pickupSpace?.host === pickupHost ? pickupSpace.bytes : undefined
     const activeAttachmentSlots =
       composeAttachments.length + uploadingItems.filter((u) => !u.error).length
     const atAttachmentCap = activeAttachmentSlots >= MAX_AMAIL_ATTACHMENTS || hasInFlightUploads || sendingMail
@@ -4135,10 +4175,54 @@ export function AmailView({
         {/* Compose Attachments Tray */}
         {(composeAttachments.length > 0 || uploadingItems.length > 0) && (
           <div className="ag-amail-compose-attachments" aria-label="Pending attachments">
-            {composeAttachments.some(att => att.kind === 'torrent') && (
-              <span className="ag-amail-torrent-note">
-                Only the encrypted torrent details travel with the mail. Keep Agnostr open on this device while recipients download.
-              </span>
+            {shares.length > 0 && (
+              <div className="ag-amail-torrent-note">
+                <label className="ag-amail-check-row">
+                  <input
+                    type="checkbox"
+                    checked={!!pickupHost}
+                    disabled={sendingMail}
+                    onChange={event => choosePickupHost(event.target.checked ? 'choose' : '')}
+                  />
+                  Use Personal Cloud
+                </label>
+                {pickupHost ? (
+                  <>
+                    <select
+                      aria-label="Personal Cloud host for file pickup"
+                      disabled={sendingMail}
+                      value={pickupReady ? pickupHost : 'choose'}
+                      onChange={event => choosePickupHost(event.target.value)}
+                    >
+                      <option value="choose" disabled>
+                        {pickupHosts.length ? 'Choose a host' : 'No online hosts found'}
+                      </option>
+                      {pickupHosts.map(host => (
+                        <option key={host.hostPubkey} value={host.hostPubkey}>
+                          {host.customLabel || host.name} · {host.hostPubkey.slice(0, 8)}
+                        </option>
+                      ))}
+                    </select>
+                    {pickupReady ? (
+                      <span role="status">
+                        {pickupProgress !== null ? 'Uploading ' + pickupProgress + '%' :
+                          formatBytes(required) + ' required · ' + (free === undefined ? 'Checking space…' :
+                            free === null ? 'Space unknown' : formatBytes(free) + ' free')}
+                      </span>
+                    ) : (
+                      <button type="button" className="ag-amail-ghost-btn" disabled={sendingMail}
+                        onClick={() => choosePickupHost('choose')}>Refresh hosts</button>
+                    )}
+                    <span>
+                      {pickupHosts.length
+                        ? 'Anyone with the decrypted mail can download while the host is online. Encrypted copies stay until you close downloads.'
+                        : 'Pair an online Aggregate Host with Personal Cloud enabled, or turn off Personal Cloud to send directly.'}
+                    </span>
+                  </>
+                ) : (
+                  <span>Only encrypted torrent details travel with the mail. Keep Agnostr open while recipients download.</span>
+                )}
+              </div>
             )}
             {composeAttachments.map((att) => {
               const localThumb = att.kind === 'image' ? composeLocalPreviews[att.id] : undefined
@@ -4309,12 +4393,12 @@ export function AmailView({
           <button
             type="submit"
             className="ag-amail-action-primary"
-            disabled={sendingMail || uploadingItems.length > 0 || isRecordingVoice}
+            disabled={sendingMail || uploadingItems.length > 0 || isRecordingVoice || (!!pickupHost && !pickupReady)}
           >
             <Send size={14} />
             <span>
               {sendingMail
-                ? 'Sending…'
+                ? pickupProgress !== null && pickupProgress < 100 ? pickupProgress + '%' : 'Sending…'
                 : hasInFlightUploads
                   ? 'Preparing…'
                   : 'Send'}

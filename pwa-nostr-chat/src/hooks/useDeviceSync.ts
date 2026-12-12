@@ -1,3 +1,4 @@
+import { sampleDeviceStorage, type DeviceStorage } from '../lib/deviceStorage.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent } from 'nostr-tools'
 import type {
@@ -199,6 +200,7 @@ function areLinkedDevicesEqual(a: readonly LinkedDeviceInfo[], b: readonly Linke
       a[i].deviceId !== b[i].deviceId ||
       a[i].label !== b[i].label ||
       a[i].nickname !== b[i].nickname ||
+      a[i].storage?.measuredAt !== b[i].storage?.measuredAt ||
       a[i].lastSeenAt !== b[i].lastSeenAt ||
       (a[i].lastSyncedAt ?? 0) !== (b[i].lastSyncedAt ?? 0) ||
       a[i].online !== b[i].online
@@ -254,6 +256,7 @@ function mergeCrdtDevicesIntoLinkedDevices(
         : rec.label.trim().slice(0, 48) || existing?.label || 'Agnostr Device'
     byId.set(rec.deviceId, {
       deviceId: rec.deviceId,
+      storage: rec.storage ?? existing?.storage,
       label,
       nickname: existing?.nickname ?? '',
       lastSeenAt,
@@ -571,7 +574,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     [persistLocalJournal]
   )
 
-  const upsertSelfDeviceRecord = useCallback((nowMs = Date.now(), labelOverride?: string) => {
+  const upsertSelfDeviceRecord = useCallback((nowMs = Date.now(), labelOverride?: string, storage?: DeviceStorage) => {
     const selfId = deviceIdRef.current.trim().slice(0, 64)
     if (!selfId) return
     const cleanLabel =
@@ -582,6 +585,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     // on every message or checkpoint; the UI tracks live sync separately.
     if (!labelOverride && existing && existing.label === cleanLabel &&
         (existing.removedAt ?? 0) < existing.updatedAt &&
+        (!storage || storage.measuredAt === existing.storage?.measuredAt) &&
         nowMs - existing.lastSyncedAt < SELF_CHECKPOINT_STALE_MS) return
     const minNextTs = Math.max(
       nowMs,
@@ -591,6 +595,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     )
     const nextRec: SyncedDeviceRecord = {
       deviceId: selfId,
+      storage: storage ?? existing?.storage,
       label: cleanLabel,
       lastSyncedAt: minNextTs,
       updatedAt: minNextTs,
@@ -658,6 +663,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
         )
         const nextEntry: LinkedDeviceInfo = {
           deviceId: cleanId,
+          storage: crdtRec?.storage ?? existing?.storage,
           label: nextLabel,
           nickname: nextNick,
           lastSeenAt: now,
@@ -688,7 +694,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
   )
 
   /** Collects current local messages per scope (DM, Server channels, Pinned/Active Bitchat) */
-  const collectLocalMessageBuckets = useCallback(() => {
+  const collectLocalMessageBuckets = useCallback((archive = false) => {
     const blocked = new Set(snapshotRef.current.blockedPubkeys.map((p) => p.toLowerCase()))
     const cleared = snapshotRef.current.dmClearedAt
 
@@ -696,7 +702,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       string,
       { peerNickname?: string; protocol?: DmProtocol; messages: DmMessage[] }
     >()
-    for (const thread of dmThreadsRef.current.slice(0, 30)) {
+    for (const thread of dmThreadsRef.current.slice(0, archive ? undefined : 30)) {
       const pk = thread.peerPubkey.toLowerCase()
       if (blocked.has(pk)) continue
       const cutoff = cleared[pk] ?? 0
@@ -712,19 +718,19 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
             ? thread.peerNickname.trim().slice(0, 32)
             : undefined,
           protocol: thread.protocol,
-          messages: msgs.slice(-150),
+          messages: archive ? msgs : msgs.slice(-150),
         })
       }
     }
 
     const serverMap = new Map<string, ServerMessage[]>()
-    for (const server of snapshotRef.current.joinedServers.slice(0, 20)) {
+    for (const server of snapshotRef.current.joinedServers.slice(0, archive ? undefined : 20)) {
       const banned = new Set([
         ...server.bannedPubkeys.map((p) => p.toLowerCase()),
         ...(server.v2State?.bannedPubkeys ?? []).map((p) => p.toLowerCase()),
       ])
       const deletedIds = new Set(server.v2State?.deletedMessageIds ?? [])
-      for (const ch of server.channels.slice(0, 8)) {
+      for (const ch of server.channels.slice(0, archive ? undefined : 8)) {
         const key = encodeServerScopeKey(server.id, ch.id)
         const cached = loadServerChannelMessages(server.id, ch.id)
           .filter(
@@ -738,14 +744,15 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
           )
           .map((m) => sanitizeSyncedServerMessage(m))
         if (cached.length > 0) {
-          serverMap.set(key, cached.slice(-150))
+          serverMap.set(key, archive ? cached : cached.slice(-150))
         }
-        if (serverMap.size >= 30) break
+        if (!archive && serverMap.size >= 30) break
       }
-      if (serverMap.size >= 30) break
+      if (!archive && serverMap.size >= 30) break
     }
 
     const bitchatMap = new Map<string, GeoMessage[]>()
+    if (archive) return { dmMap, serverMap, bitchatMap }
     const bitchatKeys = new Set<string>([
       activeGeohashRef.current,
       ...snapshotRef.current.pinnedChannels.map((p) => p.geohash),
@@ -946,11 +953,11 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       let limited = false
       let issue: DeviceSyncEngine['checkpointIssue'] = 'retry'
       try {
-        const amail = await getAmailExportInfo()
+        const [amail, storage] = await Promise.all([getAmailExportInfo(), sampleDeviceStorage()])
         if (!isCurrent()) return false
         const callTranscripts = getCallTranscriptExportInfo()
         const recentMessages = buildRecentMessagesTail()
-        upsertSelfDeviceRecord(Date.now())
+        upsertSelfDeviceRecord(Date.now(), undefined, storage)
         persistLocalJournal()
         const state = crdtRef.current
         const address = deviceCheckpointAddress(material.pubkey, device)
@@ -1080,10 +1087,10 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
 
       const owner = identityManager.getMasterKeyMaterial().pubkey
       const session = sessionRef.current
-      const amailInfo = await getAmailExportInfo()
+      const [amailInfo, storage] = await Promise.all([getAmailExportInfo(), sampleDeviceStorage()])
       if (session.signal.aborted || identityManager.getMasterKeyMaterial().pubkey !== owner) return false
       const callTranscriptsInfo = getCallTranscriptExportInfo()
-      upsertSelfDeviceRecord(now)
+      upsertSelfDeviceRecord(now, undefined, storage)
       persistLocalJournal()
       const packet: DeviceSyncStatePacket = {
         v: 1,
@@ -2385,8 +2392,43 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     [linkedDevices]
   )
 
+  const exportCloudHistory = useCallback(() => {
+    const { dmMap, serverMap } = collectLocalMessageBuckets(true)
+    if (!dmMap.size && !serverMap.size) throw new Error('No cached chat messages to back up yet.')
+    return new Blob([JSON.stringify({
+      v: 1, owner: masterPubkey, dm: Object.fromEntries(dmMap), server: Object.fromEntries(serverMap),
+    })], { type: 'application/json' })
+  }, [collectLocalMessageBuckets, masterPubkey])
+
+  const restoreCloudHistory = useCallback((text: string) => {
+    const backup = JSON.parse(text) as SyncedRecentMessagesTail & { v: number; owner: string }
+    if (backup.v !== 1 || backup.owner !== masterPubkey || identityManager.getMasterKeyMaterial().pubkey !== masterPubkey) {
+      throw new Error('This backup does not belong to the current profile.')
+    }
+    const { joinedServers, blockedPubkeys, dmClearedAt } = snapshotRef.current
+    const blocked = new Set(blockedPubkeys.map(pk => pk.toLowerCase()))
+    const dm: NonNullable<SyncedRecentMessagesTail['dm']> = {}
+    const server: NonNullable<SyncedRecentMessagesTail['server']> = {}
+    for (const [pk, thread] of Object.entries(backup.dm ?? {})) {
+      if (!/^[0-9a-f]{64}$/.test(pk) || blocked.has(pk)) continue
+      dm[pk] = { ...thread, messages: thread.messages.filter(m => m.createdAt > (dmClearedAt[pk] ?? 0)) }
+    }
+    for (const group of joinedServers) {
+      const excluded = new Set([...blocked, ...group.bannedPubkeys, ...(group.v2State?.bannedPubkeys ?? [])])
+      const deleted = new Set(group.v2State?.deletedMessageIds ?? [])
+      for (const channel of group.channels) {
+        const scope = encodeServerScopeKey(group.id, channel.id)
+        const messages = backup.server?.[scope]
+        if (messages) server[scope] = messages.filter(m => !deleted.has(m.id) && !excluded.has(m.pubkey.toLowerCase()))
+      }
+    }
+    return applyRecentMessagesTail({ dm, server })
+  }, [applyRecentMessagesTail, masterPubkey, identityManager])
+
   const deviceSync = useMemo<DeviceSyncEngine>(
     () => ({
+      exportCloudHistory,
+      restoreCloudHistory,
       enabled,
       setEnabled,
       deviceId,
@@ -2404,6 +2446,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       resetAll,
     }),
     [
+      exportCloudHistory,
+      restoreCloudHistory,
       enabled,
       setEnabled,
       deviceId,

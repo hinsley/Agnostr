@@ -1,3 +1,4 @@
+import { chatOutbox, OutboxPaused, type OutboxTicket } from '../lib/chatOutbox.ts'
 import { isNativeAndroidBuild } from '../lib/appPlatform.ts'
 import { useNearbyRuntime } from './useNearbyRuntime.ts'
 import { isGatewayGeohash, isTorrentBridgeEvent } from '../lib/nearby/gatewayPolicy.ts'
@@ -131,6 +132,8 @@ import {
 } from '../lib/presenceService.ts'
 import {
   bootstrapActiveProfile,
+  isProfileVaultSwapPending,
+  getActiveProfileId,
   createAndSwitchProfile,
   deleteStoredProfile,
   flushProfileSeenEventIds,
@@ -3682,7 +3685,18 @@ export function useAgnostrEngine(): AgnostrEngine {
     [pool]
   )
 
+  // Aggregate — E2EE P2P WebRTC remote desktop over Nostr NIP-44 signaling
+  const aggregateEngine = useAggregate({
+    relayPool: pool,
+    identityManager,
+    masterPubkey: identity.masterPubkey,
+    customRelays,
+    turnConfig: callsEngine.turnConfig,
+    pushToast,
+  })
+
   const torrentsEngine = useTorrentEngine({
+    cloud: aggregateEngine.cloud,
     relayPool: pool,
     identityManager,
     masterPubkey: identity.masterPubkey,
@@ -3693,16 +3707,6 @@ export function useAgnostrEngine(): AgnostrEngine {
     extraRelays: torrentExtraRelays,
     activeScope: torrentActiveScope,
     meshBridge: torrentMeshBridge,
-    pushToast,
-  })
-
-  // Aggregate — E2EE P2P WebRTC remote desktop over Nostr NIP-44 signaling
-  const aggregateEngine = useAggregate({
-    relayPool: pool,
-    identityManager,
-    masterPubkey: identity.masterPubkey,
-    customRelays,
-    turnConfig: callsEngine.turnConfig,
     pushToast,
   })
 
@@ -4460,22 +4464,34 @@ export function useAgnostrEngine(): AgnostrEngine {
     async (
       rawText: string,
       replyOverride?: GeoMessage | null,
-      onPublishedId?: (id: string) => void
+      onPublishedId?: (id: string) => void,
+      scheduledAt?: number,
+      ticket?: OutboxTicket
     ): Promise<boolean> => {
-      if (!bitchatEnabledRef.current) return false
-      const content = rawText.trim()
+      if (!bitchatEnabledRef.current) {
+        if (ticket) throw new OutboxPaused('Enable Bitchat to send this message.')
+        return false
+      }
+      const voiceMemo = ticket?.job.voiceAttachment
+      const imageAttachment = ticket?.job.imageAttachment
+      const torrentAttachment = ticket?.job.torrentAttachment
+      const mediaText = voiceMemo?.url ?? imageAttachment?.url ??
+        (torrentAttachment ? formatTorrentFallbackText(torrentAttachment) : undefined)
+      const caption = rawText.trim()
+      const content = mediaText ? (caption ? `${caption}\n${mediaText}` : mediaText) : caption
       if (!content || !pool) return false
 
-      // Synchronously capture channel, relays, reply target, signer metadata & append optimistic message
-      // BEFORE awaiting the per-channel FIFO queue so rapid sends appear in exact 1 -> 2 -> 3 order.
-      const gh = activeGeohashRef.current
-      const targetRelays = [...relaySelectionRef.current.channelRelays]
+      const saved = ticket?.job.destination
+      if (saved && saved.kind !== 'channel') return false
+      const gh = saved?.geohash ?? activeGeohashRef.current
+      const targetRelays = saved?.relays ?? [...relaySelectionRef.current.channelRelays]
       const isTopic = isTopicChannel(gh)
       const isNonEarth = isCelestialNonEarthChannel(gh)
       const nick = identityManager.getNickname()
       const activeKey = identityManager.getKeyMaterialForGeohash(gh)
       const replyTarget = replyOverride !== undefined ? replyOverride : replyingToRef.current
-      const isTeleported = isTopic || isNonEarth ? false : location.isTeleported
+      if (saved && saved.signer !== activeKey.pubkey) throw new OutboxPaused('The sending identity changed.')
+      const isTeleported = saved?.teleported ?? (isTopic || isNonEarth ? false : location.isTeleported)
       const broadcastClientTag = settings.broadcastClientTag
       const lightningAddr = zapsEngine.lightningAddress
       const powEnabled = settings.powEnabled
@@ -4489,8 +4505,8 @@ export function useAgnostrEngine(): AgnostrEngine {
         }
       }
 
-      const tempId = `pending-bitchat-${Date.now()}-${++optimisticBitchatSeqRef.current}`
-      const nowSec = Math.floor(Date.now() / 1000)
+      const tempId = ticket?.job.id ?? `pending-bitchat-${crypto.randomUUID()}`
+      const nowSec = Math.floor((ticket?.job.scheduledAt ?? ticket?.job.createdAt ?? Date.now()) / 1000)
       const activePk = activeKey.pubkey.toLowerCase()
       const optimisticBase: GeoMessage = {
         id: tempId,
@@ -4498,7 +4514,8 @@ export function useAgnostrEngine(): AgnostrEngine {
         pubkey: activePk,
         nickname: nick,
         displayHandle: formatDisplayHandle(nick, activePk),
-        content,
+        content: caption,
+        voiceMemo, imageAttachment, torrentAttachment,
         createdAt: nowSec,
         tags: [],
         isOwn: true,
@@ -4521,16 +4538,31 @@ export function useAgnostrEngine(): AgnostrEngine {
         deliveryStatus: 'sending',
       }
 
-      onPublishedId?.(tempId)
+      if (!ticket) {
+        const accepted = await chatOutbox.add({
+          owner: identityManager.getMasterKeyMaterial().pubkey.toLowerCase(),
+          id: tempId, body: content, scheduledAt, label: formatBitchatChannelHash(gh),
+          destination: {
+            kind: 'channel', geohash: gh, signer: activeKey.pubkey,
+            relays: targetRelays, teleported: isTeleported, reply: replyTarget,
+          },
+        }, onPublishedId)
+        if (!accepted || scheduledAt || !chatOutbox.find(tempId)) return accepted
+      }
       updateChannelMessages(
         gh,
         (prev) => {
+          if (prev.some(m => m.id === tempId || m.id === ticket?.job.wire?.event.id)) return null
           const lastSec = prev.length > 0 ? prev[prev.length - 1].createdAt : 0
           return [...prev, { ...optimisticBase, createdAt: Math.max(nowSec, lastSec) }]
         },
         { allowBackgroundPersist: true }
       )
-      revealLocalBitchatSend(gh, tempId)
+      if (!ticket) {
+        revealLocalBitchatSend(gh, tempId)
+        chatRetries.hold(tempId, () => chatOutbox.retry(tempId), undefined, () => removeUnconfirmedChannelMessage(gh, tempId))
+        return true
+      }
       const queueAttempt = async (attempt: () => Promise<boolean>) => {
         adjustInFlightSend(1)
         try {
@@ -4544,14 +4576,14 @@ export function useAgnostrEngine(): AgnostrEngine {
         discarded = true
         removeUnconfirmedChannelMessage(gh, tempId)
       }
-      let attemptNum = 0
+      let attemptNum = ticket.job.attempts - 1
       const attempt = async (): Promise<boolean> => {
         attemptNum += 1
         let activeMsgId = tempId
         let failureStage: DeliveryFailureInfo['stage'] = 'network'
         let prePublishRejected: RelayRejectionDetail[] = []
         const isCancelled = () =>
-          discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
+          !ticket.current() || discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
         try {
           updateChannelMessages(gh, (prev) => prev.map((m) =>
@@ -4560,63 +4592,84 @@ export function useAgnostrEngine(): AgnostrEngine {
           const latestRelays = activeGeohashRef.current === gh ? relaySelectionRef.current.channelRelays : []
           const combinedRelays = [...new Set([...targetRelays, ...latestRelays])]
           const mesh = nearbyRef.current.api()
-          const hasGateway = !isTopic && !isNonEarth && isGatewayGeohash(gh) && Boolean(mesh?.hasGateway())
+          const meshChannel = !isTopic && !isNonEarth && isGatewayGeohash(gh)
+          const nearby = nearbyRef.current.state
+          const hasGateway = meshChannel && !voiceMemo && !imageAttachment &&
+            Boolean(mesh?.hasGateway() || (torrentAttachment && nearby.active && nearby.links > 0))
           const directReady = !(hasGateway && typeof navigator !== 'undefined' && navigator.onLine === false) &&
             await pool.waitForChatRelay(combinedRelays)
-          const viaGateway = !directReady && hasGateway
+          const viaGateway = ticket.job.wire?.gateway ?? (!directReady && hasGateway)
           if (!directReady && !viaGateway) {
             prePublishRejected = pool.getRelayDiagnosticReasons(combinedRelays)
             throw new Error('No connected relay or Bluetooth gateway is available.')
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           failureStage = 'sign'
-          const template = isTopic
-            ? buildNamedBitchatChatTemplate({
-                content,
-                topic: gh,
-                nickname: nick,
-                replyTo: replyTarget,
-                broadcastClientTag,
-                lightningAddress: lightningAddr,
-              })
-            : buildGeohashChatTemplate({
-                content,
-                geohash: gh,
-                nickname: nick,
-                isTeleported,
-                replyTo: replyTarget,
-                broadcastClientTag,
-                lightningAddress: lightningAddr,
-              })
+          let signed = ticket.job.wire?.event
+          if (!signed) {
+            const template = isTopic
+              ? buildNamedBitchatChatTemplate({
+                  content,
+                  topic: gh,
+                  nickname: nick,
+                  replyTo: replyTarget,
+                  voiceMemo, imageAttachment, torrentAttachment,
+                  broadcastClientTag,
+                  lightningAddress: lightningAddr,
+                })
+              : buildGeohashChatTemplate({
+                  content,
+                  geohash: gh,
+                  nickname: nick,
+                  isTeleported,
+                  replyTo: replyTarget,
+                  voiceMemo, imageAttachment, torrentAttachment,
+                  broadcastClientTag,
+                  lightningAddress: lightningAddr,
+                })
 
-          // Mine 8-bit NIP-13 PoW non-blocking when enabled and pubkey is known
-          if (!viaGateway && powEnabled && powTargetBits > 0 && activeKey.pubkey) {
-            const nonceTag = await mineNip13NonceTag(
-              template,
-              activeKey.pubkey,
-              powTargetBits,
-              450
-            )
-            if (nonceTag) {
-              template.tags = [...template.tags, nonceTag]
+            // Mine 8-bit NIP-13 PoW non-blocking when enabled and pubkey is known
+            if (!viaGateway && powEnabled && powTargetBits > 0 && activeKey.pubkey) {
+              const nonceTag = await mineNip13NonceTag(
+                template,
+                activeKey.pubkey,
+                powTargetBits,
+                450
+              )
+              if (nonceTag) {
+                template.tags = [...template.tags, nonceTag]
+              }
             }
+
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+            if (viaGateway && !torrentAttachment) signed = mesh?.offlineEvent(template, gh) ?? undefined
+            else {
+              try {
+                signed = await identityManager.signEvent(template, gh)
+              } catch (error) {
+                if (!viaGateway) throw error
+                signed = mesh?.offlineEvent(template, gh) ?? undefined
+              }
+            }
+            if (!signed) throw new Error('Bluetooth gateway messages must be public text under 480 bytes.')
+            if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+
+            if (!viaGateway && signed.pubkey.toLowerCase() !== activePk) throw new Error('The signing identity changed.')
+            await ticket.saveWire({ event: signed, gateway: viaGateway })
+            if (isCancelled()) return false
           }
-
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-          const signed = viaGateway ? mesh?.offlineEvent(template, gh) : await identityManager.signEvent(template, gh)
-          if (!signed) throw new Error('Bluetooth gateway messages must be public text under 480 bytes.')
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
-
           if (viaGateway) {
             failureStage = 'network'
-            if (!await mesh?.sendThroughGateway(signed, gh)) {
+            const queued = torrentAttachment && !mesh?.hasGateway()
+              ? await mesh?.sendMeshEvent(signed, gh)
+              : await mesh?.sendThroughGateway(signed, gh)
+            if (!queued) {
               throw new Error('No Bluetooth link queued your message. Try again when a gateway is nearby.')
             }
           }
           if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
           activeMsgId = signed.id
           chatRetries.confirm(tempId)
-          onPublishedId?.(signed.id)
 
           const findParent = (id: string) =>
             messagesChannelRef.current === gh
@@ -4639,6 +4692,7 @@ export function useAgnostrEngine(): AgnostrEngine {
             )
           }
 
+          if (parsed && mediaText && attemptNum === 1 && activeGeohashRef.current === gh) revealLocalBitchatSend(gh, signed.id)
           if (viaGateway) return true
 
           const onDiscardSigned = () => {
@@ -4671,11 +4725,11 @@ export function useAgnostrEngine(): AgnostrEngine {
               ), 'pending-bitchat-'),
               { allowBackgroundPersist: true }
             ),
-            onFailure: (reason) => pushToast('error', 'Failed to broadcast message', reason, signed.id),
+            onFailure: (reason) => attemptNum === 1 && pushToast('error', 'Failed to broadcast message', reason, signed.id),
             onDiscard: onDiscardSigned,
             onSuccess: () => {
               if (parsed) {
-                const signedPreview = formatBitchatPreviewText({
+                const signedPreview = torrentAttachment ? caption || `📎 ${torrentAttachment.fileName}` : formatBitchatPreviewText({
                   content: parsed.content,
                   hasImage: Boolean(parsed.imageAttachment),
                   hasVoice: Boolean(parsed.voiceMemo),
@@ -4737,7 +4791,7 @@ export function useAgnostrEngine(): AgnostrEngine {
                   eventId: signed.id,
                   geohash: gh,
                   senderName: nick,
-                  preview: content.slice(0, 110),
+                  preview: (caption || (voiceMemo ? 'Voice memo' : imageAttachment ? 'Photo' : 'File share')).slice(0, 110),
                 })
               }
             },
@@ -4772,7 +4826,7 @@ export function useAgnostrEngine(): AgnostrEngine {
               },
               { allowBackgroundPersist: true }
             )
-            pushToast(
+            if (attemptNum === 1) pushToast(
               'error',
               'Message failed to send',
               failure.summary,
@@ -4803,6 +4857,26 @@ export function useAgnostrEngine(): AgnostrEngine {
       pushToast,
     ]
   )
+
+  useEffect(() => {
+    if (!pool) return
+    return chatOutbox.register('channel', async ticket => {
+      const { destination, body } = ticket.job
+      if (destination.kind !== 'channel') return false
+      return sendPublicContent(body, destination.reply, undefined, undefined, ticket)
+    })
+  }, [pool, sendPublicContent])
+
+  useEffect(() => {
+    if (!myMasterPkLower || profileSwitching) return
+    return chatOutbox.connect(
+      myMasterPkLower,
+      () => !profileSwitchingRef.current && !isProfileVaultSwapPending() &&
+        (getActiveProfileId() ?? myMasterPkLower) === myMasterPkLower &&
+        identityManager.getMasterKeyMaterial().pubkey.toLowerCase() === myMasterPkLower,
+      (reason) => pushToast('error', 'Outbox unavailable', reason)
+    )
+  }, [myMasterPkLower, identityManager, profileSwitching, pushToast])
 
   const sendReaction = useCallback(
     async (message: GeoMessage, emoji: string): Promise<void> => {
@@ -5684,8 +5758,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (ok) {
             pushToast(
               'success',
-              'Encrypted voice memo sent',
-              'AES-256-GCM audio delivered inside E2EE gift wrap.'
+              'Encrypted voice memo queued'
             )
           }
           return ok
@@ -5713,9 +5786,6 @@ export function useAgnostrEngine(): AgnostrEngine {
       const activePk = activeKey.pubkey.toLowerCase()
       const isTeleported = isTopic || isNonEarth ? false : location.isTeleported
       const broadcastClientTag = settings.broadcastClientTag
-      const lightningAddr = zapsEngine.lightningAddress
-      const powEnabled = settings.powEnabled
-      const powTargetBits = settings.powTargetBits
 
       // Synchronously build & insert optimistic voice memo at 0ms BEFORE async Blossom upload
       const tempId = `pending-bitchat-${Date.now()}-${++optimisticBitchatSeqRef.current}`
@@ -5808,11 +5878,9 @@ export function useAgnostrEngine(): AgnostrEngine {
       let voiceAttemptNum = 0
       const attempt = async (): Promise<boolean> => {
         voiceAttemptNum += 1
-        let activeMsgId = tempId
         let failureStage: DeliveryFailureInfo['stage'] = 'upload'
-        let prePublishRejected: RelayRejectionDetail[] = []
         const isCancelled = () =>
-          discarded || chatRetries.isDiscarded(tempId) || chatRetries.isDiscarded(activeMsgId)
+          discarded || chatRetries.isDiscarded(tempId)
         if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
           releaseOptimisticVoiceUrl(optimisticUrl, true)
           return false
@@ -5888,193 +5956,34 @@ export function useAgnostrEngine(): AgnostrEngine {
             }
           }
 
-          const attachment = uploadedAttachment
-          failureStage = 'network'
-          const latestRelays =
-            activeGeohashRef.current === gh ? relaySelectionRef.current.channelRelays : []
-          const combinedVoiceRelays = [...new Set([...targetRelays, ...latestRelays])]
-          if (!(await pool.waitForChatRelay(combinedVoiceRelays))) {
-            prePublishRejected = pool.getRelayDiagnosticReasons(combinedVoiceRelays)
-            throw new Error('No connected relay is available.')
-          }
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
-            releaseOptimisticVoiceUrl(optimisticUrl, true)
-            return false
-          }
-
-          failureStage = 'sign'
-          setVoiceSendPhase('signing')
-          const content = cleanCaption ? `${cleanCaption}\n${attachment.url}` : attachment.url
-          const template = isTopic
-            ? buildNamedBitchatChatTemplate({
-                content,
-                topic: gh,
-                nickname: nick,
-                replyTo: replyTarget,
-                voiceMemo: attachment,
-                broadcastClientTag,
-                lightningAddress: lightningAddr,
-              })
-            : buildGeohashChatTemplate({
-                content,
-                geohash: gh,
-                nickname: nick,
-                isTeleported,
-                replyTo: replyTarget,
-                voiceMemo: attachment,
-                broadcastClientTag,
-                lightningAddress: lightningAddr,
-              })
-
-          if (powEnabled && powTargetBits > 0 && activeKey.pubkey) {
-            const nonceTag = await mineNip13NonceTag(
-              template,
-              activeKey.pubkey,
-              powTargetBits,
-              450
-            )
-            if (nonceTag) {
-              template.tags = [...template.tags, nonceTag]
-            }
-          }
-
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
-            releaseOptimisticVoiceUrl(optimisticUrl, true)
-            return false
-          }
-          const signed = await identityManager.signEvent(template, gh)
-          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) {
-            releaseOptimisticVoiceUrl(optimisticUrl, true)
-            return false
-          }
-
-          activeMsgId = signed.id
-          chatRetries.confirm(tempId)
-
-          const findParent = (id: string) =>
-            messagesChannelRef.current === gh
-              ? messagesRef.current.find((m) => m.id === id)
-              : undefined
-          const parsed = isTopic
-            ? parseNamedBitchatChatEvent(signed, gh, ownPubkeysRef.current, findParent)
-            : parseGeohashChatEvent(signed, gh, ownPubkeysRef.current, findParent)
-          if (parsed) {
-            parsed.deliveryStatus = 'sending'
-            parsed.isOwn = true
-            // Atomically replace tempId -> signed.id into confirmed messages BEFORE publishing
-            updateChannelMessages(
-              gh,
-              (prev) => swapPendingWithSigned(prev, tempId, parsed, 'pending-bitchat-'),
-              { allowBackgroundPersist: true }
-            )
-          }
-          releaseOptimisticVoiceUrl(optimisticUrl)
-
-          setVoiceSendPhase('publishing')
-          const onDiscardSigned = () => {
-            discarded = true
-            releaseOptimisticVoiceUrl(optimisticUrl, true)
-            removeUnconfirmedChannelMessage(gh, signed.id)
-          }
-          const signedVoiceBytes = JSON.stringify(signed).length
-          return await publishChatWire({
-            rowId: signed.id,
-            publish: (ack) =>
-              pool.publish(
-                [
-                  ...new Set([
-                    ...targetRelays,
-                    ...(activeGeohashRef.current === gh
-                      ? relaySelectionRef.current.channelRelays
-                      : []),
-                  ]),
-                ],
-                signed,
-                undefined,
-                ack
-              ),
-            meta: () => ({
-              eventKind: signed.kind,
-              eventCreatedAt: signed.created_at,
-              eventBytes: signedVoiceBytes,
-              protocol: 'Channel',
-            }),
-            isCurrent: () => !isCancelled() && identityManager.getWipeGeneration() === wipeGen,
-            queueRetry: queueAttempt,
-            update: (deliveryStatus, relayCount, failure) =>
-              updateChannelMessages(
-                gh,
-                (prev) =>
-                  sortChannelMessagesWithPending(
-                    prev.map((m) =>
-                      m.id !== signed.id || (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
-                        ? m
-                        : {
-                            ...m,
-                            deliveryStatus,
-                            relayCount: Math.max(m.relayCount ?? 0, relayCount),
-                            deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
-                          }
-                    ),
-                    'pending-bitchat-'
-                  ),
-                { allowBackgroundPersist: true }
-              ),
-            onFailure: (reason) =>
-              pushToast('error', 'Voice memo publish failed', reason, signed.id),
-            onDiscard: onDiscardSigned,
-            onSuccess: () => {
-              if (parsed) {
-                const signedVoicePreview = formatBitchatPreviewText({
-                  content: parsed.content,
-                  hasVoice: true,
-                  mediaUrl: parsed.voiceMemo?.url ?? attachment.url,
-                  tags: signed.tags,
-                })
-                upsertChannelPreview(
-                  gh,
-                  {
-                    id: parsed.id,
-                    replaceId: tempId,
-                    preview: signedVoicePreview,
-                    sender: parsed.nickname || nick,
-                    senderPubkey: parsed.pubkey,
-                    createdAt: parsed.createdAt,
-                  },
-                  { force: activeGeohashRef.current === gh }
-                )
-                recordRoomMessage({
-                  id: parsed.id,
-                  replaceId: tempId,
-                  geohash: gh,
-                  pubkey: parsed.pubkey,
-                  sender: parsed.nickname || nick,
-                  preview: signedVoicePreview,
-                  createdAtSec: parsed.createdAt,
-                  isAuthoritative: activeGeohashRef.current === gh,
-                })
-              }
+          if (isCancelled() || identityManager.getWipeGeneration() !== wipeGen) return false
+          const accepted = await chatOutbox.add({
+            owner: myMasterPkLower, id: tempId, label: formatBitchatChannelHash(gh),
+            body: cleanCaption, voiceAttachment: uploadedAttachment,
+            destination: {
+              kind: 'channel', geohash: gh, signer: activeKey.pubkey,
+              relays: targetRelays, teleported: isTeleported, reply: replyTarget,
             },
           })
+          if (!accepted) throw new Error('Could not save voice memo to the outbox.')
+          chatRetries.hold(tempId, () => chatOutbox.retry(tempId), undefined, onDiscardTemp)
+          return true
         } catch (err) {
           if (!isCancelled() && identityManager.getWipeGeneration() === wipeGen) {
             const failure = buildDeliveryFailureInfo({
               stage: failureStage,
               error: err,
               attemptCount: voiceAttemptNum,
-              rejectedRelays: prePublishRejected,
               meta: { protocol: 'Channel' },
             })
-            if (activeMsgId === tempId) {
-              chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
-            }
-            chatRetries.setFailure(activeMsgId, failure)
+            chatRetries.hold(tempId, () => queueAttempt(attempt), undefined, onDiscardTemp)
+            chatRetries.setFailure(tempId, failure)
             updateChannelMessages(
               gh,
               (prev) => {
                 let changed = false
                 const next = prev.map((m) => {
-                  if ((m.id !== activeMsgId && m.id !== tempId) || m.deliveryStatus === 'sent') {
+                  if (m.id !== tempId || m.deliveryStatus === 'sent') {
                     return m
                   }
                   changed = true
@@ -6092,7 +6001,7 @@ export function useAgnostrEngine(): AgnostrEngine {
               'error',
               'Voice memo failed',
               failure.summary,
-              activeMsgId
+              tempId
             )
           } else {
             releaseOptimisticVoiceUrl(optimisticUrl, true)
@@ -6110,15 +6019,11 @@ export function useAgnostrEngine(): AgnostrEngine {
       identityManager,
       sendDirectVoiceMemo,
       location.isTeleported,
-      settings.powEnabled,
-      settings.powTargetBits,
+      myMasterPkLower,
       settings.broadcastClientTag,
-      zapsEngine.lightningAddress,
       updateChannelMessages,
       removeUnconfirmedChannelMessage,
       revealLocalBitchatSend,
-      upsertChannelPreview,
-      recordRoomMessage,
       trackOptimisticVoiceUrl,
       releaseOptimisticVoiceUrl,
       adjustInFlightSend,
@@ -6444,8 +6349,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (ok) {
             pushToast(
               'success',
-              'Encrypted image sent',
-              'AES-256-GCM image delivered inside E2EE gift wrap.'
+              'Encrypted image queued'
             )
           }
           return ok
@@ -6469,13 +6373,8 @@ export function useAgnostrEngine(): AgnostrEngine {
 
       const isTopic = isTopicChannel(gh)
       const isNonEarth = isCelestialNonEarthChannel(gh)
-      const nick = identityManager.getNickname()
       const activeKey = identityManager.getKeyMaterialForGeohash(gh)
       const isTeleported = isTopic || isNonEarth ? false : location.isTeleported
-      const broadcastClientTag = settings.broadcastClientTag
-      const lightningAddr = zapsEngine.lightningAddress
-      const powEnabled = settings.powEnabled
-      const powTargetBits = settings.powTargetBits
 
       adjustInFlightSend(1)
       beginMediaSend()
@@ -6487,8 +6386,6 @@ export function useAgnostrEngine(): AgnostrEngine {
               revokeImagePreviewUrl(image)
               return false
             }
-            let signedMsgId: string | null = null
-            let failureStage: DeliveryFailureInfo['stage'] = 'upload'
             try {
               const rawBytes = new Uint8Array(await image.blob.arrayBuffer())
 
@@ -6512,168 +6409,18 @@ export function useAgnostrEngine(): AgnostrEngine {
                 server: upload.server,
               }
 
-              failureStage = 'sign'
-              setVoiceSendPhase('signing')
-              const content = cleanCaption ? `${cleanCaption}\n${upload.url}` : upload.url
-              const template = isTopic
-                ? buildNamedBitchatChatTemplate({
-                    content,
-                    topic: gh,
-                    nickname: nick,
-                    replyTo: replyTarget,
-                    imageAttachment: attachment,
-                    broadcastClientTag,
-                    lightningAddress: lightningAddr,
-                  })
-                : buildGeohashChatTemplate({
-                    content,
-                    geohash: gh,
-                    nickname: nick,
-                    isTeleported,
-                    replyTo: replyTarget,
-                    imageAttachment: attachment,
-                    broadcastClientTag,
-                    lightningAddress: lightningAddr,
-                  })
-
-              if (powEnabled && powTargetBits > 0 && activeKey.pubkey) {
-                const nonceTag = await mineNip13NonceTag(
-                  template,
-                  activeKey.pubkey,
-                  powTargetBits,
-                  450
-                )
-                if (nonceTag) {
-                  template.tags = [...template.tags, nonceTag]
-                }
-              }
-
               if (identityManager.getWipeGeneration() !== wipeGen) return false
-              const signed = await identityManager.signEvent(template, gh)
-              if (identityManager.getWipeGeneration() !== wipeGen) return false
-
-              signedMsgId = signed.id
-              const findParent = (id: string) =>
-                messagesChannelRef.current === gh
-                  ? messagesRef.current.find((m) => m.id === id)
-                  : undefined
-              const parsed = isTopic
-                ? parseNamedBitchatChatEvent(signed, gh, ownPubkeysRef.current, findParent)
-                : parseGeohashChatEvent(signed, gh, ownPubkeysRef.current, findParent)
-              if (parsed) {
-                parsed.deliveryStatus = 'sending'
-                parsed.isOwn = true
-                updateChannelMessages(
-                  gh,
-                  (prev) => {
-                    if (prev.some((m) => m.id === parsed.id)) return null
-                    return sortChannelMessagesWithPending(
-                      [...prev, parsed],
-                      'pending-bitchat-'
-                    ).slice(-350)
-                  },
-                  { allowBackgroundPersist: true }
-                )
-                revealLocalBitchatSend(gh, parsed.id)
-                const signedImagePreview = formatBitchatPreviewText({
-                  content: parsed.content,
-                  hasImage: true,
-                  mediaUrl: parsed.imageAttachment?.url ?? upload.url,
-                  tags: signed.tags,
-                })
-                upsertChannelPreview(
-                  gh,
-                  {
-                    id: parsed.id,
-                    preview: signedImagePreview,
-                    sender: parsed.nickname || nick,
-                    senderPubkey: parsed.pubkey,
-                    createdAt: parsed.createdAt,
-                  },
-                  { force: activeGeohashRef.current === gh }
-                )
-                recordRoomMessage({
-                  id: parsed.id,
-                  geohash: gh,
-                  pubkey: parsed.pubkey,
-                  sender: parsed.nickname || nick,
-                  preview: signedImagePreview,
-                  createdAtSec: parsed.createdAt,
-                  isAuthoritative: activeGeohashRef.current === gh,
-                })
-              }
-
-              setVoiceSendPhase('publishing')
-              let discarded = false
-              const signedImgBytes = JSON.stringify(signed).length
-              return await publishChatWire({
-                rowId: signed.id,
-                publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
-                meta: () => ({
-                  eventKind: signed.kind,
-                  eventCreatedAt: signed.created_at,
-                  eventBytes: signedImgBytes,
-                  protocol: 'Channel',
-                }),
-                isCurrent: () =>
-                  !discarded &&
-                  !chatRetries.isDiscarded(signed.id) &&
-                  identityManager.getWipeGeneration() === wipeGen,
-                queueRetry: (replay) => bitchatSendQueueRef.current.enqueue(`bitchat:${gh}`, replay, () => false),
-                update: (deliveryStatus, relayCount, failure) => updateChannelMessages(gh, (prev) =>
-                  sortChannelMessagesWithPending(prev.map((m) =>
-                    m.id !== signed.id || (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
-                    ? m
-                    : {
-                        ...m,
-                        deliveryStatus,
-                        relayCount: Math.max(m.relayCount ?? 0, relayCount),
-                        deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
-                      }
-                  ), 'pending-bitchat-'), { allowBackgroundPersist: true }),
-                onFailure: (reason) => pushToast('error', 'Image publish failed', reason, signed.id),
-                onDiscard: () => {
-                  discarded = true
-                  removeUnconfirmedChannelMessage(gh, signed.id)
+              return await chatOutbox.add({
+                owner: myMasterPkLower, id: `pending-bitchat-${crypto.randomUUID()}`,
+                label: formatBitchatChannelHash(gh), body: cleanCaption, imageAttachment: attachment,
+                destination: {
+                  kind: 'channel', geohash: gh, signer: activeKey.pubkey,
+                  relays: targetRelays, teleported: isTeleported, reply: replyTarget,
                 },
               })
             } catch (err) {
-              if (
-                (!signedMsgId || !chatRetries.isDiscarded(signedMsgId)) &&
-                identityManager.getWipeGeneration() === wipeGen
-              ) {
-                const failure = buildDeliveryFailureInfo({
-                  stage: failureStage,
-                  error: err,
-                  attemptCount: 1,
-                  meta: { protocol: 'Channel' },
-                })
-                if (signedMsgId) {
-                  chatRetries.setFailure(signedMsgId, failure)
-                  updateChannelMessages(
-                    gh,
-                    (prev) => {
-                      let changed = false
-                      const next = prev.map((m) => {
-                        if (m.id !== signedMsgId) return m
-                        changed = true
-                        return {
-                          ...m,
-                          deliveryStatus: 'failed' as GeoMessage['deliveryStatus'],
-                          deliveryFailure: failure,
-                        }
-                      })
-                      return changed ? next : null
-                    },
-                    { allowBackgroundPersist: true }
-                  )
-                }
-                pushToast(
-                  'error',
-                  'Image upload failed',
-                  failure.summary,
-                  signedMsgId ?? undefined
-                )
+              if (identityManager.getWipeGeneration() === wipeGen) {
+                pushToast('error', 'Image upload failed', err instanceof Error ? err.message : 'Upload error')
               }
               return false
             } finally {
@@ -6697,15 +6444,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       identityManager,
       sendDirectImageAttachment,
       location.isTeleported,
-      settings.powEnabled,
-      settings.powTargetBits,
-      settings.broadcastClientTag,
-      zapsEngine.lightningAddress,
-      updateChannelMessages,
-      removeUnconfirmedChannelMessage,
-      revealLocalBitchatSend,
-      upsertChannelPreview,
-      recordRoomMessage,
+      myMasterPkLower,
       adjustInFlightSend,
       beginMediaSend,
       endMediaSend,
@@ -6754,7 +6493,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (ok && identityManager.getWipeGeneration() === wipeGen) {
             pushToast(
               'success',
-              'P2P file shared',
+              'P2P file queued',
               `${torrent.fileName} is now seeding to ${server.encrypted ? 'group members' : 'trusted peers'}.`
             )
           }
@@ -6786,7 +6525,7 @@ export function useAgnostrEngine(): AgnostrEngine {
           if (ok && identityManager.getWipeGeneration() === wipeGen) {
             pushToast(
               'success',
-              'P2P file shared',
+              'P2P file queued',
               `${torrent.fileName} is now seeding via E2EE WebRTC.`
             )
           }
@@ -6803,13 +6542,8 @@ export function useAgnostrEngine(): AgnostrEngine {
       const targetRelays = [...relaySelectionRef.current.channelRelays]
       const isTopic = isTopicChannel(gh)
       const isNonEarth = isCelestialNonEarthChannel(gh)
-      const nick = identityManager.getNickname()
       const activeKey = identityManager.getKeyMaterialForGeohash(gh)
       const isTeleported = isTopic || isNonEarth ? false : location.isTeleported
-      const broadcastClientTag = settings.broadcastClientTag
-      const lightningAddr = zapsEngine.lightningAddress
-      const powEnabled = settings.powEnabled
-      const powTargetBits = settings.powTargetBits
 
       const ctx: TorrentCreateScopeContext = {
         scope: 'channel',
@@ -6830,246 +6564,16 @@ export function useAgnostrEngine(): AgnostrEngine {
           setReplyingTo(null)
         }
 
-        return await bitchatSendQueueRef.current.enqueue(
-          `bitchat:${gh}`,
-          async () => {
-            if (identityManager.getWipeGeneration() !== wipeGen) return false
-            let signedMsgId: string | null = null
-            try {
-              setVoiceSendPhase('signing')
-              const fallbackText = formatTorrentFallbackText(torrent)
-              const content = cleanCaption ? `${cleanCaption}\n${fallbackText}` : fallbackText
-              const template = isTopic
-                ? buildNamedBitchatChatTemplate({
-                    content,
-                    topic: gh,
-                    nickname: nick,
-                    replyTo: replyTarget,
-                    torrentAttachment: torrent,
-                    broadcastClientTag,
-                    lightningAddress: lightningAddr,
-                  })
-                : buildGeohashChatTemplate({
-                    content,
-                    geohash: gh,
-                    nickname: nick,
-                    isTeleported,
-                    replyTo: replyTarget,
-                    torrentAttachment: torrent,
-                    broadcastClientTag,
-                    lightningAddress: lightningAddr,
-                  })
-
-              if (powEnabled && powTargetBits > 0 && activeKey.pubkey) {
-                const nonceTag = await mineNip13NonceTag(
-                  template,
-                  activeKey.pubkey,
-                  powTargetBits,
-                  450
-                )
-                if (nonceTag) {
-                  template.tags = [...template.tags, nonceTag]
-                }
-              }
-
-              if (identityManager.getWipeGeneration() !== wipeGen) return false
-              const mesh = nearbyRef.current.api()
-              const hasConnectedRelay = pool
-                .getTelemetrySnapshot()
-                .some((r) => r.status === 'connected')
-              const hasGateway = Boolean(mesh?.hasGateway())
-              const hasMeshLinks = Boolean(
-                nearbyRef.current.state.active && nearbyRef.current.state.links > 0
-              )
-              const viaMesh =
-                !hasConnectedRelay && !isTopic && isGatewayGeohash(gh) && (hasGateway || hasMeshLinks)
-
-              let signed: NostrEvent | null = null
-              try {
-                signed = await identityManager.signEvent(template, gh)
-              } catch (signErr) {
-                if (viaMesh) {
-                  signed = mesh?.offlineEvent(template, gh) ?? null
-                } else {
-                  throw signErr
-                }
-              }
-              if (!signed) {
-                throw new Error('Unable to sign file share event.')
-              }
-              if (identityManager.getWipeGeneration() !== wipeGen) return false
-
-              if (viaMesh) {
-                setVoiceSendPhase('publishing')
-                const queued = hasGateway
-                  ? await mesh!.sendThroughGateway(signed, gh)
-                  : await mesh!.sendMeshEvent(signed, gh)
-                if (!queued) {
-                  throw new Error(
-                    'No Bluetooth link queued your file share. Try again when a peer or gateway is nearby.'
-                  )
-                }
-              }
-              if (identityManager.getWipeGeneration() !== wipeGen) return false
-
-              signedMsgId = signed.id
-              const findParent = (id: string) =>
-                messagesChannelRef.current === gh
-                  ? messagesRef.current.find((m) => m.id === id)
-                  : undefined
-              const parsed = isTopic
-                ? parseNamedBitchatChatEvent(signed, gh, ownPubkeysRef.current, findParent)
-                : parseGeohashChatEvent(signed, gh, ownPubkeysRef.current, findParent)
-              if (parsed) {
-                parsed.deliveryStatus = viaMesh ? undefined : 'sending'
-                parsed.viaMeshGateway = viaMesh || undefined
-                parsed.isOwn = true
-                updateChannelMessages(
-                  gh,
-                  (prev) => {
-                    if (prev.some((m) => m.id === parsed.id)) return null
-                    return sortChannelMessagesWithPending(
-                      [...prev, parsed],
-                      'pending-bitchat-'
-                    ).slice(-350)
-                  },
-                  { allowBackgroundPersist: true }
-                )
-                revealLocalBitchatSend(gh, parsed.id)
-                const signedPreview = cleanCaption
-                  ? `📦 ${cleanCaption}`.slice(0, 120)
-                  : fallbackText.slice(0, 120)
-                upsertChannelPreview(
-                  gh,
-                  {
-                    id: parsed.id,
-                    preview: signedPreview,
-                    sender: parsed.nickname || nick,
-                    senderPubkey: parsed.pubkey,
-                    createdAt: parsed.createdAt,
-                  },
-                  { force: activeGeohashRef.current === gh }
-                )
-                recordRoomMessage({
-                  id: parsed.id,
-                  geohash: gh,
-                  pubkey: parsed.pubkey,
-                  sender: parsed.nickname || nick,
-                  preview: signedPreview,
-                  createdAtSec: parsed.createdAt,
-                  isAuthoritative: activeGeohashRef.current === gh,
-                })
-              }
-
-              if (viaMesh) {
-                pushToast(
-                  'success',
-                  'P2P file shared via Bluetooth Mesh',
-                  `${torrent.fileName} is seeding over Bluetooth Mesh.`
-                )
-                return true
-              }
-
-              if (!isTopic && isGatewayGeohash(gh) && hasMeshLinks) {
-                mesh?.relayEvent(signed, gh)
-              }
-
-              setVoiceSendPhase('publishing')
-              let discarded = false
-              const signedTorrentBytes = JSON.stringify(signed).length
-              const ok = await publishChatWire({
-                rowId: signed.id,
-                publish: (ack) => pool.publish(targetRelays, signed, undefined, ack),
-                meta: () => ({
-                  eventKind: signed.kind,
-                  eventCreatedAt: signed.created_at,
-                  eventBytes: signedTorrentBytes,
-                  protocol: 'Channel',
-                }),
-                isCurrent: () =>
-                  !discarded &&
-                  !chatRetries.isDiscarded(signed.id) &&
-                  identityManager.getWipeGeneration() === wipeGen,
-                queueRetry: (replay) =>
-                  bitchatSendQueueRef.current.enqueue(`bitchat:${gh}`, replay, () => false),
-                update: (deliveryStatus, relayCount, failure) =>
-                  updateChannelMessages(
-                    gh,
-                    (prev) =>
-                      sortChannelMessagesWithPending(
-                        prev.map((m) =>
-                          m.id !== signed.id ||
-                          (m.deliveryStatus === 'sent' && deliveryStatus !== 'sent')
-                            ? m
-                            : {
-                                ...m,
-                                deliveryStatus,
-                                relayCount: Math.max(m.relayCount ?? 0, relayCount),
-                                deliveryFailure: deliveryStatus === 'failed' ? failure : undefined,
-                              }
-                        ),
-                        'pending-bitchat-'
-                      ),
-                    { allowBackgroundPersist: true }
-                  ),
-                onFailure: (reason) =>
-                  pushToast('error', 'File share publish failed', reason, signed.id),
-                onDiscard: () => {
-                  discarded = true
-                  removeUnconfirmedChannelMessage(gh, signed.id)
-                },
-              })
-              if (ok && !discarded && identityManager.getWipeGeneration() === wipeGen) {
-                pushToast(
-                  'success',
-                  'P2P file shared',
-                  `${torrent.fileName} is now seeding to trusted peers.`
-                )
-              }
-              return ok
-            } catch (err) {
-              if (
-                (!signedMsgId || !chatRetries.isDiscarded(signedMsgId)) &&
-                identityManager.getWipeGeneration() === wipeGen
-              ) {
-                const failure = buildDeliveryFailureInfo({
-                  stage: 'sign',
-                  error: err,
-                  attemptCount: 1,
-                  meta: { protocol: 'Channel' },
-                })
-                if (signedMsgId) {
-                  chatRetries.setFailure(signedMsgId, failure)
-                  updateChannelMessages(
-                    gh,
-                    (prev) => {
-                      let changed = false
-                      const next = prev.map((m) => {
-                        if (m.id !== signedMsgId) return m
-                        changed = true
-                        return {
-                          ...m,
-                          deliveryStatus: 'failed' as GeoMessage['deliveryStatus'],
-                          deliveryFailure: failure,
-                        }
-                      })
-                      return changed ? next : null
-                    },
-                    { allowBackgroundPersist: true }
-                  )
-                }
-                pushToast(
-                  'error',
-                  'File share failed',
-                  failure.summary,
-                  signedMsgId ?? undefined
-                )
-              }
-              return false
-            }
+        const accepted = await chatOutbox.add({
+          owner: myMasterPkLower, id: `pending-bitchat-${crypto.randomUUID()}`,
+          label: formatBitchatChannelHash(gh), body: cleanCaption, torrentAttachment: torrent,
+          destination: {
+            kind: 'channel', geohash: gh, signer: activeKey.pubkey,
+            relays: targetRelays, teleported: isTeleported, reply: replyTarget,
           },
-          () => false
-        )
+        })
+        if (accepted) pushToast('success', 'P2P file queued', `${torrent.fileName} is now seeding to trusted peers.`)
+        return accepted
       } finally {
         endMediaSend()
         adjustInFlightSend(-1)
@@ -7084,15 +6588,7 @@ export function useAgnostrEngine(): AgnostrEngine {
       sendTorrentMessage,
       getCallPeerNickname,
       location.isTeleported,
-      settings.powEnabled,
-      settings.powTargetBits,
-      settings.broadcastClientTag,
-      zapsEngine.lightningAddress,
-      updateChannelMessages,
-      removeUnconfirmedChannelMessage,
-      revealLocalBitchatSend,
-      upsertChannelPreview,
-      recordRoomMessage,
+      myMasterPkLower,
       adjustInFlightSend,
       beginMediaSend,
       endMediaSend,
@@ -7384,6 +6880,9 @@ export function useAgnostrEngine(): AgnostrEngine {
     resetAllTranscription()
     bitchatSendQueueRef.current.clearAll()
     chatRetries.clear()
+    void chatOutbox.clear().catch(() => pushToast('warning', 'Could not erase saved outbox data'))
+    void import('../lib/cloudLocal.ts').then(m => m.deleteCloudStorage(prevPk))
+      .catch(() => pushToast('warning', 'Could not erase saved cloud data'))
     inFlightSendCountRef.current = 0
     inFlightMediaCountRef.current = 0
     setSending(false)
@@ -7532,23 +7031,20 @@ export function useAgnostrEngine(): AgnostrEngine {
         sourceLang?: string
         replyToId?: string
         dmProtocol?: DmProtocol
+        scheduledAt?: number
       }
     ): Promise<boolean> => {
       const trimmed = rawText.trim()
       if (!trimmed) return false
 
-      const handlePublishedId = (id: string) => {
-        options?.onPublishedId?.(id)
-        if (options?.originalText && options.translatedToLang) {
-          translatorEngine.recordOutgoingOriginal(
-            id,
-            options.originalText,
-            trimmed,
-            options.translatedToLang,
-            options.sourceLang
-          )
-        }
-      }
+      const { onPublishedId, originalText, translatedToLang, sourceLang } = options ?? {}
+      const recordOriginal = translatorEngine.recordOutgoingOriginal
+      const handlePublishedId = originalText && translatedToLang
+        ? (id: string) => {
+            onPublishedId?.(id)
+            recordOriginal(id, originalText, trimmed, translatedToLang, sourceLang)
+          }
+        : onPublishedId
 
       const sendChatMessage = async (text: string): Promise<boolean> => {
         if (activeView.type === 'dm') {
@@ -7601,15 +7097,16 @@ export function useAgnostrEngine(): AgnostrEngine {
           trimmed,
           options?.dmProtocol ?? activeDmThread?.protocol,
           handlePublishedId,
-          options?.replyToId
+          options?.replyToId,
+          options?.scheduledAt
         )
       }
 
       if (activeView.type === 'server') {
-        return await serversEngine.sendMessage(trimmed, { onPublishedId: handlePublishedId })
+        return await serversEngine.sendMessage(trimmed, { onPublishedId: handlePublishedId, scheduledAt: options?.scheduledAt })
       }
 
-      return await sendPublicContent(trimmed, undefined, handlePublishedId)
+      return await sendPublicContent(trimmed, undefined, handlePublishedId, options?.scheduledAt)
     },
     [
       bitchatEnabled,
@@ -7741,6 +7238,10 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // Relay telemetry aggregates
   const connectedRelays = useMemo(() => relays.filter((r) => r.status === 'connected'), [relays])
+  const anyRelayConnected = connectedRelays.length > 0
+  useEffect(() => {
+    if (anyRelayConnected) chatOutbox.reconnected()
+  }, [anyRelayConnected])
   const avgLatencyMs = useMemo(() => {
     const samples = connectedRelays
       .map((r) => r.rttMs)

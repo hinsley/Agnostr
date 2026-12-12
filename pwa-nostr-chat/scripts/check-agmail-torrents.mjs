@@ -11,6 +11,7 @@ import {
   computeTorrentMerkleRoot, computeTorrentSwarmId, encryptTorrentPiece, generateTorrentEncryption,
   makeTorrentPayload, parseTorrentDirectSignalEvent, selectTorrentPieceLength,
 } from '../src/lib/torrentProtocol.ts'
+import { fetchMailPickup, mailPickupSize, removeMailPickup, uploadMailPickup } from '../src/lib/amailPickup.ts'
 import { readVerifiedTorrentFile } from '../src/lib/torrentFile.ts'
 import { TorrentSwarmManager } from '../src/lib/torrentSwarm.ts'
 import { TorrentVaultStore } from '../src/lib/torrentStore.ts'
@@ -43,29 +44,33 @@ const seal = attachments => sealAmailCapsule({
   recipientPubkey: receiver.pubkey, identityManager: sender, ttlSec: 3600, maxHops: 3,
 })
 
-async function fixture() {
+async function fixture(repeats = 180) {
   const { data, ...meta } = makeTorrentPayload([
-    new File(['Private data '.repeat(180)], 'one.txt', { type: 'text/plain' }),
+    new File(['Private data '.repeat(repeats)], 'one.txt', { type: 'text/plain' }),
     new File(['Second file'], 'two.bin'),
   ])
   const plaintext = new Uint8Array(await data.arrayBuffer())
   const hash = digest(plaintext)
   const pieceLength = selectTorrentPieceLength(data.size)
-  assert.ok(data.size < pieceLength)
+  const pieces = []
+  for (let offset = 0; offset < data.size; offset += pieceLength) {
+    pieces.push(plaintext.subarray(offset, offset + pieceLength))
+  }
+  const pieceHashes = pieces.map(digest)
   const metadata = {
-    ...meta, size: data.size, pieceCount: 1, pieceLength,
-    plaintextSha256: hash, piecesRoot: computeTorrentMerkleRoot([hash]),
+    ...meta, size: data.size, pieceCount: pieces.length, pieceLength,
+    plaintextSha256: hash, piecesRoot: computeTorrentMerkleRoot(pieceHashes),
   }
   const encryption = generateTorrentEncryption()
   const keyBytes = base64UrlDecode(encryption.keyB64)
   const infoHash = computeTorrentInfoHash(metadata)
   const swarmId = computeTorrentSwarmId(infoHash, keyBytes)
-  const piece = await encryptTorrentPiece({
+  const encrypted = await Promise.all(pieces.map((plaintext, pieceIndex) => encryptTorrentPiece({
     keyBytes, noncePrefixBytes: base64UrlDecode(encryption.noncePrefixB64),
-    infoHash, pieceIndex: 0, plaintext,
-  })
+    infoHash, pieceIndex, plaintext,
+  })))
   const torrent = { v: 2, ...metadata, senderPubkey: sender.pubkey, infoHash, swarmId, encryption }
-  return { torrent, piece, pieceHashes: [hash] }
+  return { torrent, piece: encrypted[0], encrypted, pieceHashes }
 }
 
 test('Agmail accepts inline media and reads old files without sending them again', async () => {
@@ -200,4 +205,170 @@ test('only addressed peers can fetch a mail torrent and downloads do not broadca
     source.close()
     destination.close()
   }
+})
+
+function pickupHost(host) {
+  const objects = new Map()
+  const tokens = []
+  const id = token => digest(Buffer.from(token, 'hex'))
+  return {
+    objects, tokens,
+    stat: async pk => {
+      assert.equal(pk, host)
+      return { availableBytes: 1 << 28 }
+    },
+    async putShared(pk, token, bytes) {
+      assert.equal(pk, host)
+      assert.match(token, /^[a-f0-9]{64}$/)
+      tokens.push(token)
+      objects.set(id(token), bytes)
+      return id(token)
+    },
+    async pickup(pk, token) {
+      assert.equal(pk, host)
+      const bytes = objects.get(id(token))
+      if (!bytes) throw new Error('Missing pickup')
+      return bytes
+    },
+    async remove(pk, key) {
+      assert.equal(pk, host)
+      objects.delete(key)
+    },
+  }
+}
+
+test('encrypted cloud batches deliver a signed mail torrent with the sender offline', async () => {
+  const host = identity().pubkey
+  const cloud = pickupHost(host)
+  const { torrent, encrypted, pieceHashes } = await fixture(655360)
+  const source = { getPiece: async (swarmId, i) => {
+    assert.equal(swarmId, torrent.swarmId)
+    return encrypted[i]
+  } }
+  const att = mailTorrentAttachment({ ...torrent, pickupHost: host.toUpperCase() })
+  const capsule = await seal([att])
+  assert.ok(!JSON.stringify(capsule).includes(host))
+  const received = (await unsealAmailCapsule(capsule, receiver)).attachments[0].torrent
+  assert.equal(received.pickupHost, host)
+  assert.equal(received.mailOnly, true)
+  assert.equal(JSON.stringify(received).includes(outsider.pubkey), false)
+
+  const reports = []
+  await uploadMailPickup(cloud, host, [torrent], source, { progress: (n, total) => reports.push([n, total]) })
+  assert.equal(cloud.objects.size, 2)
+  assert.ok(cloud.tokens.every(token => !JSON.stringify(received).includes(token)))
+  assert.ok([...cloud.objects.values()].every(bytes => bytes.length <= 8 * 1024 * 1024))
+  assert.deepEqual(Buffer.concat([...cloud.objects.values()]), Buffer.concat(encrypted))
+  const size = mailPickupSize([received])
+  assert.equal(size, torrent.size + 16 * torrent.pieceCount)
+  assert.deepEqual(reports.at(-1), [size, size])
+  const destination = new TorrentVaultStore(receiver.pubkey)
+  const requests = []
+  const interrupted = { pickup: async (pk, token) => {
+    requests.push(token)
+    if (requests.length === 2) throw new Error('Connection lost')
+    return cloud.pickup(pk, token)
+  } }
+  await assert.rejects(fetchMailPickup(interrupted, host, received, destination), /Connection lost/)
+  await fetchMailPickup(interrupted, host, received, destination)
+  assert.deepEqual(requests, [cloud.tokens[0], cloud.tokens[1], cloud.tokens[1]])
+  const signals = []
+  let hashes
+  const manager = new TorrentSwarmManager(destination, {
+    getSelfPubkey: () => receiver.pubkey,
+    getOwnPubkeys: () => new Set([receiver.pubkey]),
+    getTrustedSet: () => new Set([sender.pubkey]),
+    getBlockedSet: () => new Set(),
+    getActiveSeedShare: () => undefined,
+    getTurnConfig: () => null,
+    isOfflineMeshOnly: () => false,
+    publishSwarmBroadcast: async payload => { signals.push(payload) },
+    sendDirectSignal: async target => { signals.push(target) },
+    onDownloadCompleted: async (_, list) => { hashes = list },
+    onTransferUpdate: state => assert.equal(state.isReSeeding, false),
+    onShareStatsUpdate: () => {}, onRemoteClosedBySender: () => {},
+  })
+  try {
+    await manager.startDownload(received, sender.pubkey, [])
+    assert.deepEqual(signals, [])
+    assert.deepEqual(hashes, pieceHashes)
+    const file = await readVerifiedTorrentFile({ ...received, pieceHashes: hashes }, 1, i => destination.getPiece(received.swarmId, i))
+    assert.equal(await file.text(), 'Second file')
+    await removeMailPickup(cloud, host, torrent)
+    await removeMailPickup(cloud, host, torrent)
+    assert.equal(cloud.objects.size, 0)
+    await destination.deletePiecesForSwarm(received.swarmId)
+    await assert.rejects(fetchMailPickup(cloud, host, received, destination), /Missing pickup/)
+  } finally {
+    manager.destroy()
+    destination.close()
+  }
+})
+
+test('pickup rejects modified ciphertext, malformed hosts, mixed destinations and cancelled writes', async () => {
+  const host = identity().pubkey
+  const cloud = pickupHost(host)
+  const { torrent, piece } = await fixture()
+  const other = (await fixture()).torrent
+  const hosted = mailTorrentAttachment({ ...torrent, pickupHost: host })
+  const malformed = mailTorrentAttachment({ ...torrent, pickupHost: 'https://example.invalid' })
+  assert.equal(sanitizeAmailAttachments([malformed])[0].torrent.pickupHost, undefined)
+  await assert.rejects(seal([hosted, mailTorrentAttachment(other)]), /one Personal Cloud host/)
+  const source = { getPiece: async () => piece }
+  await uploadMailPickup(cloud, host, [torrent], source)
+  const secondHost = identity().pubkey
+  const secondCloud = pickupHost(secondHost)
+  await uploadMailPickup(secondCloud, secondHost, [torrent], source)
+  assert.notEqual(cloud.tokens[0], secondCloud.tokens[0])
+  const destination = new TorrentVaultStore(receiver.pubkey)
+  const bytes = [...cloud.objects.values()][0]
+  bytes[0] ^= 1
+  await assert.rejects(fetchMailPickup(cloud, host, torrent, destination), /Invalid encrypted/)
+  bytes[0] ^= 1
+  await assert.rejects(fetchMailPickup({ pickup: async () => bytes.subarray(1) }, host, torrent, destination), /batch size/)
+  let cancelled = false
+  await assert.rejects(fetchMailPickup({
+    pickup: async () => { cancelled = true; return bytes },
+  }, host, torrent, destination, { check: () => { if (cancelled) throw new Error('Cancelled') } }), /Cancelled/)
+  assert.deepEqual(await destination.listPieceIndices(torrent.swarmId), [])
+  destination.close()
+})
+
+test('out-of-space preflight and interrupted staging leave no shared objects', async () => {
+  const host = identity().pubkey
+  const cloud = pickupHost(host)
+  const { torrent, piece } = await fixture()
+  const other = await fixture()
+  const source = { getPiece: async id => id === torrent.swarmId ? piece : other.piece }
+  await assert.rejects(uploadMailPickup({ ...cloud, stat: async () => ({ availableBytes: torrent.size }) },
+    host, [torrent], source), /Insufficient/)
+  assert.equal(cloud.tokens.length, 0)
+  await assert.rejects(uploadMailPickup({
+    ...cloud,
+    async putShared(...args) {
+      const id = await cloud.putShared(...args)
+      if (cloud.tokens.length === 2) throw new Error('Connection lost')
+      return id
+    },
+  }, host, [torrent, other.torrent], source), /Connection lost/)
+  assert.equal(cloud.objects.size, 0)
+})
+
+test('shared batches roll back if local activation fails and allow retry if immediate cleanup fails', async () => {
+  const host = identity().pubkey
+  const cloud = pickupHost(host)
+  const { torrent, piece } = await fixture()
+  const source = { getPiece: async () => piece }
+  const commit = async () => {
+    assert.equal(cloud.objects.size, 1)
+    throw new Error('Storage failed')
+  }
+  await assert.rejects(uploadMailPickup(cloud, host, [torrent], source, { commit }), /Storage failed/)
+  assert.equal(cloud.objects.size, 0)
+  await assert.rejects(uploadMailPickup({
+    ...cloud, remove: async () => { throw new Error('Host offline') },
+  }, host, [torrent], source, { commit }), /Retry Personal Cloud removal/)
+  assert.equal(cloud.objects.size, 1)
+  await removeMailPickup(cloud, host, torrent)
+  assert.equal(cloud.objects.size, 0)
 })

@@ -1,3 +1,4 @@
+import type { DeviceStorage } from '../lib/deviceStorage.ts'
 import type {
   DmMessage,
   DmProtocol,
@@ -12,6 +13,7 @@ import type {
 
 /** Live metadata for another Agnostr device sharing the same master Nostr keypair */
 export interface LinkedDeviceInfo {
+  storage?: DeviceStorage
   deviceId: string
   label: string
   nickname: string
@@ -23,6 +25,7 @@ export interface LinkedDeviceInfo {
 
 /** LWW registry record for a device synced under this master Nostr keypair */
 export interface SyncedDeviceRecord {
+  storage?: DeviceStorage
   deviceId: string
   label: string
   lastSyncedAt: number
@@ -32,6 +35,8 @@ export interface SyncedDeviceRecord {
 
 /** Public engine surface exposed as `engine.deviceSync` */
 export interface DeviceSyncEngine {
+  exportCloudHistory: () => Blob
+  restoreCloudHistory: (text: string) => number
   enabled: boolean
   setEnabled: (enabled: boolean) => void
   deviceId: string

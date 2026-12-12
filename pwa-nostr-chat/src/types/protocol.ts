@@ -543,7 +543,8 @@ export interface AgnostrEngine {
     content: string,
     protocol?: DmProtocol,
     onPublishedId?: (id: string) => void,
-    replyToId?: string
+    replyToId?: string,
+    scheduledAt?: number
   ) => Promise<boolean>
   sendDmReaction: (peer: string, messageId: string, emoji: string) => Promise<void>
   discardFailedDm: (peerPubkey: string, messageId: string) => void
@@ -566,6 +567,7 @@ export interface AgnostrEngine {
       sourceLang?: string
       replyToId?: string
       dmProtocol?: DmProtocol
+      scheduledAt?: number
     }
   ) => Promise<boolean>
   sendReaction: (message: GeoMessage, emoji: string) => Promise<void>

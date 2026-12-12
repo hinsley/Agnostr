@@ -72,6 +72,9 @@ export default defineConfig(({ mode }) => ({
           ) {
             return 'nostr-core'
           }
+          if (/\/src\/lib\/(groupRepair(?:Session|Store)?|chatOutbox(?:Storage)?|cloudHostTransport)\.ts$/.test(id)) {
+            return 'chat-storage'
+          }
           // Self-contained pure-leaf static catalogs (emoji tables, language tables, celestial data)
           // keep index-*.js comfortably under the 2 MiB Workbox precache limit with zero cycles.
           const normId = id.replace(/\\/g, '/')

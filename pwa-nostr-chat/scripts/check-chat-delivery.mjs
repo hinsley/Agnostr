@@ -5,6 +5,9 @@ import { KeyedFifoQueue, sortChannelMessagesWithPending, swapPendingWithSigned }
 import { generateSecretKey, getPublicKey } from 'nostr-tools'
 import { createEncryptedDmEvent, decryptGiftWrapEvent } from '../src/lib/dmCrypto.ts'
 
+import { ChatOutbox, OutboxPaused } from '../src/lib/chatOutbox.ts'
+import { makeOutboxKey, openJob, sealJob } from '../src/lib/chatOutboxStorage.ts'
+
 const fixture = (id, createdAt, deliveryStatus) => ({ id, createdAt, deliveryStatus })
 test('pending and failed rows stay out of chronological wire order until confirmed', () => {
   const p = fixture('pending-bitchat-one', 900, 'sending')
@@ -92,4 +95,187 @@ test('DM sender and recipient share the same encrypted timestamp and message ID'
       assert.ok(!sent.event.tags.some(tag => tag[0]==='agnostr-ms'), 'do not expose the private timestamp on the outer wrap')
     }
   }
+})
+
+function testStore() {
+  const rows = new Map()
+  return {
+    rows,
+    async load(owner) {
+      return [...rows.values()].filter(row => row.owner === owner).map(row => structuredClone(row))
+    },
+    async write(row) {
+      if ((rows.get(row.id)?.revision ?? 0) !== row.revision - 1) return false
+      rows.set(row.id, structuredClone(row))
+      return true
+    },
+    async remove(owner, id) {
+      if (rows.get(id)?.owner === owner) rows.delete(id)
+    },
+    async clear(owner) {
+      for (const row of rows.values()) if (!owner || row.owner === owner) rows.delete(row.id)
+    },
+  }
+}
+function draft(id, peer = 'peer') {
+  return {
+    owner: 'alice', id, destination: { kind: 'dm', peer, signer: 'alice', protocol: 'nip17', geohash: '9q' },
+    label: 'Secret recipient', body: 'Secret text ' + id,
+  }
+}
+async function until(predicate) {
+  for (let i = 0; i < 150; i++) {
+    if (predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.fail('Timed out waiting for outbox')
+}
+
+test('encrypted outbox authenticates account, ID, revision and ciphertext, using a fresh nonce on each save', async () => {
+  const key = await makeOutboxKey()
+  assert.equal(key.extractable, false)
+  const job = { ...draft('one'), revision: 1, attempts: 0, createdAt: Date.now() }
+  const encrypted = await sealJob(job, key)
+  assert.notDeepEqual(encrypted.iv, (await sealJob(job, key)).iv)
+  assert.deepEqual(Object.keys(encrypted).sort(), ['ciphertext', 'id', 'iv', 'owner', 'revision'])
+  assert.ok(!Buffer.from(encrypted.ciphertext).includes(job.body))
+  assert.deepEqual(await openJob(encrypted, key), job)
+  for (const change of [{ owner: 'bob' }, { id: 'two' }, { revision: 2 }, { ciphertext: new ArrayBuffer(16) }]) {
+    await assert.rejects(openJob({ ...encrypted, ...change }, key))
+  }
+  await assert.rejects(openJob(encrypted, await makeOutboxKey()))
+})
+
+test('reload after a lost ACK reuses the signed event and DM metadata without signing again', async t => {
+  const store = testStore()
+  const queue = new ChatOutbox(store)
+  const wire = { event: { id: 'signed', content: 'ciphertext' }, dm: { wireId: 'rumor', orderMs: 42, protocol: 'nip17' } }
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  queue.register('dm', async ticket => {
+    await ticket.saveWire(wire)
+    return pending
+  })
+  const stop = queue.connect('alice', () => true, assert.fail)
+  t.after(stop)
+  assert.equal(await queue.add(draft('lost')), true)
+  await until(() => store.rows.get('lost')?.wire)
+  stop()
+  release(false)
+  const restored = new ChatOutbox(store)
+  const published = []
+  restored.register('dm', async ticket => {
+    published.push(ticket.job.wire)
+    return true
+  })
+  t.after(restored.connect('alice', () => true, assert.fail))
+  await until(() => store.rows.size === 0)
+  assert.deepEqual(published, [wire])
+})
+
+test('same-chat sends remain ordered across retry, other peers can send, and reconnect resumes immediately', async t => {
+  const store = testStore()
+  const queue = new ChatOutbox(store)
+  const attempts = []
+  queue.register('dm', async ({ job }) => {
+    attempts.push(job.id)
+    return job.id !== 'first' || job.attempts > 1
+  })
+  t.after(queue.connect('alice', () => true, assert.fail))
+  await Promise.all([queue.add(draft('first')), queue.add(draft('second')), queue.add(draft('other', 'jules'))])
+  await until(() => queue.find('first')?.retryAt && attempts.includes('other'))
+  assert.deepEqual(attempts, ['first', 'other'])
+  queue.reconnected()
+  await until(() => store.rows.size === 0)
+  assert.deepEqual(attempts, ['first', 'other', 'first', 'second'])
+})
+
+test('scheduled jobs wait until due, can send early or cancel, and a paused send needs explicit retry', async t => {
+  const store = testStore()
+  const queue = new ChatOutbox(store)
+  const sent = []
+  queue.register('dm', async ({ job }) => {
+    if (job.id === 'paused' && job.attempts === 1) throw new OutboxPaused('Permission required')
+    sent.push(job.id)
+    return true
+  })
+  t.after(queue.connect('alice', () => true, assert.fail))
+  const scheduledAt = Date.now() + 60_000
+  await queue.add({ ...draft('later'), scheduledAt })
+  await queue.add({ ...draft('cancel'), scheduledAt })
+  await queue.add(draft('paused'))
+  await queue.add(draft('now'))
+  await until(() => sent.length === 1)
+  queue.reconnected()
+  assert.equal(queue.find('paused').paused, true)
+  assert.deepEqual(sent, ['now'])
+  assert.equal(queue.cancel('cancel'), true)
+  assert.equal(await queue.retry('later'), true)
+  await until(() => sent.length === 2)
+  assert.equal(await queue.retry('paused'), true)
+  await until(() => store.rows.size === 0)
+  assert.deepEqual(sent, ['now', 'later', 'paused'])
+  await queue.add({ ...draft('clock'), scheduledAt: Date.now() + 40 })
+  await until(() => sent.includes('clock'))
+})
+
+test('account changes, deletion and cancellation cannot revive a pending send', async t => {
+  const store = testStore()
+  const queue = new ChatOutbox(store)
+  let inFlight
+  let release
+  const wait = new Promise(resolve => { release = resolve })
+  queue.register('dm', async ticket => {
+    inFlight = ticket
+    await wait
+    if (ticket.current()) await ticket.saveWire({ event: { id: 'late' } })
+    return false
+  })
+  const stop = queue.connect('alice', () => true, assert.fail)
+  assert.equal(await queue.add({ ...draft('wrong'), owner: 'bob' }), false)
+  await queue.add(draft('cancel'))
+  await until(() => inFlight)
+  assert.equal(queue.cancel('cancel'), true)
+  assert.equal(inFlight.current(), false)
+  release()
+  await queue.add({ ...draft('saved'), scheduledAt: Date.now() + 60_000 })
+  stop()
+  t.after(queue.connect('bob', () => true, assert.fail))
+  await queue.add({ ...draft('private'), owner: 'bob', scheduledAt: Date.now() + 60_000 })
+  assert.deepEqual(queue.getSnapshot().map(j => j.id), ['private'])
+  await queue.clear('alice')
+  assert.deepEqual([...store.rows.keys()], ['private'])
+  await queue.clear()
+  assert.equal(store.rows.size, 0)
+})
+
+test('storage failure leaves submission unaccepted and sends nothing', async t => {
+  const store = testStore()
+  store.write = async () => { throw new Error('QuotaExceededError') }
+  const queue = new ChatOutbox(store)
+  const errors = []
+  t.after(queue.connect('alice', () => true, error => errors.push(error)))
+  queue.register('dm', assert.fail)
+  assert.equal(await queue.add(draft('full')), false)
+  assert.equal(queue.getSnapshot().length, 0)
+  assert.equal(errors.length, 1)
+})
+
+test('a retry tap while failure details are saving is honored once', async t => {
+  const store = testStore()
+  const queue = new ChatOutbox(store)
+  const attempts = []
+  const taps = []
+  queue.getFailure = () => ({ stage: 'network', summary: 'Timeout', rejectedRelays: [] })
+  queue.register('dm', async ({ job }) => {
+    attempts.push(job.attempts)
+    if (job.attempts > 1) return true
+    taps.push(await queue.retry(job.id), await queue.retry(job.id))
+    return false
+  })
+  t.after(queue.connect('alice', () => true, assert.fail))
+  await queue.add(draft('early'))
+  await until(() => store.rows.size === 0)
+  assert.deepEqual(taps, [true, false])
+  assert.deepEqual(attempts, [1, 2])
 })

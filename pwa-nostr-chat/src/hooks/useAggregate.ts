@@ -93,6 +93,7 @@ import {
 } from '../lib/identity.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
 import { buildIceServers } from '../lib/webrtcMesh.ts'
+import { CloudHostTransport } from '../lib/cloudHostTransport.ts'
 
 export interface UseAggregateOptions {
   relayPool: RelayPool
@@ -459,6 +460,18 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     },
     [identityManager, relayPool]
   )
+
+  const cloud = useMemo(() => new CloudHostTransport({
+    activate,
+    authorize: (host) => myPubkey === myPubkeyRef.current &&
+      authorizedRecordsRef.current.some((r) => r.hostPubkey === host),
+    iceServers: () => buildIceServers(turnConfigRef.current),
+    signal: async (host, payload) => myPubkey === myPubkeyRef.current &&
+      signAndPublishSignal(host, payload),
+  }), [activate, myPubkey, signAndPublishSignal])
+
+  useEffect(() => () => cloud.closeAll(), [cloud])
+  useEffect(() => cloud.closeUnauthorized(), [cloud, authorizedRecords])
 
   const publishSyncState = useCallback(
     async (nextState: CachedAggregateSyncState): Promise<void> => {
@@ -2590,6 +2603,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const handleParsedSignal = useCallback(
     async (senderPubkey: string, payload: AggregateSignalPayload) => {
+      if (payload.type === 'cloud-answer') {
+        cloud.acceptAnswer(senderPubkey, payload.sessionId, payload.sdp)
+        return
+      }
       const nowMs = Date.now()
 
       if (payload.type === 'presence') {
@@ -3028,6 +3045,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [
       armHostUpdateTimeout,
       authorizeHostInternal,
+      cloud,
       clearGuestInviteAckTimer,
       clearHostUpdateState,
       clearHostUpdateTimer,
@@ -3708,6 +3726,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   // Panic wipe / full reset
   const resetAll = useCallback(() => {
+    cloud.closeAll()
     teardownRtc(true, 'Panic wipe')
     if (androidHostRuntimeRef.current) {
       const rt = androidHostRuntimeRef.current
@@ -3763,7 +3782,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     setAndroidHost(makeInitialAndroidHostState())
     setPairingSession(null)
     setActiveSession(null)
-  }, [teardownRtc])
+  }, [cloud, teardownRtc])
 
   // Unmount cleanup
   useEffect(() => {
@@ -3875,6 +3894,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   return useMemo<AggregateEngine>(
     () => ({
+      cloud,
       active,
       activate,
       myPubkey,
@@ -3937,6 +3957,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       resetAll,
     }),
     [
+      cloud,
       active,
       activate,
       myPubkey,

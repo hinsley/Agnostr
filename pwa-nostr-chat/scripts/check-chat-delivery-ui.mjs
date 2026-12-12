@@ -51,10 +51,19 @@ try {
   })
   state.members.push({pubkey:getPublicKey(local),roleId:'member',joinedEpoch:1,joinedAt:state.createdAt})
   const setup = ({localSecret, grouped, kind, founder, state, epochSecretB64}) => {
+    const originalFetch = window.fetch
+    window.fetch = (url, init) => {
+      if (init?.method === 'PUT' && String(url).endsWith('/upload')) {
+        sessionStorage.setItem('uploads', String(Number(sessionStorage.getItem('uploads')) + 1))
+        return Promise.resolve(Response.json({ url: 'https://media.example.com/image.png' }))
+      }
+      return originalFetch(url, init)
+    }
     window.sockets = []
     window.attempts = []
     window.acks = []
-    window.hold = true
+    window.recovery = sessionStorage.getItem('test-outbox-recovery') === '1'
+    window.hold = !window.recovery
     window.WebSocket = class extends EventTarget {
       static OPEN=1; static CONNECTING=0; static CLOSED=3
       constructor(url) {
@@ -110,12 +119,15 @@ try {
     await wait(tag=>window.sockets.some(s=>Object.values(s.reqs).some(filters=>filters.some(f=>f['#t']?.includes(tag)))),
       getV2ChannelTag(epochSecretB64,'general'))
   }
-  const send = async content => {
+  const enter = async content => {
     await run(text=>{
       const t=document.querySelector('.ag-composer-bar textarea')
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t,text)
       t.dispatchEvent(new Event('input',{bubbles:true}))
     },content)
+  }
+  const send = async content => {
+    await enter(content)
     await run(()=>document.querySelector('[aria-label="Send message"]').click())
   }
   await send('first outbound')
@@ -154,7 +166,112 @@ try {
     (await parseV2ChatEvent(ev,{state,channelId:'general',ownPubkeys:new Set()}))?.content : ev.content))
   assert.deepEqual(outbound,['first outbound','second outbound'])
   assert.deepEqual((await rowOrder()).filter(s=>/outbound|peer arrived/.test(s)),['first outbound','peer arrived while queued','second outbound'])
-  console.log('Chat delivery UI: chronological wire order, clickable failure toast, no duplicate row or wire event.',process.argv.includes('--mobile')?'mobile':'desktop',grouped?'group':'Bitchat')
+  await enter('for later')
+  await run(()=>document.querySelector('[aria-label="Outbox and schedule"]').click())
+  await wait(()=>document.querySelector('.ag-outbox[open] button[type="submit"]') !== null)
+  await run(()=>document.querySelector('.ag-outbox button[type="submit"]').click())
+  await wait(()=>document.querySelector('.ag-outbox-btn span')?.textContent==='1')
+  await run(()=>{
+    window.attempts=[]
+    window.hold=true
+    sessionStorage.setItem('test-outbox-recovery','1')
+  })
+  await run(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 32
+    const blob = await new Promise(resolve => canvas.toBlob(resolve))
+    const data = new DataTransfer()
+    data.items.add(new File([blob], 'fixture.png', { type: 'image/png' }))
+    const input = document.querySelector('.ag-composer-inner input[type="file"][accept^="image/png"]')
+    input.files = data.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await wait(()=>!!document.querySelector('.ag-composer-img-name'))
+  await send('lost ack before restart')
+  const beforeRestart=await wait(()=>window.attempts[0])
+  const uploads = await run(()=>Number(sessionStorage.getItem('uploads')))
+  assert.ok(uploads > 0)
+  if (grouped) {
+    const parsed = await parseV2ChatEvent(beforeRestart,{state,channelId:'general',ownPubkeys:new Set()})
+    assert.equal(parsed?.imageAttachment?.url,'https://media.example.com/image.png')
+  } else {
+    assert.ok(beforeRestart.tags.some(t=>t[0]==='imeta'))
+  }
+  if (process.argv.includes('--wipe')) {
+    // Add an inactive test account with an opaque record that the active account cannot decrypt.
+    await run(async owner=>{
+      const profiles=JSON.parse(localStorage.getItem('agnostr:v3:profiles')||'[]')
+      profiles.push({id:owner,pubkey:owner,nickname:'OutboxFixture'})
+      localStorage.setItem('agnostr:v3:profiles',JSON.stringify(profiles))
+      const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+      await new Promise((resolve,reject)=>{
+        const req=indexedDB.open('agnostr-chat-outbox')
+        req.onerror=()=>reject(req.error)
+        req.onsuccess=()=>{
+          const db=req.result
+          const tx=db.transaction(['jobs','keys'],'readwrite')
+          tx.objectStore('jobs').put({owner,id:'inactive'})
+          tx.objectStore('keys').put(key,owner)
+          tx.oncomplete=()=>{db.close();resolve()}
+          tx.onabort=()=>reject(tx.error)
+        }
+      })
+    },getPublicKey(generateSecretKey()))
+  }
+  await cdp('Page.reload',{ignoreCache:true})
+  await sleep(200)
+  const afterRestart=await wait(()=>window.recovery && window.attempts[0])
+  assert.equal(await run(()=>Number(sessionStorage.getItem('uploads'))),uploads,'replay must not upload again')
+  assert.deepEqual(afterRestart,beforeRestart,'reload must replay the same signature, ciphertext and event ID')
+  await wait(()=>document.querySelector('.ag-outbox-btn span')?.textContent==='1')
+  await run(()=>document.querySelector('[aria-label="Outbox and schedule"]').click())
+  await wait(()=>document.querySelector('.ag-outbox li')?.textContent.includes('for later'))
+  await run(()=>[...document.querySelectorAll('.ag-outbox li button')].find(b=>b.textContent==='Cancel').click())
+  await wait(()=>!document.querySelector('.ag-outbox-btn span'))
+  await run(()=>document.querySelector('[aria-label="Close outbox"]').click())
+  assert.equal(await run(id=>window.attempts.some(e=>e.id!==id),beforeRestart.id),false)
+  if (process.argv.includes('--wipe')) {
+    const outboxSize = () => new Promise((resolve,reject) => {
+      const req = indexedDB.open('agnostr-chat-outbox')
+      req.onerror = () => reject(req.error)
+      req.onsuccess = () => {
+        const db = req.result
+        const tx = db.transaction(['keys','jobs'])
+        const keys = tx.objectStore('keys').count()
+        const jobs = tx.objectStore('jobs').count()
+        tx.oncomplete = () => {
+          db.close()
+          resolve([keys.result, jobs.result])
+        }
+      }
+    })
+    await enter('scheduled before wipe')
+    await run(()=>document.querySelector('[aria-label="Outbox and schedule"]').click())
+    await wait(()=>document.querySelector('.ag-outbox[open] button[type="submit"]') !== null)
+    await run(()=>document.querySelector('.ag-outbox button[type="submit"]').click())
+    await wait(()=>document.querySelector('.ag-outbox-btn span')?.textContent==='1')
+    assert.deepEqual(await run(outboxSize),[2,2])
+    await run(()=>document.querySelector('[aria-label="Settings"]').click())
+    await wait(()=>!!document.querySelector('.ag-set-nav-list'))
+    await run(()=>[...document.querySelectorAll('.ag-set-nav-list button')].find(b=>b.textContent.includes('Profile & Keys')).click())
+    await wait(()=>!!document.querySelector('[aria-label^="Remove profile "]'))
+    await run(()=>document.querySelector('[aria-label^="Remove profile "]').click())
+    await wait(()=>!!document.querySelector('.ag-delete-profile-modal input[type=checkbox]'))
+    await run(()=>document.querySelector('.ag-delete-profile-modal input[type=checkbox]').click())
+    await run(()=>document.querySelector('.ag-delete-profile-modal .ag-rotate-confirm-danger-btn').click())
+    await wait(()=>!document.querySelector('[aria-label^="Remove profile "]'))
+    assert.deepEqual(await run(outboxSize),[1,1])
+    assert.equal(await run(()=>document.querySelector('.ag-outbox-btn span')?.textContent),'1')
+    console.log('Deleting an inactive test profile removed its saved jobs and key without disturbing the active profile.')
+    await run(()=>[...document.querySelectorAll('.ag-set-nav-list button')].find(b=>b.textContent.includes('Network & App')).click())
+    await wait(()=>!!document.querySelector('.ag-panic-btn'))
+    await run(()=>document.querySelector('.ag-panic-btn').dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,key:'Enter'})))
+    await wait(old=>localStorage.getItem('agnostr:v2:device_seed')!==old,Buffer.from(local).toString('hex'))
+    for(let i=0;i<20 && (await run(outboxSize)).some(Boolean);i++) await sleep(100)
+    assert.deepEqual(await run(outboxSize),[0,0])
+    console.log('Panic wipe removed both the pending job and encryption key from the disposable test profile.')
+  }
+  console.log('Chat delivery UI: chronological wire order, retry, signed photo replay after reload, scheduled cancellation.',process.argv.includes('--mobile')?'mobile':'desktop',grouped?'group':'Bitchat')
 } finally {
   ws?.close()
   chrome.kill()

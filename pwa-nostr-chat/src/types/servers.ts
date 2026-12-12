@@ -273,6 +273,7 @@ export interface ServerMessage {
   isBlockedPlaceholder?: boolean
   encrypted: boolean
   decryptFailed?: boolean
+  fromHistory?: boolean
   powBits: number
   replyTo?: ReplyReference
   reactions: ReactionSummary[]
@@ -345,6 +346,7 @@ export interface ServersEngine {
   messages: ServerMessage[]
   retrieval: 'loading' | 'ready' | 'waiting' | 'keys'
   retryRetrieval: () => void
+  repairHistory: () => void
   historyStatus: GroupHistoryStatus
   loadOlderMessages: (beforeInsert: (count: number) => void) => Promise<void>
   hiddenByTrustCount: number
@@ -402,7 +404,7 @@ export interface ServersEngine {
   // Messaging, voice, images & reactions (all media strictly honors Trusted Peers gate)
   sendMessage: (
     rawText: string,
-    options?: { onPublishedId?: (id: string) => void }
+    options?: { onPublishedId?: (id: string) => void; scheduledAt?: number }
   ) => Promise<boolean>
   sendVoiceMemo: (recorded: RecordedVoiceMemo, caption?: string) => Promise<boolean>
   sendImageAttachment: (image: PreparedImage, caption?: string) => Promise<boolean>

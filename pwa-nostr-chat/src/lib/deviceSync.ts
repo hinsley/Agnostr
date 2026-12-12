@@ -1,3 +1,4 @@
+import { sanitizeDeviceStorage } from './deviceStorage.ts'
 import { mergeSyncedPins, reconcileSyncedPins, sanitizeSyncedPinnedState } from './syncedPins.ts'
 import { sha256 } from '@noble/hashes/sha256'
 import {
@@ -590,6 +591,7 @@ export function sanitizeSyncedDevicesMap(raw: unknown): Record<string, SyncedDev
 
     entries.push({
       deviceId,
+      storage: sanitizeDeviceStorage(val.storage),
       label,
       lastSyncedAt,
       updatedAt,
@@ -1513,7 +1515,9 @@ export function mergeCrdtStates(
       b.updatedAt > a.updatedAt || (b.updatedAt === a.updatedAt && b.label > a.label)
     const label = (bWinsLabel ? b.label : a.label) || a.label || b.label || 'Agnostr Device'
 
+    const storage = (b.storage?.measuredAt ?? 0) > (a.storage?.measuredAt ?? 0) ? b.storage : a.storage
     const nextRec: SyncedDeviceRecord = {
+      storage,
       deviceId: id,
       label,
       lastSyncedAt,
@@ -1525,6 +1529,7 @@ export function mergeCrdtStates(
     const wasActive = (a.removedAt ?? 0) < a.updatedAt
     const nowActive = (nextRec.removedAt ?? 0) < nextRec.updatedAt
     if (
+      storage?.measuredAt !== a.storage?.measuredAt ||
       nextRec.label !== a.label ||
       nextRec.lastSyncedAt !== a.lastSyncedAt ||
       nextRec.updatedAt !== a.updatedAt ||
@@ -1758,7 +1763,7 @@ export function computeCrdtStateHash(crdt: DeviceSyncCrdtState): string {
       .sort()
       .map((k) => {
         const d = devices[k]
-        return [k, d.label, d.lastSyncedAt, d.updatedAt, d.removedAt ?? 0]
+        return [k, d.label, d.lastSyncedAt, d.updatedAt, d.removedAt ?? 0, ...(d.storage ? [d.storage] : [])]
       }),
   }
   return sha256ShortHex(JSON.stringify(canonical))

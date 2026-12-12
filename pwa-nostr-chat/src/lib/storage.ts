@@ -1,3 +1,4 @@
+import { sanitizeDeviceStorage } from './deviceStorage.ts'
 import { sortChannelMessagesWithPending } from './sendQueue.ts'
 import { sanitizeSyncedPinnedState } from './syncedPins.ts'
 import type { RecordingQualityPreset, TurnServerConfig } from '../types/calls.ts'
@@ -1861,6 +1862,7 @@ function sanitizePersistedDevicesMap(raw: unknown): Record<string, SyncedDeviceR
         : undefined
     entries.push({
       deviceId,
+      storage: sanitizeDeviceStorage(rec.storage),
       label,
       lastSyncedAt,
       updatedAt,
@@ -2112,6 +2114,7 @@ export function loadDeviceSyncState(): PersistedDeviceSyncState | null {
           label: d.label.trim().slice(0, 48) || 'Sibling Device',
           nickname: typeof d.nickname === 'string' ? d.nickname.slice(0, 32) : '',
           lastSeenAt: d.lastSeenAt,
+          storage: sanitizeDeviceStorage(d.storage),
           ...(typeof d.lastSyncedAt === 'number' &&
           Number.isFinite(d.lastSyncedAt) &&
           d.lastSyncedAt > 0
@@ -2167,6 +2170,7 @@ export function saveDeviceSyncState(state: PersistedDeviceSyncState): void {
       label: d.label.trim().slice(0, 48) || 'Sibling Device',
       nickname: typeof d.nickname === 'string' ? d.nickname.slice(0, 32) : '',
       lastSeenAt: Number.isFinite(d.lastSeenAt) ? d.lastSeenAt : 0,
+      storage: sanitizeDeviceStorage(d.storage),
       ...(typeof d.lastSyncedAt === 'number' &&
       Number.isFinite(d.lastSyncedAt) &&
       d.lastSyncedAt > 0

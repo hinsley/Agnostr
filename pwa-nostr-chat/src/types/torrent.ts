@@ -4,7 +4,7 @@ export type TorrentShareScope = 'dm' | 'server' | 'channel' | 'amail'
 
 export type TorrentShareStatus = 'active' | 'closed'
 
-export type TorrentTransport = 'webrtc' | 'ble-mesh'
+export type TorrentTransport = 'webrtc' | 'ble-mesh' | 'personal-cloud'
 
 export interface TorrentMeshBridge {
   isMeshAvailable: () => boolean
@@ -40,8 +40,9 @@ export interface TorrentFileEntry {
 }
 
 export interface TorrentAttachment {
-  /** Agmail recipients fetch directly from the sender so recipients cannot discover one another. */
+  /** Agmail recipients never seek or seed files with other recipients. */
   mailOnly?: boolean
+  pickupHost?: string
   v: 1 | 2
   /** Ordered files in v2; their sizes define contiguous offsets in the piece stream. */
   files?: TorrentFileEntry[]
@@ -65,6 +66,8 @@ export interface TorrentAttachment {
 }
 
 export interface TorrentShareRecord {
+  pickupHost?: string
+  pickupRemovalPending?: boolean
   files?: TorrentFileEntry[]
   infoHash: string
   swarmId: string
@@ -143,7 +146,12 @@ export interface TorrentEngine {
     ctx: TorrentCreateScopeContext
   ) => Promise<TorrentAttachment | null>
   discardMailDraftShare: (swarmId: string) => Promise<void>
-  startMailShares: (swarmIds: string[], recipientPubkeys: string[]) => Promise<void>
+  startMailShares: (
+    swarmIds: string[],
+    recipientPubkeys: string[],
+    pickupHost?: string,
+    progress?: (bytes: number, total: number) => void,
+  ) => Promise<void>
   requestDownload: (
     torrent: TorrentAttachment,
     senderPubkey: string,
