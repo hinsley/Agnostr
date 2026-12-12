@@ -466,7 +466,8 @@ function renderInline(
       const trimmed = token.replace(/[.,;!?]+$/, '')
       const trailing = token.slice(trimmed.length)
       const sanitized = sanitizeMarkdownUrl(trimmed)
-      let displayUrl = trimmed.replace(/^https?:\/\//i, '')
+      const torrentLink = /^https:\/\/agnostr\.com\/receive\.html#file=[\w-]+\.[\w-]{16}$/.test(trimmed)
+      let displayUrl = torrentLink ? 'Agnostr · Encrypted file' : trimmed.replace(/^https?:\/\//i, '')
       if (displayUrl.length > 48) {
         displayUrl = displayUrl.slice(0, 45) + '…'
       }
@@ -488,14 +489,14 @@ function renderInline(
           </a>
         )
       } else {
-        if (sanitized) opts.collectExternalLink?.(sanitized.href)
+        if (sanitized && !torrentLink) opts.collectExternalLink?.(sanitized.href)
         nodes.push(
           <a
             key={k}
             href={sanitized?.href ?? trimmed}
             target="_blank"
             rel="noopener noreferrer"
-            title={sanitized?.title ?? trimmed}
+            title={torrentLink ? 'Open encrypted file' : sanitized?.title ?? trimmed}
             className="ag-md-link"
             onClick={(e) => e.stopPropagation()}
           >

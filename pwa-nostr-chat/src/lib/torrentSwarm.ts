@@ -215,8 +215,11 @@ export interface TorrentSwarmCallbacks {
   onDownloadCompleted: (torrent: TorrentAttachment, pieceHashes: string[]) => Promise<void>
 }
 
+type PieceStore = Pick<TorrentVaultStore, 'getPiece' | 'putPiece' | 'deletePiecesForSwarm' | 'listPieceIndices' | 'getShare'>
+const senderOnly = (torrent: TorrentAttachment) => torrent.mailOnly || torrent.linkOnly
+
 export class TorrentSwarmManager {
-  private readonly store: TorrentVaultStore
+  private readonly store: PieceStore
   private readonly cb: TorrentSwarmCallbacks
   /** Active download sessions keyed strictly by unique 32-hex swarmId */
   private readonly downloads = new Map<string, ActiveDownloadSession>()
@@ -232,7 +235,7 @@ export class TorrentSwarmManager {
   private meshPeerExpiryTimer: ReturnType<typeof setTimeout> | null = null
   private destroyed = false
 
-  constructor(store: TorrentVaultStore, callbacks: TorrentSwarmCallbacks) {
+  constructor(store: PieceStore, callbacks: TorrentSwarmCallbacks) {
     this.store = store
     this.cb = callbacks
   }
@@ -367,7 +370,7 @@ export class TorrentSwarmManager {
     if (!pk || pk === selfPk) return false
     if (this.cb.getBlockedSet().has(pk)) return false
     if (pk === session.senderPubkey) return true
-    if (session.torrent.mailOnly) return false
+    if (senderOnly(session.torrent)) return false
     if (this.cb.getOwnPubkeys().has(pk)) return true
     return this.cb.getTrustedSet().has(pk)
   }
@@ -395,6 +398,7 @@ export class TorrentSwarmManager {
     })
     if (expectedProof !== authProof.toLowerCase()) return false
 
+    if (share.scope === 'link') return !share.isReSeed
     if (share.scope === 'amail') return !share.isReSeed && !!share.mailRecipients?.includes(pk)
     if (this.cb.getOwnPubkeys().has(pk) || this.cb.getTrustedSet().has(pk)) {
       return true
@@ -417,7 +421,7 @@ export class TorrentSwarmManager {
     const pk = peerPubkey.trim().toLowerCase()
     const selfPk = this.cb.getSelfPubkey().toLowerCase()
     if (!pk || pk === selfPk) return false
-    if (session.torrent.mailOnly || session.aborted || session.completedPieces.size === 0 || !session.pieceHashes) return false
+    if (senderOnly(session.torrent) || session.aborted || session.completedPieces.size === 0 || !session.pieceHashes) return false
     if (this.cb.getBlockedSet().has(pk)) return false
     if (!this.cb.getOwnPubkeys().has(pk) && !this.cb.getTrustedSet().has(pk)) return false
 
@@ -554,6 +558,7 @@ export class TorrentSwarmManager {
       }
     }
 
+    if (this.destroyed) return
     const completedPieces = new Set<number>(existingIndices)
     const cachedHashes =
       existingShare &&
@@ -625,6 +630,9 @@ export class TorrentSwarmManager {
 
       // Direct NIP-44 seek to sender (if not already connected to sender)
       const senderLink = this.links.get(this.linkKey(swarmId, cleanSender, 'downloader'))
+      if (senderLink && senderLink.dc?.readyState !== 'open' && Date.now() - senderLink.createdAt > 20_000) {
+        this.closeLink(senderLink)
+      }
       const skipDirect =
         session.transport === 'ble-mesh'
           ? session.meshResponsivePeers.has(cleanSender)
@@ -654,7 +662,7 @@ export class TorrentSwarmManager {
         session.transport === 'ble-mesh'
           ? session.meshResponsivePeers.size
           : this.getLinksForTorrent(swarmId, 'downloader').length
-      if (!session.torrent.mailOnly && openPeerCount < MAX_DOWNLOADER_PEERS_PER_TORRENT) {
+      if (!senderOnly(session.torrent) && openPeerCount < MAX_DOWNLOADER_PEERS_PER_TORRENT) {
         void this.cb
           .publishSwarmBroadcast(
             {
@@ -803,6 +811,7 @@ export class TorrentSwarmManager {
     if (payload.action === 'seek' && payload.nonce && payload.authProof) {
       const share = this.cb.getActiveSeedShare(swarmId)
       if (share) {
+        if (share.scope === 'link') return
         if (this.canAcceptPeerForSeed(share, pk, payload.nonce, payload.authProof)) {
           this.broadcastHereIfAllowed(
             share.swarmId,
@@ -847,6 +856,7 @@ export class TorrentSwarmManager {
     const infoHash = payload.infoHash.toLowerCase()
     const swarmId = payload.swarmId.toLowerCase()
 
+    if (payload.action.startsWith('mesh-') && this.cb.getActiveSeedShare(swarmId)?.scope === 'link') return
     if (payload.action === 'mesh-meta-req') {
       await this.handleMeshMetaReq(pk, payload)
       return
@@ -1710,7 +1720,10 @@ export class TorrentSwarmManager {
         }
       }
 
-      await this.store.putPiece(session.torrent.swarmId, pieceIndex, assembly.buffer)
+      if (!await this.store.putPiece(session.torrent.swarmId, pieceIndex, assembly.buffer)) {
+        await this.failDownload(session, 'Unable to store the file. Check available space and retry.')
+        return
+      }
       if (session.aborted) return
 
       session.completedPieces.add(pieceIndex)
@@ -1808,7 +1821,9 @@ export class TorrentSwarmManager {
   ): void {
     const clean = swarmId.toLowerCase()
     const now = Date.now()
-    if (this.downloads.get(clean)?.torrent.mailOnly || this.cb.getActiveSeedShare(clean)?.scope === 'amail') return
+    const download = this.downloads.get(clean)
+    const scope = this.cb.getActiveSeedShare(clean)?.scope
+    if ((download && senderOnly(download.torrent)) || scope === 'amail' || scope === 'link') return
     const last = this.lastHereBroadcastAt.get(clean) ?? 0
     if (now - last < HERE_BROADCAST_THROTTLE_MS) return
     this.lastHereBroadcastAt.set(clean, now)
@@ -1842,7 +1857,7 @@ export class TorrentSwarmManager {
       const hasOpenDc = this.getLinksForTorrent(session.torrent.swarmId, 'downloader').some(
         (l) => l.dc?.readyState === 'open'
       )
-      if (session.torrent.mailOnly && !this.isOfflineMeshOnly()) return
+      if (senderOnly(session.torrent) && !this.isOfflineMeshOnly()) return
       if (!hasOpenDc && session.discoveredPeers.size > 0) {
         this.activateMeshTransport(session, Array.from(session.discoveredPeers))
       }
@@ -2433,7 +2448,7 @@ export class TorrentSwarmManager {
     await this.cb.onDownloadCompleted(session.torrent, computedPieceHashes)
     this.emitTransferState(session, 'completed', {
       completedAvailable: true,
-      isReSeeding: !session.torrent.mailOnly,
+      isReSeeding: !senderOnly(session.torrent),
     })
   }
 

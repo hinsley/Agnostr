@@ -9964,9 +9964,9 @@ a.ag-untrusted-link {
 .ag-torrent-shares-modal {
   width: min(560px, 100%);
   max-height: calc(var(--ag-vvh, 100dvh) - 2rem);
-  border-radius: var(--radius-xl);
+  border-radius: 24px;
   background-color: var(--bg-surface);
-  border: 1px solid var(--border-strong);
+  border: none;
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
@@ -9980,7 +9980,7 @@ a.ag-untrusted-link {
   align-items: flex-start;
   justify-content: space-between;
   gap: 0.7rem;
-  padding: 1rem 1.1rem 0.85rem;
+  padding: 1.36rem 1.36rem 1.05rem;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -9989,19 +9989,6 @@ a.ag-untrusted-link {
   align-items: flex-start;
   gap: 0.68rem;
   min-width: 0;
-}
-
-.ag-torrent-shares-modal-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--radius-md);
-  background-color: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
-  color: var(--accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 
 .ag-torrent-shares-modal-copy {
@@ -10020,26 +10007,27 @@ a.ag-untrusted-link {
 
 .ag-torrent-shares-modal-title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 700;
+  font-size: 1.38rem;
+  letter-spacing: -.035em;
+  font-weight: 650;
   color: var(--text-primary);
 }
 
 .ag-torrent-shares-modal-sub {
   margin: 0;
-  font-size: 12px;
+  font-size: .885rem;
   color: var(--text-secondary);
 }
 
 .ag-torrent-shares-modal-close {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--text-muted);
-  background-color: transparent;
+  background-color: var(--bg-hover);
   flex-shrink: 0;
 }
 
@@ -10054,7 +10042,7 @@ a.ag-untrusted-link {
   overflow-x: hidden;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
-  padding: 0.9rem 1.1rem 1.05rem;
+  padding: 0 1.36rem .4rem;
 }
 
 .ag-torrent-shares-empty {
@@ -10082,7 +10070,7 @@ a.ag-untrusted-link {
 .ag-torrent-shares-list {
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 0;
 }
 
 .ag-torrent-shares-group-title {
@@ -10091,11 +10079,11 @@ a.ag-untrusted-link {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-muted);
-  margin-top: 0.3rem;
+  margin-top: .9rem;
 }
 
-.ag-torrent-shares-group-title:first-child {
-  margin-top: 0;
+.ag-torrent-shares-item + .ag-torrent-shares-item {
+  border-top: 1px solid var(--border-subtle);
 }
 
 .ag-torrent-role-pill {
@@ -10125,15 +10113,11 @@ a.ag-untrusted-link {
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
-  padding: 0.72rem 0.82rem;
-  border-radius: var(--radius-md);
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-default);
+  padding: 1.15rem 0;
 }
 
 .ag-torrent-shares-item.is-closed {
   opacity: 0.84;
-  border-color: var(--border-subtle);
 }
 
 .ag-torrent-shares-item-top {
@@ -10144,12 +10128,11 @@ a.ag-untrusted-link {
 }
 
 .ag-torrent-shares-item-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  color: var(--accent);
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background-color: var(--accent-soft);
+  color: var(--accent-hover);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -10173,8 +10156,8 @@ a.ag-untrusted-link {
 }
 
 .ag-torrent-shares-item-name {
-  font-size: 13px;
-  font-weight: 650;
+  font-size: 1rem;
+  font-weight: 580;
   color: var(--text-primary);
   max-width: 100%;
 }
@@ -10184,9 +10167,9 @@ a.ag-untrusted-link {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.3rem;
-  font-size: 11px;
-  color: var(--text-muted);
+  gap: .1rem .32rem;
+  font-size: .83rem;
+  color: var(--text-secondary);
 }
 
 .ag-torrent-shares-item-stats {
@@ -10198,8 +10181,23 @@ a.ag-untrusted-link {
   align-items: center;
   flex-wrap: wrap;
   gap: 0.38rem;
-  padding-top: 0.42rem;
-  border-top: 1px solid var(--border-subtle);
+  padding-top: .32rem;
+}
+
+.ag-torrent-shares-item-actions .ag-torrent-btn {
+  height: 38px;
+  font-size: .875rem;
+  font-weight: 550;
+  border-radius: 11px;
+  border: 0;
+  background: var(--bg-hover);
+}
+
+.ag-torrent-shares-item-actions input {
+  width: 100%;
+  padding: .5rem;
+  border: 0;
+  background: var(--bg-canvas);
 }
 
 /* 6. Settings Modal — Privacy & Trust P2P Shares Section */
@@ -10470,7 +10468,6 @@ a.ag-untrusted-link {
 
 [data-theme='daylight'] .ag-torrent-download-modal-file,
 [data-theme='daylight'] .ag-torrent-download-modal-sender,
-[data-theme='daylight'] .ag-torrent-shares-item,
 [data-theme='daylight'] .ag-settings-torrent-row,
 [data-theme='daylight'] .ag-torrents-stat-card,
 [data-theme='daylight'] .ag-torrents-dl-row,
@@ -10507,12 +10504,32 @@ a.ag-untrusted-link {
     width: 100%;
   }
 
-  .ag-torrent-shares-modal-head {
-    padding: 0.85rem 0.9rem 0.72rem;
+  .ag-torrent-shares-modal-backdrop {
+    padding: env(safe-area-inset-top) 0 0;
+    align-items: flex-end;
   }
 
-  .ag-torrent-shares-modal-body {
-    padding: 0.75rem 0.9rem 0.9rem;
+  .ag-torrent-shares-modal {
+    width: 100%;
+    border-radius: 24px 24px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .ag-torrent-shares-modal-head { padding: 1.2rem 1.2rem 1rem; }
+  .ag-torrent-shares-modal-body { padding: 0 1.2rem .35rem; }
+  .ag-torrent-shares-item-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .5rem;
+  }
+
+  .ag-torrent-shares-item-actions input { grid-column: 1 / -1; }
+
+  .ag-torrent-shares-item-actions .ag-torrent-btn {
+    height: auto;
+    min-height: 44px;
+    white-space: normal;
+    padding: .4rem;
   }
 
   .ag-settings-torrent-actions {

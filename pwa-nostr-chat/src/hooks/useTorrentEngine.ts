@@ -132,6 +132,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
   const meshBridgeRef = useRef<TorrentMeshBridge | undefined>(meshBridge)
   const cloudRef = useRef(cloud)
   const updatingPickup = useRef(new Set<string>())
+  const linkUpdates = useRef<BroadcastChannel | null>(null)
   const pushToastRef = useRef(pushToast)
   const saveLocalFileRef = useRef<(infoHash: string) => Promise<boolean>>(async () => false)
   const allSharesRef = useRef<Map<string, StoredTorrentShare>>(new Map())
@@ -326,7 +327,12 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     let cancelled = false
     const activeDownloadsMap = activeDownloadTorrentsRef.current
     const idbStatsTimers = idbStatsTimersRef.current
-    const store = new TorrentVaultStore(masterPkLower)
+    let key: Promise<CryptoKey> | undefined
+    const store = new TorrentVaultStore(masterPkLower, () => {
+      key ??= import('../lib/cloudVault.ts').then(({ deriveProfileCloudKey }) =>
+        deriveProfileCloudKey(masterPkLower, identityManager.getMasterKeyMaterial()))
+      return key
+    })
     storeRef.current = store
 
     const swarm = new TorrentSwarmManager(store, {
@@ -415,6 +421,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           }, UI_STATS_THROTTLE_MS)
         }
 
+        // Link usage counters stay in this tab. Another tab may have revoked this seed.
+        if (updated.scope === 'link') return
         const isImmediateIdb =
           Boolean(patch.completedDownloadsDelta) || patch.activePeerCount === 0
         if (isImmediateIdb) {
@@ -488,6 +496,21 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       },
     })
     swarmRef.current = swarm
+    const updates = typeof BroadcastChannel === 'function' ? new BroadcastChannel('agnostr:links:' + masterPkLower) : null
+    linkUpdates.current = updates
+    if (updates) updates.onmessage = ({ data }) => {
+      if (cancelled || typeof data !== 'string' || !/^[a-f0-9]{32}$/.test(data)) return
+      const previous = allSharesRef.current.get(data)
+      if (previous?.scope !== 'link') return
+      allSharesRef.current.delete(data)
+      swarm.closeShareConnections(data, 'sender-closed')
+      syncSharesStateFromRef()
+      void store.getShare(data).then(record => {
+        if (cancelled || record?.scope !== 'link' || record.status !== 'closed') return
+        allSharesRef.current.set(data, record)
+        syncSharesStateFromRef()
+      })
+    }
 
     // Hydrate persisted shares (zero TTL / no expiry) and auto-resume seeding
     void store.listShares().then((loaded) => {
@@ -544,6 +567,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         globalThis.clearTimeout(timer)
       }
       idbStatsTimers.clear()
+      updates?.close()
+      linkUpdates.current = null
       swarm.destroy()
       swarmRef.current = null
       store.close()
@@ -667,7 +692,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       }
     }
 
-    const relays = getSignalRelays(extraList)
+    const hasLink = descriptors.some(d => allSharesRef.current.get(d.swarmId)?.scope === 'link')
+    const relays = getSignalRelays(hasLink ? [...TORRENT_SIGNALING_RELAYS, ...extraList] : extraList)
     const bridge = hasMeshBridge ? meshBridgeRef.current : undefined
     if ((!relayPool || relays.length === 0) && !bridge) return
 
@@ -858,185 +884,16 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     [isTrustedOrOwnSender, getSignalRelays, recordClosedBySender, clearClosedBySender]
   )
 
-  const createAndSeedFile = useCallback(
-    async (selection: readonly File[], ctx: TorrentCreateScopeContext): Promise<TorrentAttachment | null> => {
-      const invalid = validateTorrentSelection(selection)
-      if (invalid) {
-        pushToastRef.current('error', 'Cannot share files', invalid)
-        return null
-      }
-
-      const store = storeRef.current
-      if (!store) return null
-
-      const senderPubkey = masterPkRef.current
-      const preparingMail = ctx.scope === 'amail'
-      if (preparingMail && identityManager.getMasterKeyMaterial().mode === 'extension') {
-        throw new Error('Agmail torrents require a local signing key for P2P transfers.')
-      }
-      const cancelled = () => ctx.signal?.aborted || storeRef.current !== store || masterPkRef.current !== senderPubkey
-      let partialId: string | undefined
-
-      const { data, fileName, mime, files } = makeTorrentPayload(selection)
-      const size = data.size
-      const pieceLength = selectTorrentPieceLength(size)
-      const pieceCount = Math.ceil(size / pieceLength)
-      const encryption = generateTorrentEncryption()
-      const keyBytes = base64UrlDecode(encryption.keyB64)
-      const noncePrefixBytes = base64UrlDecode(encryption.noncePrefixB64)
-      if (!keyBytes || !noncePrefixBytes) return null
-
-      try {
-        // Pass 1: Stream-hash plaintext pieces & full file without holding whole file in RAM
-        const fullHasher = sha256.create()
-        const pieceHashes: string[] = []
-        for (let i = 0; i < pieceCount; i += 1) {
-          if (cancelled()) throw new Error('Cancelled')
-          const start = i * pieceLength
-          const end = Math.min(start + pieceLength, size)
-          const plainBuf = await data.slice(start, end).arrayBuffer()
-          const plainBytes = new Uint8Array(plainBuf)
-          fullHasher.update(plainBytes)
-          pieceHashes.push(bytesToHex(sha256(plainBytes)))
-        }
-
-        const plaintextSha256 = bytesToHex(fullHasher.digest())
-        const piecesRoot = computeTorrentMerkleRoot(pieceHashes)
-        const infoHash = computeTorrentInfoHash({
-          files,
-          fileName,
-          mime,
-          size,
-          pieceLength,
-          pieceCount,
-          plaintextSha256,
-          piecesRoot,
-        })
-        const swarmId = computeTorrentSwarmId(infoHash, keyBytes)
-
-        partialId = swarmId
-        // Pass 2: Encrypt every piece with AES-256-GCM + AAD and persist under unique swarmId (NO expiry)
-        for (let i = 0; i < pieceCount; i += 1) {
-          if (cancelled()) throw new Error('Cancelled')
-          const start = i * pieceLength
-          const end = Math.min(start + pieceLength, size)
-          const plainBuf = await data.slice(start, end).arrayBuffer()
-          const encrypted = await encryptTorrentPiece({
-            keyBytes,
-            noncePrefixBytes,
-            infoHash,
-            pieceIndex: i,
-            plaintext: new Uint8Array(plainBuf),
-          })
-          if (!await store.putPiece(swarmId, i, encrypted)) {
-            throw new Error('Unable to store the encrypted file. Check available device storage.')
-          }
-        }
-
-        const relays = getSignalRelays(ctx.extraRelays)
-        const createdAt = Date.now()
-        const shareRecord: StoredTorrentShare = {
-          infoHash,
-          swarmId,
-          fileName,
-          mime,
-          ...(files ? { files } : {}),
-          size,
-          pieceLength,
-          pieceCount,
-          plaintextSha256,
-          piecesRoot,
-          encryption,
-          relays,
-          senderPubkey,
-          scope: ctx.scope,
-          targetLabel: ctx.targetLabel,
-          ...(ctx.targetPeerPubkey
-            ? { targetPeerPubkey: ctx.targetPeerPubkey.trim().toLowerCase() }
-            : {}),
-          ...(ctx.isEncryptedGroup ? { isEncryptedGroup: true } : {}),
-          status: preparingMail ? 'closed' : 'active',
-          hasLocalData: true,
-          createdAt,
-          activePeerCount: 0,
-          completedDownloads: 0,
-          bytesUploaded: 0,
-          isReSeed: false,
-          pieceHashes,
-        }
-
-        if (cancelled()) throw new Error('Cancelled')
-        if (!await store.putShare(shareRecord)) throw new Error('Unable to save this file share.')
-        if (cancelled()) throw new Error('Cancelled')
-        // Only clear revocation for this brand-new swarmId — never alter any other share/re-seed of the same file
-        clearClosedBySender(swarmId)
-
-        allSharesRef.current.set(swarmId, shareRecord)
-        syncSharesStateFromRef()
-
-        // Drafts stay off the network until the final recipient list is known.
-        if (!preparingMail) {
-          const statusTmpl = buildTorrentStatusEventTemplate({ swarmId, status: 'active', updatedAt: createdAt })
-          void signAndPublishTemplate(statusTmpl, relays)
-        }
-
-        return {
-          v: files ? 2 : 1,
-          infoHash,
-          swarmId,
-          fileName,
-          mime,
-          ...(files ? { files } : {}),
-          size,
-          pieceLength,
-          pieceCount,
-          plaintextSha256,
-          piecesRoot,
-          encryption,
-          relays: relays.slice(0, 6),
-          senderPubkey,
-          createdAt,
-        }
-      } catch (err) {
-        if (partialId && storeRef.current === store) await store.deleteShare(partialId)
-        if (cancelled()) return null
-        if (preparingMail) throw err
-        pushToastRef.current(
-          'error',
-          'Failed to prepare P2P file',
-          err instanceof Error ? err.message : 'Unable to encrypt and chunk file.'
-        )
-        return null
-      }
-    },
-    [getSignalRelays, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender, identityManager]
-  )
-
-  const discardMailDraftShare = useCallback(async (swarmId: string) => {
-    const share = allSharesRef.current.get(swarmId)
-    if (share?.scope !== 'amail' || share.isReSeed || share.mailRecipients) return
-    const store = storeRef.current
-    if (share.pickupRemovalPending) {
-      const discarded = { ...share, hasLocalData: false, pieceHashes: [] }
-      allSharesRef.current.set(swarmId, discarded)
-      syncSharesStateFromRef()
-      await store?.putShare(discarded)
-      await store?.deletePiecesForSwarm(swarmId)
-      return
-    }
-    allSharesRef.current.delete(swarmId)
-    syncSharesStateFromRef()
-    await store?.deleteShare(swarmId)
-  }, [syncSharesStateFromRef])
-
-  const activateMailShares = useCallback(async (
+  const activateShares = useCallback(async (
     store: TorrentVaultStore,
     staged: StoredTorrentShare[],
     activated: StoredTorrentShare[],
     progress?: (bytes: number, total: number) => void,
+    signal?: AbortSignal,
   ) => {
     const pickupHost = activated[0]?.pickupHost
     const check = () => {
+      signal?.throwIfAborted()
       if (storeRef.current !== store || masterPkRef.current !== staged[0]?.senderPubkey) throw new Error('Your active profile changed.')
       if (staged.some(share => allSharesRef.current.get(share.swarmId) !== share)) throw new Error('The local files changed.')
     }
@@ -1069,6 +926,200 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     }
   }, [syncSharesStateFromRef])
 
+  const createAndSeedFile = useCallback(
+    async (selection: readonly File[], ctx: TorrentCreateScopeContext): Promise<TorrentAttachment | null> => {
+      const invalid = validateTorrentSelection(selection)
+      if (invalid) {
+        pushToastRef.current('error', 'Cannot share files', invalid)
+        return null
+      }
+
+      const store = storeRef.current
+      if (!store) return null
+
+      const senderPubkey = masterPkRef.current
+      const preparingMail = ctx.scope === 'amail'
+      const link = ctx.scope === 'link'
+      const pickupHost = link ? ctx.pickupHost : undefined
+      if (link && (selection.length !== 1 || identityManager.getMasterKeyMaterial().mode === 'extension')) {
+        throw new Error('Choose one file and a local Agnostr profile to share a link.')
+      }
+      if (preparingMail && identityManager.getMasterKeyMaterial().mode === 'extension') {
+        throw new Error('Agmail torrents require a local signing key for P2P transfers.')
+      }
+      const cancelled = () => ctx.signal?.aborted || storeRef.current !== store || masterPkRef.current !== senderPubkey
+      let partialId: string | undefined
+
+      const { data, fileName, mime, files } = makeTorrentPayload(selection)
+      const size = data.size
+      const pieceLength = selectTorrentPieceLength(size)
+      const pieceCount = Math.ceil(size / pieceLength)
+      const encryption = generateTorrentEncryption()
+      const keyBytes = base64UrlDecode(encryption.keyB64)
+      const noncePrefixBytes = base64UrlDecode(encryption.noncePrefixB64)
+      if (!keyBytes || !noncePrefixBytes) return null
+
+      try {
+        // Pass 1: Stream-hash plaintext pieces & full file without holding whole file in RAM
+        const fullHasher = sha256.create()
+        const pieceHashes: string[] = []
+        for (let i = 0; i < pieceCount; i += 1) {
+          if (cancelled()) throw new Error('Cancelled')
+          const start = i * pieceLength
+          const end = Math.min(start + pieceLength, size)
+          const plainBuf = await data.slice(start, end).arrayBuffer()
+          const plainBytes = new Uint8Array(plainBuf)
+          fullHasher.update(plainBytes)
+          ctx.progress?.(end, size * (pickupHost ? 3 : 2))
+          pieceHashes.push(bytesToHex(sha256(plainBytes)))
+        }
+
+        const plaintextSha256 = bytesToHex(fullHasher.digest())
+        const piecesRoot = computeTorrentMerkleRoot(pieceHashes)
+        const infoHash = computeTorrentInfoHash({
+          files,
+          fileName,
+          mime,
+          size,
+          pieceLength,
+          pieceCount,
+          plaintextSha256,
+          piecesRoot,
+        })
+        const swarmId = computeTorrentSwarmId(infoHash, keyBytes)
+
+        partialId = swarmId
+        // Pass 2: Encrypt every piece with AES-256-GCM + AAD and persist under unique swarmId (NO expiry)
+        for (let i = 0; i < pieceCount; i += 1) {
+          if (cancelled()) throw new Error('Cancelled')
+          const start = i * pieceLength
+          const end = Math.min(start + pieceLength, size)
+          const plainBuf = await data.slice(start, end).arrayBuffer()
+          const encrypted = await encryptTorrentPiece({
+            keyBytes,
+            noncePrefixBytes,
+            infoHash,
+            pieceIndex: i,
+            plaintext: new Uint8Array(plainBuf),
+          })
+          ctx.progress?.(size + end, size * (pickupHost ? 3 : 2))
+          if (!await store.putPiece(swarmId, i, encrypted)) {
+            throw new Error('Unable to store the encrypted file. Check available device storage.')
+          }
+        }
+
+        const relays = link ? [...TORRENT_SIGNALING_RELAYS] : getSignalRelays(ctx.extraRelays)
+        const createdAt = Date.now()
+        const shareRecord: StoredTorrentShare = {
+          infoHash,
+          swarmId,
+          fileName,
+          mime,
+          ...(files ? { files } : {}),
+          size,
+          pieceLength,
+          pieceCount,
+          plaintextSha256,
+          piecesRoot,
+          encryption,
+          relays,
+          senderPubkey,
+          scope: ctx.scope,
+          targetLabel: ctx.targetLabel,
+          ...(ctx.targetPeerPubkey
+            ? { targetPeerPubkey: ctx.targetPeerPubkey.trim().toLowerCase() }
+            : {}),
+          ...(ctx.isEncryptedGroup ? { isEncryptedGroup: true } : {}),
+          status: preparingMail || pickupHost ? 'closed' : 'active',
+          hasLocalData: true,
+          createdAt,
+          activePeerCount: 0,
+          completedDownloads: 0,
+          bytesUploaded: 0,
+          isReSeed: false,
+          pieceHashes,
+        }
+
+        if (cancelled()) throw new Error('Cancelled')
+        if (!await store.putShare(shareRecord)) throw new Error('Unable to save this file share.')
+        if (cancelled()) throw new Error('Cancelled')
+        // Only clear revocation for this brand-new swarmId — never alter any other share/re-seed of the same file
+        clearClosedBySender(swarmId)
+
+        allSharesRef.current.set(swarmId, shareRecord)
+        if (pickupHost) {
+          const hosted = { ...shareRecord, status: 'active' as const, pickupHost }
+          updatingPickup.current.add(swarmId)
+          try {
+            await activateShares(store, [shareRecord], [hosted],
+              done => ctx.progress?.(size * 2 + done, size * 3), ctx.signal)
+            if (storeRef.current !== store) return null
+            allSharesRef.current.set(swarmId, hosted)
+          } finally {
+            updatingPickup.current.delete(swarmId)
+          }
+        }
+        syncSharesStateFromRef()
+
+        // Drafts stay off the network until the final recipient list is known.
+        if (!preparingMail) {
+          const statusTmpl = buildTorrentStatusEventTemplate({ swarmId, status: 'active', updatedAt: createdAt })
+          void signAndPublishTemplate(statusTmpl, relays)
+        }
+
+        return {
+          v: files ? 2 : 1,
+          ...(pickupHost ? { pickupHost } : {}),
+          infoHash,
+          swarmId,
+          fileName,
+          mime,
+          ...(files ? { files } : {}),
+          size,
+          pieceLength,
+          pieceCount,
+          plaintextSha256,
+          piecesRoot,
+          encryption,
+          relays: relays.slice(0, 6),
+          senderPubkey,
+          createdAt,
+        }
+      } catch (err) {
+        if (partialId && storeRef.current === store && !allSharesRef.current.get(partialId)?.pickupRemovalPending) {
+          allSharesRef.current.delete(partialId)
+          await store.deleteShare(partialId)
+        }
+        if (cancelled()) return null
+        if (preparingMail || link) throw err
+        pushToastRef.current(
+          'error',
+          'Failed to prepare P2P file',
+          err instanceof Error ? err.message : 'Unable to encrypt and chunk file.'
+        )
+        return null
+      }
+    },
+    [getSignalRelays, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender, identityManager, activateShares]
+  )
+
+  const discardMailDraftShare = useCallback(async (swarmId: string) => {
+    const share = allSharesRef.current.get(swarmId)
+    if (share?.scope !== 'amail' || share.isReSeed || share.mailRecipients) return
+    const store = storeRef.current
+    if (share.pickupRemovalPending) {
+      const discarded = { ...share, hasLocalData: false, pieceHashes: [] }
+      allSharesRef.current.set(swarmId, discarded)
+      syncSharesStateFromRef()
+      await store?.putShare(discarded)
+      await store?.deletePiecesForSwarm(swarmId)
+      return
+    }
+    allSharesRef.current.delete(swarmId)
+    syncSharesStateFromRef()
+    await store?.deleteShare(swarmId)
+  }, [syncSharesStateFromRef])
+
   const startMailShares = useCallback<TorrentEngine['startMailShares']>(async (ids, recipients, pickupHost, progress) => {
     const store = storeRef.current
     const sender = masterPkRef.current
@@ -1089,7 +1140,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     const activated = staged.map(share => ({
       ...share, status: 'active' as const, mailRecipients: [...recipients], targetLabel: 'Agmail', pickupHost,
     }))
-    await activateMailShares(store, staged, activated, progress)
+    await activateShares(store, staged, activated, progress)
     for (const share of activated) {
       allSharesRef.current.set(share.swarmId, share)
       const status = buildTorrentStatusEventTemplate({
@@ -1098,7 +1149,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       void signAndPublishTemplate(status, share.relays)
     }
     syncSharesStateFromRef()
-  }, [activateMailShares, signAndPublishTemplate, syncSharesStateFromRef])
+  }, [activateShares, signAndPublishTemplate, syncSharesStateFromRef])
 
   const requestDownload = useCallback(
     (
@@ -1440,7 +1491,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         allSharesRef.current.delete(swarmId)
         await store.deleteShare(swarmId)
       } else {
-        const removed = { ...latest, pickupRemovalPending: false, pickupHost: latest.mailRecipients ? pickupHost : undefined }
+        const removed = { ...latest, pickupRemovalPending: false, pickupHost: latest.mailRecipients || latest.scope === 'link' ? pickupHost : undefined }
         allSharesRef.current.set(swarmId, removed)
         await store.putShare(removed)
       }
@@ -1487,7 +1538,11 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           return next
         })
         if (updated.pickupHost) updatingPickup.current.add(clean)
-        await store?.putShare(updated)
+        const saved = await store?.putShare(updated)
+        if (existing.scope === 'link') {
+          linkUpdates.current?.postMessage(clean)
+          if (!saved) pushToastRef.current('error', 'Could not save link status', 'Delete the seed in File Shares before closing Agnostr.')
+        }
 
         // Immediately send { t: 'closed' } over every open DataChannel and close all RTCPeerConnections
         swarmRef.current?.closeShareConnections(clean, 'sender-closed')
@@ -1511,7 +1566,10 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           signAndPublishTemplate(broadcastTmpl, relays),
           signAndPublishTemplate(statusTmpl, relays),
         ])
-        if (updated.pickupHost) await clearHostedShare(store, updated)
+        if (updated.pickupHost) {
+          await clearHostedShare(store, updated)
+          if (existing.scope === 'link') linkUpdates.current?.postMessage(clean)
+        }
         await published
       } else {
         swarmRef.current?.closeShareConnections(clean, 'sender-closed')
@@ -1568,7 +1626,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         if (!store || existing.status === 'active' || updatingPickup.current.has(clean)) return
         updatingPickup.current.add(clean)
         try {
-          await activateMailShares(store, [existing], [reopened])
+          await activateShares(store, [existing], [reopened])
         } catch (err) {
           pushToastRef.current('error', 'Could not reopen downloads', err instanceof Error ? err.message : undefined)
           return
@@ -1591,7 +1649,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       })
       await signAndPublishTemplate(statusTmpl, relays)
     },
-    [activateMailShares, getSignalRelays, resumeReSeeding, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender]
+    [activateShares, getSignalRelays, resumeReSeeding, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender]
   )
 
   const deleteShareLocalData = useCallback(
@@ -1612,6 +1670,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         swarmRef.current?.closeShareConnections(clean, 'sender-closed')
       }
       await storeRef.current?.deleteShare(clean)
+      if (existing?.scope === 'link') linkUpdates.current?.postMessage(clean)
       allSharesRef.current.delete(clean)
       syncSharesStateFromRef()
       setTransfers((prev) => {

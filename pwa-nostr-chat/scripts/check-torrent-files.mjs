@@ -113,3 +113,91 @@ test('rejects empty, oversized and over-count selections before allocating data'
   assert.ok(validateTorrentSelection(Array(MAX_TORRENT_FILES + 1).fill(file)))
   assert.ok(validateTorrentSelection([{ size: 400 * 1024 ** 2 }, { size: 113 * 1024 ** 2 }]))
 })
+
+test('guest links carry only a dedicated torrent in the URL fragment', async () => {
+  const { buildTorrentLink, parseTorrentLink } = await import('../src/lib/torrentLink.ts')
+  const { share } = await fixture([new File(['private'], 'Zoë 🌙.txt', { type: 'text/plain' })])
+  const record = {
+    ...share, scope: 'link', senderPubkey: sender, status: 'active', hasLocalData: true,
+    targetLabel: 'Private label', relays: ['wss://relay.invalid'], pickupHost: 'b'.repeat(64),
+  }
+  for (const scope of ['amail', 'dm', 'server', 'channel']) {
+    assert.throws(() => buildTorrentLink({ ...record, scope }))
+  }
+  assert.throws(() => buildTorrentLink({ ...record, isReSeed: true }))
+  assert.throws(() => buildTorrentLink({ ...record, status: 'closed' }))
+  const link = new URL(buildTorrentLink(record))
+  assert.equal(link.pathname, '/receive.html')
+  assert.equal(link.search, '')
+  const result = parseTorrentLink(link.hash)
+  assert.equal(result.fileName, record.fileName)
+  assert.equal(result.infoHash, share.infoHash)
+  assert.equal(result.linkOnly, true)
+  assert.equal(result.pickupHost, record.pickupHost)
+  assert.deepEqual(result.encryption, record.encryption)
+  assert.equal(result.senderPubkey, sender)
+  assert.equal(result.relays, undefined)
+  assert.equal(result.targetLabel, undefined)
+  for (const malformed of ['', '?file=x', '#file=' + 'x'.repeat(2401), link.hash + 'extra', link.hash.slice(0, -2)]) {
+    assert.equal(parseTorrentLink(malformed), null)
+  }
+  for (const field of [{ fileName: 'other.txt' }, { infoHash: '0'.repeat(64) }, { size: 1 }, { pickupHost: 'wss://test.invalid' }]) {
+    assert.equal(parseTorrentLink(new URL(buildTorrentLink({ ...record, ...field })).hash), null)
+  }
+})
+
+test('encrypted seed metadata cannot be moved between swarms or profiles', async () => {
+  const { sealLinkSeed, openLinkSeed } = await import('../src/lib/linkSeed.ts')
+  const generate = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+  const key = await generate()
+  const { share } = await fixture([new File(['private'], 'confidential.txt')])
+  const record = { ...share, scope: 'link' }
+  const sealed = await sealLinkSeed(record, key)
+  assert(!Buffer.from(sealed.sealedLink).includes(record.fileName))
+  assert(!Buffer.from(sealed.sealedLink).includes(record.encryption.keyB64))
+  assert.deepEqual(await openLinkSeed(sealed, key), record)
+  await assert.rejects(openLinkSeed({ ...sealed, swarmId: '0'.repeat(32) }, key))
+  await assert.rejects(openLinkSeed(sealed, await generate()))
+  sealed.sealedLink[22] ^= 1
+  await assert.rejects(openLinkSeed(sealed, key))
+})
+
+test('guest proof applies only to active link seeds and never to other sharing modes', async () => {
+  const { TorrentSwarmManager } = await import('../src/lib/torrentSwarm.ts')
+  const { computeTorrentAuthProof } = await import('../src/lib/torrentProtocol.ts')
+  const { share } = await fixture([new File(['secret'], 'test.txt')])
+  const blocked = new Set()
+  const peer = 'b'.repeat(64)
+  const manager = new TorrentSwarmManager({}, {
+    getSelfPubkey: () => sender, getOwnPubkeys: () => new Set([sender]),
+    getTrustedSet: () => new Set(), getBlockedSet: () => blocked,
+  })
+  const nonce = '1234567890abcdef'
+  const proof = computeTorrentAuthProof({ ...share, peerPubkey: peer, keyBytes: base64UrlDecode(share.encryption.keyB64), nonce })
+  const permit = (opts, auth = proof) => manager.canAcceptPeerForSeed({
+    ...share, status: 'active', hasLocalData: true, scope: 'link', ...opts,
+  }, peer, nonce, auth)
+  assert(permit({}))
+  assert(!permit({}, 'a'.repeat(64)))
+  for (const opts of [{ scope: 'dm' }, { scope: 'amail' }, { scope: 'server' }, { status: 'closed' }, { isReSeed: true }]) {
+    assert(!permit(opts))
+  }
+  blocked.add(peer)
+  assert(!permit({}))
+  manager.destroy()
+})
+
+test('range checks and preview allowlist exclude active content', async () => {
+  const { mediaRange } = await import('../src/lib/mediaRange.ts')
+  const { fileFormat } = await import('../src/lib/previewFormat.ts')
+  assert.deepEqual(mediaRange(null, 50), { start: 0, end: 50 })
+  assert.deepEqual(mediaRange('bytes=0-1', 50), { start: 0, end: 2 })
+  assert.deepEqual(mediaRange('bytes=-13', 50), { start: 37, end: 50 })
+  assert.deepEqual(mediaRange('bytes=10-', 50), { start: 10, end: 50 })
+  for (const value of ['bytes=1-0', 'bytes=-', 'bytes=50-60', 'bytes=0-1,5-7']) assert.equal(mediaRange(value, 50), null)
+  assert.equal(fileFormat({ name: 'SCRIPT.HTML', mime: 'image/png' }).type, 'text')
+  assert.equal(fileFormat({ name: 'file.svg' }).type, 'text')
+  assert.equal(fileFormat({ name: 'report.docm', mime: 'text/html' }).type, 'other')
+  assert.equal(fileFormat({ name: 'trailer.MP4' }).mime, 'video/mp4')
+  assert.equal(fileFormat({ name: 'audio', mime: 'audio/mpeg' }).type, 'audio')
+})

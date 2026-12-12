@@ -1,0 +1,52 @@
+.ar-receive {
+  height: 100%;
+  overflow: auto;
+  padding: max(env(safe-area-inset-top), 1.3rem) 1rem max(env(safe-area-inset-bottom), 1.3rem);
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 1.6rem;
+  color: var(--text-secondary);
+  background: radial-gradient(ellipse at 50% 0, var(--accent-soft), transparent 70%), var(--bg-canvas);
+}
+.ar-brand, .ar-note, .ar-title, .ar-verified, .ar-actions, .ar-actions > *, .ar-risk {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+}
+.ar-brand { font-weight: 700; font-size: 1.25rem; letter-spacing: -.035em; color: var(--text-primary); margin-top: auto; }
+.ar-note { font-size: .85rem; margin-bottom: auto; }
+.ar-card {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.3rem;
+  width: min(100%, 31rem);
+  padding: clamp(1.1rem, 4vw, 2rem);
+  background: var(--bg-surface);
+  border-radius: 1.8rem;
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-lg);
+  overflow-wrap: anywhere;
+}
+.ar-title { gap: 1rem; }
+.ar-title .ac-glyph { font-size: 4.25rem; }
+.ar-title > div { min-width: 0; }
+.ar-card h1 { font-size: 1.24rem; line-height: 1.3; color: var(--text-primary); margin: 0 0 .25rem; letter-spacing: -.025em; }
+.ar-card p { margin: 0; }
+.ar-card small { display: block; font-size: .86rem; }
+.ar-title > div span { font-size: .88rem; }
+.ar-actions { flex-wrap: wrap; }
+.ar-actions > * { font-weight: 600; flex: 1; min-height: 48px; min-width: min(10rem, 100%); justify-content: center; border-radius: .75rem; color: var(--text-primary); background: var(--bg-subtle); }
+.ar-actions .ar-primary { background: #2468dc; color: white; }
+.ar-actions > *:hover { text-decoration: none; filter: brightness(1.15); }
+.ar-risk { color: #f5aa72; }
+.ar-risk svg { flex: none; }
+.ar-verified { color: var(--status-ok); }
+.ar-card progress { width: 100%; accent-color: var(--accent); }
+.ar-card details { padding-top: 1rem; border-top: 1px solid var(--border-default); font-size: .86rem; }
+.ar-card summary { cursor: pointer; }
+.ar-card details small { margin: .75rem 0 .25rem; }
+.ar-card code { color: var(--text-primary); }
+.ar-card.has-preview { width: min(100%, 65rem); }
+.ar-preview { height: 60dvh; overflow: hidden; border-radius: .75rem; }

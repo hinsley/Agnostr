@@ -1,6 +1,6 @@
 import type { Event as NostrEvent } from 'nostr-tools'
 
-export type TorrentShareScope = 'dm' | 'server' | 'channel' | 'amail'
+export type TorrentShareScope = 'dm' | 'server' | 'channel' | 'amail' | 'link'
 
 export type TorrentShareStatus = 'active' | 'closed'
 
@@ -42,6 +42,7 @@ export interface TorrentFileEntry {
 export interface TorrentAttachment {
   /** Agmail recipients never seek or seed files with other recipients. */
   mailOnly?: boolean
+  linkOnly?: boolean
   pickupHost?: string
   v: 1 | 2
   /** Ordered files in v2; their sizes define contiguous offsets in the piece stream. */
@@ -124,6 +125,8 @@ export interface PendingTorrentDownloadRequest {
 
 export interface TorrentCreateScopeContext {
   signal?: AbortSignal
+  pickupHost?: string
+  progress?: (done: number, total: number) => void
   scope: TorrentShareScope
   targetLabel: string
   targetPeerPubkey?: string

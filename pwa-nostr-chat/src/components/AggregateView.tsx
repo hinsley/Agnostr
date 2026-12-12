@@ -4822,22 +4822,22 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   }
 
   return (
-    <div className="ag-agg-workspace" aria-label="Aggregate">
+    <div className={'ag-agg-workspace' + (cloudOpen ? ' is-cloud' : '')} aria-label="Aggregate">
       {/* 1. Header & Status Bar */}
       <header className="ag-agg-header">
         <div className="ag-agg-brand">
           <span className="ag-agg-brand-icon" aria-hidden="true">
-            <Monitor size={19} />
+            {cloudOpen ? <Cloud size={24} /> : <Monitor size={19} />}
           </span>
           <div className="ag-agg-brand-copy">
             <div className="ag-agg-brand-title-row">
               <h1 className="ag-agg-brand-title">Aggregate</h1>
-              <span className="ag-agg-security-pill">
+              {!cloudOpen && <span className="ag-agg-security-pill">
                 <Lock size={11} aria-hidden="true" />
                 <span>E2EE · P2P</span>
-              </span>
+              </span>}
             </div>
-            <p className="ag-agg-brand-sub">Remote desktop and encrypted storage</p>
+            {!cloudOpen && <p className="ag-agg-brand-sub">Remote desktop and encrypted storage</p>}
           </div>
         </div>
 

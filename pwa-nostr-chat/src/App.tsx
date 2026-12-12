@@ -2527,6 +2527,10 @@ export function App() {
       const targetUrl = launchParams?.targetURL
       if (!targetUrl) return
       const url = new URL(targetUrl, window.location.href)
+      if (url.origin === window.location.origin && url.pathname === '/receive.html' && url.hash.startsWith('#file=')) {
+        window.location.assign(url.href)
+        return
+      }
       if (url.origin === window.location.origin && /^#notify=/i.test(url.hash)) {
         window.dispatchEvent(new CustomEvent('agnostr-notification-launch', { detail: url.hash }))
         return

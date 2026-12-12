@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import { mediaPath, mediaRange } from './lib/mediaRange.ts'
 import { CacheableResponsePlugin } from 'workbox-cacheable-response'
 import { ExpirationPlugin } from 'workbox-expiration'
 import {
@@ -62,6 +63,47 @@ const APP_ICON = `${BASE_PATH}icon-192.png`
 // 1. Workbox precaching & offline caching (preserving all existing PWA offline capabilities)
 cleanupOutdatedCaches()
 precacheAndRoute(self.__WB_MANIFEST)
+
+// Only the tab playing this file can answer a range request. Never cache decrypted bytes.
+registerRoute(
+  ({ sameOrigin, url }) => sameOrigin && url.pathname.startsWith(mediaPath),
+  async ({ request, event, url }) => {
+    const id = (event as FetchEvent).clientId
+    const client = id && await swSelf.clients.get(id)
+    if (!client || !['audio', 'video'].includes(request.destination)) return new Response(null, { status: 404 })
+    const ask = <T,>(start?: number, end?: number) => new Promise<T>((resolve, reject) => {
+      const { port1, port2 } = new MessageChannel()
+      const timer = setTimeout(() => { port1.close(); reject(new Error('Media request timed out.')) }, 45_000)
+      port1.onmessage = e => {
+        clearTimeout(timer)
+        port1.close()
+        if (e.data) resolve(e.data)
+        else reject(new Error('Could not read encrypted media.'))
+      }
+      client.postMessage({ path: url.pathname, start, end }, [port2])
+    })
+    const { size, mime } = await ask<{ size: number; mime: string }>()
+    if (!/^(audio|video)\/[a-z0-9-]+$/.test(mime)) return new Response(null, { status: 415 })
+    const range = request.headers.get('Range')
+    const span = mediaRange(range, size)
+    if (!span) return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + size } })
+    let next = span.start
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const data = await ask<Uint8Array>(next, span.end)
+        if (!data.length || next + data.length > span.end) throw new Error('Invalid media length.')
+        controller.enqueue(data)
+        next += data.length
+        if (next === span.end) controller.close()
+      },
+    })
+    return new Response(body, { status: range ? 206 : 200, headers: {
+      'Cache-Control': 'no-store', 'Content-Type': mime, 'X-Content-Type-Options': 'nosniff',
+      'Accept-Ranges': 'bytes', 'Content-Length': String(span.end - span.start),
+      ...(range ? { 'Content-Range': `bytes ${span.start}-${span.end - 1}/${size}` } : {}),
+    } })
+  }
+)
 
 registerRoute(
   new NavigationRoute(createHandlerBoundToURL(`${BASE_PATH}index.html`))

@@ -1,9 +1,10 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  Copy,
   Download,
   File as FileIcon,
-  FileUp,
+  Link2,
   Lock,
   RotateCcw,
   Square,
@@ -12,7 +13,8 @@ import {
   X,
 } from 'lucide-react'
 import type { TorrentEngine, TorrentShareRecord } from '../types/torrent.ts'
-import { formatTorrentBytes, getTorrentFileExtension } from '../lib/torrentProtocol.ts'
+import { formatTorrentBytes } from '../lib/torrentProtocol.ts'
+import { buildTorrentLink } from '../lib/torrentLink.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
 
 export interface TorrentSharesModalProps {
@@ -43,6 +45,8 @@ function sortShareGroup(items: readonly TorrentShareRecord[]): TorrentShareRecor
 
 export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesModalProps) {
   useBackHandler(open, onClose)
+  const [copied, setCopied] = useState('')
+  const [fallback, setFallback] = useState('')
 
   useEffect(() => {
     if (!open) return
@@ -82,7 +86,6 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
     const isPeerSeed = Boolean(share.isReSeed)
     const closedByOriginalSender = isPeerSeed && Boolean(torrents.closedBySender[swarmId])
     const isActive = share.status === 'active' && !closedByOriginalSender
-    const ext = getTorrentFileExtension(share.fileName)
 
     return (
       <div
@@ -91,16 +94,12 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
       >
         <div className="ag-torrent-shares-item-top">
           <span className="ag-torrent-shares-item-icon" aria-hidden="true">
-            <FileIcon size={15} />
+            {share.scope === 'link' ? <Link2 size={20} /> : <FileIcon size={20} />}
           </span>
           <div className="ag-torrent-shares-item-copy">
             <div className="ag-torrent-shares-item-name-row">
               <span className="ag-torrent-shares-item-name truncate" title={share.fileName}>
                 {share.fileName}
-              </span>
-              {ext && <span className="ag-torrent-ext-pill mono">.{ext}</span>}
-              <span className={`ag-torrent-role-pill${isPeerSeed ? ' is-peer' : ' is-own'}`}>
-                {isPeerSeed ? (share.scope === 'amail' ? 'Agmail download' : 'Peer File') : 'Your Share'}
               </span>
               {isPeerSeed ? (
                 closedByOriginalSender ? (
@@ -117,7 +116,7 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
                   <span className="ag-torrent-status-pill is-muted">Not seeding</span>
                 )
               ) : isActive ? (
-                <span className="ag-torrent-status-pill is-seeding">{share.pickupHost ? 'Personal Cloud' : 'No expiry'}</span>
+                <span className="ag-torrent-status-pill is-seeding">{share.pickupHost ? 'Personal Cloud' : 'Active'}</span>
               ) : (
                 <span className="ag-torrent-status-pill is-closed">
                   <Lock size={10} aria-hidden="true" />
@@ -125,17 +124,17 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
                 </span>
               )}
             </div>
-            <div className="ag-torrent-shares-item-meta mono tabular">
+            <div className="ag-torrent-shares-item-meta">
               <span>{formatTorrentBytes(share.size)}</span>
               <span>·</span>
-              <span className="truncate">{share.targetLabel}</span>
+              <span className="truncate">{isPeerSeed ? 'Downloaded from ' : ''}{share.targetLabel}</span>
               <span>·</span>
               <span>{formatShareDate(share.createdAt)}</span>
             </div>
             {(share.activePeerCount > 0 ||
               share.completedDownloads > 0 ||
               share.bytesUploaded > 0) && (
-              <div className="ag-torrent-shares-item-stats mono tabular">
+              <div className="ag-torrent-shares-item-stats">
                 <span>
                   {share.activePeerCount} {share.activePeerCount === 1 ? 'peer' : 'peers'}
                 </span>
@@ -202,6 +201,16 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
             </>
           ) : (
             <>
+              {share.scope === 'link' && isActive && share.hasLocalData && <>
+                <button type="button" className="ag-torrent-btn" onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(buildTorrentLink(share))
+                    setCopied(swarmId)
+                    setTimeout(() => setCopied(''), 2500)
+                  } catch { setFallback(swarmId) }
+                }}><Copy size={12} />{copied === swarmId ? 'Copied' : 'Copy link'}</button>
+                {fallback === swarmId && <input aria-label="Download link" readOnly value={buildTorrentLink(share)} onFocus={e => e.target.select()} />}
+              </>}
               {isActive || share.pickupRemovalPending ? (
                 <button
                   type="button"
@@ -239,7 +248,11 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
                 type="button"
                 className="ag-torrent-btn danger-ghost"
                 disabled={share.pickupRemovalPending}
-                onClick={() => void torrents.deleteShareLocalData(swarmId)}
+                onClick={() => {
+                  if (window.confirm('Remove the local seed for “' + share.fileName + '”? This closes downloads and cannot be undone.')) {
+                    void torrents.deleteShareLocalData(swarmId)
+                  }
+                }}
               >
                 <Trash2 size={12} aria-hidden="true" />
                 <span>Delete local copy</span>
@@ -262,20 +275,14 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
       >
         <header className="ag-torrent-shares-modal-head">
           <div className="ag-torrent-shares-modal-head-left">
-            <span className="ag-torrent-shares-modal-icon" aria-hidden="true">
-              <FileUp size={17} />
-            </span>
             <div className="ag-torrent-shares-modal-copy">
               <div className="ag-torrent-shares-modal-title-row">
                 <h2 id="ag-torrent-shares-title" className="ag-torrent-shares-modal-title">
-                  P2P File Shares &amp; Seeds
+                  File Shares
                 </h2>
-                <span className="ag-badge ag-badge-muted mono tabular">
-                  {torrents.activeShareCount} seeding
-                </span>
               </div>
               <p className="ag-torrent-shares-modal-sub">
-                Your shares have no expiry · Downloaded peer files can also seed to trusted peers
+                {torrents.activeShareCount} active · Shares stay open until you close them.
               </p>
             </div>
           </div>
@@ -294,10 +301,9 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
         <div className="ag-torrent-shares-modal-body">
           {ownShares.length === 0 && peerSeeds.length === 0 ? (
             <div className="ag-torrent-shares-empty">
-              <p className="ag-torrent-shares-empty-title">No files currently shared or seeded</p>
+              <p className="ag-torrent-shares-empty-title">No shares yet</p>
               <p className="ag-torrent-shares-empty-copy">
-                Attach any file from a chat composer to share via E2EE P2P, or download a trusted
-                peer&apos;s file to help seed the swarm.
+                Share a file from Personal Cloud or a chat to manage downloads here.
               </p>
             </div>
           ) : (

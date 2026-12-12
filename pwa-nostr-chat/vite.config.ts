@@ -23,6 +23,7 @@ export default defineConfig(({ mode }) => ({
   build: {
     outDir: mode === 'android' ? 'dist-android' : mode === 'macos' ? 'dist-macos' : 'dist',
     rollupOptions: {
+      input: { index: 'index.html', receive: 'receive.html' },
       output: {
         manualChunks(id) {
           // Keep Rollup/Vite virtual helpers in a dedicated tiny precached chunk so lazy
@@ -213,6 +214,7 @@ export default defineConfig(({ mode }) => ({
           '**/ort-wasm-*.wasm',
           '**/translator.worker-*.js',
           '**/mathjax-*.js',
+          '**/PdfPreview-*.js',
           '**/jsqr-*.js',
         ],
       },

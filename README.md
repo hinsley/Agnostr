@@ -16,7 +16,13 @@ recognizes the host on this computer. Choose **This browser** or
 For redundancy, open a file’s **Copies** panel, choose
 a different computer and select **Add copy**. Browse the other computer
 directly when the original goes offline. **Move** verifies the new copy
-before removing the old one. [Storage, privacy and recovery details](pwa-nostr-chat/docs/personal-cloud.md).
+before removing the old one.
+
+Open a file for a local preview. Use **Share** on a file or **Share from
+device** to send an encrypted torrent by DM or create a browser link.
+Anyone with the complete link can receive the file without an account.
+Keep the sender online or choose an Aggregate Host for pickup.
+[Storage, sharing, privacy and recovery details](pwa-nostr-chat/docs/personal-cloud.md).
 
 ## Message delivery and recovery
 

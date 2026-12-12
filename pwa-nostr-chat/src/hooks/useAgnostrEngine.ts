@@ -6454,7 +6454,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // P2P E2EE Torrent Filesharing (creates persistent AES-256-GCM seed & publishes attachment to active DM/Group/Channel)
   const sendTorrentAttachment = useCallback(
-    async (files: readonly File[], caption?: string, dm?: DmSendContext): Promise<boolean> => {
+    async (files: readonly File[], caption?: string, dm?: DmSendContext & { signal?: AbortSignal; progress?: (n: number, total: number) => void }): Promise<boolean> => {
       if (!pool) return false
 
       const view = dm ? { type: 'dm' as const, peerPubkey: dm.peerPubkey } : activeViewRef.current
@@ -6510,6 +6510,8 @@ export function useAgnostrEngine(): AgnostrEngine {
           scope: 'dm',
           targetLabel: `DM · ${peerName}`,
           targetPeerPubkey: targetDmPeer,
+          signal: dm?.signal,
+          progress: dm?.progress,
           extraRelays: Array.from(new Set([...customRelays, ...relaySelectionRef.current.dmRelays])),
         }
 

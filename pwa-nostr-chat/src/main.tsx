@@ -1,4 +1,4 @@
-import { Component, StrictMode } from 'react'
+import { Component, lazy, StrictMode, Suspense } from 'react'
 import type { ErrorInfo, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles/tokens.css'
@@ -220,12 +220,14 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
   }
 }
 
+// An older service worker may still serve the main shell for the receiver URL.
+const Receiver = window.location.pathname === '/receive.html' ? lazy(() => import('./components/ReceiveFile.tsx')) : null
 const rootEl = document.getElementById('root')
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
       <AppErrorBoundary>
-        <App />
+        {Receiver ? <Suspense fallback={null}><Receiver /></Suspense> : <App />}
       </AppErrorBoundary>
     </StrictMode>
   )

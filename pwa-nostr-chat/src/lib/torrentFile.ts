@@ -1,10 +1,10 @@
 import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex } from './identity.ts'
 import { base64UrlDecode, decryptTorrentPiece, getTorrentFileRange } from './torrentProtocol.ts'
-import type { StoredTorrentShare } from './torrentStore.ts'
+import type { TorrentAttachment } from '../types/torrent.ts'
 
 export async function readVerifiedTorrentFile(
-  share: StoredTorrentShare,
+  share: Omit<TorrentAttachment, 'v'> & { pieceHashes: string[] },
   index: number,
   getPiece: (index: number) => Promise<Uint8Array | null>,
 ): Promise<Blob> {
@@ -36,7 +36,7 @@ export async function readVerifiedTorrentFile(
     }
     fullHasher?.update(plain)
     const selected = plain.subarray(Math.max(0, start - offset), Math.min(plain.byteLength, end - offset))
-    chunks.push(new Uint8Array(selected).buffer)
+    chunks.push(new Blob([new Uint8Array(selected)]))
   }
   if (fullHasher && bytesToHex(fullHasher.digest()) !== share.plaintextSha256.toLowerCase()) {
     throw new Error('SHA-256 checksum mismatch.')

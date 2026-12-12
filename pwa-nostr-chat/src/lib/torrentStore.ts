@@ -1,3 +1,4 @@
+import { openLinkSeed, sealLinkSeed, type SealedLink } from './linkSeed.ts'
 import type { TorrentShareRecord } from '../types/torrent.ts'
 
 /** Profile-scoped localStorage revocation cache keyed strictly by unique 32-hex swarmId (cleared on panic wipe) */
@@ -246,7 +247,11 @@ export class TorrentVaultStore {
   private readonly memShares = new Map<string, StoredTorrentShare>()
   private readonly memPieces = new Map<string, Uint8Array>()
 
-  constructor(masterPubkey: string) {
+  private readonly getCloudKey?: () => Promise<CryptoKey>
+  private readonly writing = new Map<string, Promise<boolean>>()
+
+  constructor(masterPubkey: string, getCloudKey?: () => Promise<CryptoKey>) {
+    this.getCloudKey = getCloudKey
     this.dbName = getProfileTorrentDbName(masterPubkey)
   }
 
@@ -385,7 +390,26 @@ export class TorrentVaultStore {
     return this.dbPromise
   }
 
+  private async decodeShare(row: StoredTorrentShare | SealedLink | undefined): Promise<StoredTorrentShare | null> {
+    if (!row) return null
+    if (!('sealedLink' in row)) return row.scope === 'link' ? null : row
+    if (!this.getCloudKey) return null
+    try { return await openLinkSeed(row, await this.getCloudKey()) }
+    catch { return null }
+  }
+
   async putShare(share: StoredTorrentShare): Promise<boolean> {
+    if (share.scope !== 'link') return this.writeShare(share)
+    // Serialize encryption and writes so an older stats update cannot reopen a closed link.
+    const pending = (this.writing.get(share.swarmId) ?? Promise.resolve(true))
+      .then(() => this.writeShare(share)).catch(() => false)
+    this.writing.set(share.swarmId, pending)
+    const saved = await pending
+    if (this.writing.get(share.swarmId) === pending) this.writing.delete(share.swarmId)
+    return saved
+  }
+
+  private async writeShare(share: StoredTorrentShare): Promise<boolean> {
     const normalized: StoredTorrentShare = {
       ...share,
       infoHash: share.infoHash.toLowerCase(),
@@ -393,13 +417,16 @@ export class TorrentVaultStore {
       senderPubkey: share.senderPubkey.toLowerCase(),
       activePeerCount: Math.max(0, share.activePeerCount || 0),
     }
+    const sealed = normalized.scope === 'link' && this.getCloudKey
+      ? await sealLinkSeed(normalized, await this.getCloudKey()) : undefined
     this.memShares.set(normalized.swarmId, normalized)
     const db = await this.open()
-    if (!db) return true
+    if (!db) return normalized.scope !== 'link'
+    if (normalized.scope === 'link' && !sealed) return false
     return await new Promise<boolean>((resolve) => {
       try {
         const tx = db.transaction(STORE_SHARES, 'readwrite')
-        tx.objectStore(STORE_SHARES).put(normalized)
+        tx.objectStore(STORE_SHARES).put(sealed ?? normalized)
         tx.oncomplete = () => resolve(true)
         tx.onerror = () => {
           if (isQuotaError(tx.error)) {
@@ -429,10 +456,10 @@ export class TorrentVaultStore {
       try {
         const tx = db.transaction(STORE_SHARES, 'readonly')
         const req = tx.objectStore(STORE_SHARES).get(key)
-        req.onsuccess = () => {
-          const found = (req.result as StoredTorrentShare | undefined) ?? null
+        req.onsuccess = async () => {
+          const found = await this.decodeShare(req.result)
           if (found) this.memShares.set(key, found)
-          resolve(found ?? this.memShares.get(key) ?? null)
+          resolve(found ?? (this.memShares.get(key)?.scope === 'link' ? null : this.memShares.get(key) ?? null))
         }
         req.onerror = () => resolve(this.memShares.get(key) ?? null)
       } catch {
@@ -450,8 +477,8 @@ export class TorrentVaultStore {
       try {
         const tx = db.transaction(STORE_SHARES, 'readonly')
         const req = tx.objectStore(STORE_SHARES).getAll()
-        req.onsuccess = () => {
-          const rows = Array.isArray(req.result) ? (req.result as StoredTorrentShare[]) : []
+        req.onsuccess = async () => {
+          const rows = await Promise.all((req.result as (StoredTorrentShare | SealedLink)[]).map(row => this.decodeShare(row)))
           const bySwarm = new Map<string, StoredTorrentShare>()
           for (const mem of this.memShares.values()) {
             bySwarm.set(mem.swarmId.toLowerCase(), mem)
@@ -638,6 +665,7 @@ export class TorrentVaultStore {
 
   async deleteShare(swarmId: string): Promise<void> {
     const cleanSwarm = swarmId.trim().toLowerCase()
+    await this.writing.get(cleanSwarm)
     this.memShares.delete(cleanSwarm)
     await this.deletePiecesForSwarm(cleanSwarm)
     const db = await this.open()
