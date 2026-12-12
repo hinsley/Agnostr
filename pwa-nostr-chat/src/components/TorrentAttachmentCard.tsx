@@ -304,6 +304,8 @@ function TrustedTorrentCard({
                 <Lock size={11} aria-hidden="true" />
                 <span>Downloads closed</span>
               </span>
+            ) : torrent.mailOnly && !ownShare ? (
+              <span className="ag-torrent-status-pill is-muted">Shared from another device</span>
             ) : ownShare && !ownShare.hasLocalData ? (
               <span className="ag-torrent-status-pill is-muted">
                 <HardDrive size={11} aria-hidden="true" />
@@ -340,7 +342,7 @@ function TrustedTorrentCard({
           </div>
 
           <div className="ag-torrent-actions">
-            {!isClosed ? (
+            {!isClosed && (!torrent.mailOnly || ownShare) ? (
               <button
                 type="button"
                 className="ag-torrent-btn danger-ghost"
@@ -396,7 +398,8 @@ function TrustedTorrentCard({
           <div className="ag-torrent-progress-head">
             <span className="ag-torrent-progress-label">
               <Loader2 size={12} className="ag-spin" aria-hidden="true" />
-              <span>{phaseStatusText(transfer.phase, isBleMeshTransport)}</span>
+              <span>{torrent.mailOnly && transfer.phase === 'connecting'
+                ? 'Connecting to the sender…' : phaseStatusText(transfer.phase, isBleMeshTransport)}</span>
             </span>
             <span className="ag-torrent-progress-pct mono tabular">{pct}%</span>
           </div>
@@ -489,7 +492,7 @@ function TrustedTorrentCard({
           </div>
 
           <div className="ag-torrent-actions">
-            {!isClosedByOriginalSender && !isActivelyReSeeding && (
+            {!torrent.mailOnly && !isClosedByOriginalSender && !isActivelyReSeeding && (
               <button
                 type="button"
                 className="ag-torrent-btn primary"
@@ -552,6 +555,9 @@ function TrustedTorrentCard({
       ) : (
         /* Receiver Idle / Error — ALWAYS invokes requestDownload (never bypasses disclaimer!) */
         <div className="ag-torrent-card-footer">
+          {torrent.mailOnly && (
+            <span className="ag-torrent-stats">The sender needs to keep Agnostr open for this download.</span>
+          )}
           {transfer?.phase === 'error' && transfer.error && (
             <div className="ag-torrent-error-row" role="alert">
               <AlertCircle size={12} aria-hidden="true" />

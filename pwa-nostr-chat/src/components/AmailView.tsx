@@ -71,6 +71,7 @@ import {
   MAX_AMAIL_ATTACHMENTS,
   type AmailAttachment,
   type AmailAttachmentKind,
+  type AmailBlobAttachment,
   type AmailBuiltinFolder,
   type AmailContact,
   type AmailCustomFolder,
@@ -81,6 +82,10 @@ import {
   type AmailRecipient,
 } from '../types/amail.ts'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
+import { mailTorrentAttachment } from '../lib/amailCrypto.ts'
+import { isSupportedImageFile, MAX_RAW_IMAGE_BYTES } from '../lib/imageProcessor.ts'
+import { validateTorrentSelection } from '../lib/torrentProtocol.ts'
+import { TorrentAttachmentCard } from './TorrentAttachmentCard.tsx'
 import { baseMailId, buildAmailReplyChain } from '../lib/amailReplyChain.ts'
 import { encodeNpubSafe } from '../lib/identity.ts'
 import { parseShareTarget } from '../lib/shareLinks.ts'
@@ -352,7 +357,7 @@ function scalePeaksToWaveform100(peaks: readonly number[] | undefined): number[]
   })
 }
 
-function adaptAmailImageAttachment(att: AmailAttachment): ImageAttachment {
+function adaptAmailImageAttachment(att: AmailBlobAttachment): ImageAttachment {
   return {
     url: att.url,
     sha256: att.sha256,
@@ -365,7 +370,7 @@ function adaptAmailImageAttachment(att: AmailAttachment): ImageAttachment {
   }
 }
 
-function adaptAmailVoiceAttachment(att: AmailAttachment): VoiceMemoAttachment {
+function adaptAmailVoiceAttachment(att: AmailBlobAttachment): VoiceMemoAttachment {
   return {
     url: att.url,
     sha256: att.sha256,
@@ -389,7 +394,8 @@ function matchesMailQuery(m: AmailMessage, q: string): boolean {
       r.pubkey.toLowerCase().includes(q),
   )
   const attachMatch = (m.attachments ?? []).some((a) =>
-    (a.name ?? '').toLowerCase().includes(q),
+    (a.name ?? '').toLowerCase().includes(q) ||
+    (a.kind === 'torrent' && a.torrent.files?.some(file => file.fileName.toLowerCase().includes(q))),
   )
   return (
     m.subject.toLowerCase().includes(q) ||
@@ -598,7 +604,7 @@ export function AmailView({
   onOpenLightbox,
   onPlaySound,
 }: AmailViewProps) {
-  const { amail } = engine
+  const { amail, torrents } = engine
   const { openContextMenu } = useContextMenu()
 
   const myPubkey = engine.identity.masterPubkey.toLowerCase()
@@ -663,6 +669,23 @@ export function AmailView({
 
   // Compose E2EE Attachments & Live Voicemail Recorder state
   const [composeAttachments, setComposeAttachments] = useState<AmailAttachment[]>([])
+  const draftController = useRef<AbortController | null>(null)
+  const getDraftSignal = () => (draftController.current ??= new AbortController()).signal
+  const unsavedShares = useRef(new Set<string>())
+  const composingBusy = useRef(false)
+  const { discardMailDraftShare } = torrents
+  const releaseUnsentShares = useCallback(() => {
+    draftController.current?.abort()
+    draftController.current = null
+    if (composingBusy.current) return
+    for (const id of unsavedShares.current) void discardMailDraftShare(id)
+    unsavedShares.current.clear()
+  }, [discardMailDraftShare])
+
+  useEffect(() => {
+    if (composing && open) return releaseUnsentShares
+  }, [composing, open, releaseUnsentShares])
+
   const [uploadingItems, setUploadingItems] = useState<UploadingAttachmentItem[]>([])
   const [composeLocalPreviews, setComposeLocalPreviews] = useState<Record<string, string>>({})
   const [composeDragOver, setComposeDragOver] = useState(false)
@@ -967,7 +990,7 @@ export function AmailView({
       if (!image.encryption) {
         throw new Error('Missing encryption metadata for Agmail image attachment.')
       }
-      const att: AmailAttachment = {
+      const att: AmailBlobAttachment = {
         id: cacheKey,
         kind: 'image',
         url: image.url,
@@ -995,7 +1018,7 @@ export function AmailView({
       if (!memo.encryption) {
         throw new Error('Missing encryption metadata for Agmail voicemail attachment.')
       }
-      const att: AmailAttachment = {
+      const att: AmailBlobAttachment = {
         id: cacheKey,
         kind: 'voice',
         url: memo.url,
@@ -1054,14 +1077,18 @@ export function AmailView({
 
   const openFreshComposer = useCallback(
     (opts?: ComposerInitOpts) => {
+      if (composingBusy.current) return
+      releaseUnsentShares()
       stopAndDiscardVoiceRecorder()
       revokeAllComposePreviews()
       composeDragDepthRef.current = 0
       setComposeDragOver(false)
       setUploadingItems([])
-      setComposeAttachments(
-        opts?.attachments ? opts.attachments.slice(0, MAX_AMAIL_ATTACHMENTS) : [],
+      const original = opts?.attachments ?? []
+      const attachments = original.filter(a =>
+        a.kind === 'image' || a.kind === 'voice' || (a.kind === 'torrent' && !!opts?.draftId),
       )
+      setComposeAttachments(attachments.slice(0, MAX_AMAIL_ATTACHMENTS))
       setComposeDraftId(opts?.draftId)
       setComposeThreadId(opts?.threadId)
       setComposeInReplyTo(opts?.inReplyTo)
@@ -1118,11 +1145,14 @@ export function AmailView({
       setComposeTab('write')
       setRequestReceipt(opts?.requestReadReceipt ?? true)
       setComposeTtlSec(opts?.ttlSec ?? amail.settings.defaultTtlSec)
-      setComposeError(null)
+      setComposeError(attachments.length < original.length
+        ? 'Files were left out. Select a local copy to share them as a new torrent.'
+        : null)
       setComposing(true)
     },
     [
       resolveRecipientInfo,
+      releaseUnsentShares,
       amail.settings.defaultTtlSec,
       stopAndDiscardVoiceRecorder,
       revokeAllComposePreviews,
@@ -1877,6 +1907,15 @@ export function AmailView({
     }
   }
 
+  const releaseDraftFiles = (id: string, keep: AmailAttachment[] = []) => {
+    const previous = amail.messages.find(m => m.id === id && m.folder === 'drafts')
+    for (const att of previous?.attachments ?? []) {
+      if (att.kind === 'torrent' && !keep.some(next => next.id === att.id)) {
+        void discardMailDraftShare(att.id)
+      }
+    }
+  }
+
   const handleDeleteMessages = async (
     targetIds: readonly string[],
     folder: AmailFolder,
@@ -1889,6 +1928,7 @@ export function AmailView({
     for (const id of uniqueIds) {
       if (folder === 'drafts') {
         await amail.deleteDraft(id)
+        releaseDraftFiles(id)
       } else if (folder === 'trash') {
         await amail.deletePermanently(id)
       } else {
@@ -2282,65 +2322,71 @@ export function AmailView({
 
   const handleUploadComposeFiles = async (
     rawFiles: FileList | readonly File[],
-    forcedKind?: AmailAttachmentKind,
+    mode: 'torrent' | 'auto' = 'auto',
   ) => {
-    const incoming = Array.from(rawFiles)
-    if (incoming.length === 0) return
-
-    const activeCount = composeAttachments.length + uploadingItems.filter((u) => !u.error).length
-    const remaining = Math.max(0, MAX_AMAIL_ATTACHMENTS - activeCount)
-    if (remaining <= 0) {
-      setComposeError(`Maximum ${MAX_AMAIL_ATTACHMENTS} attachments per message.`)
+    if (hasInFlightUploads || sendingMail || isRecordingVoice || !rawFiles.length) return
+    const images: File[] = []
+    const files: File[] = []
+    for (const file of Array.from(rawFiles)) {
+      if (mode !== 'torrent' && isSupportedImageFile(file) && file.size <= MAX_RAW_IMAGE_BYTES) images.push(file)
+      else files.push(file)
+    }
+    if (files.length) {
+      const error = validateTorrentSelection(files)
+      if (error) {
+        setComposeError(error)
+        return
+      }
+    }
+    if (composeAttachments.length + images.length + Number(files.length > 0) > MAX_AMAIL_ATTACHMENTS) {
+      setComposeError('A message can contain up to ' + MAX_AMAIL_ATTACHMENTS + ' inline items or torrents.')
       return
     }
-
-    const toProcess = incoming.slice(0, remaining)
-    if (incoming.length > remaining) {
-      setComposeError(`Only ${MAX_AMAIL_ATTACHMENTS} attachments are allowed per message.`)
-    } else {
-      setComposeError(null)
-    }
-
+    setComposeError(null)
     onPlaySound?.('click')
-
-    for (const file of toProcess) {
-      const kind: AmailAttachmentKind =
-        forcedKind ?? (file.type.startsWith('image/') ? 'image' : 'file')
-      const tempId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-      const displayName = sanitizeDisplayFilename(
-        file.name,
-        file.type || (kind === 'image' ? 'image/jpeg' : undefined),
-      )
-
-      setUploadingItems((prev) => [...prev, { tempId, name: displayName, kind }])
-
+    const signal = getDraftSignal()
+    const jobs = [
+      ...(files.length ? [{ kind: 'torrent' as const, files }] : []),
+      ...images.map(file => ({ kind: 'image' as const, files: [file] })),
+    ].map(({ kind, files }) => ({
+      kind, files,
+      name: files.length === 1 ? sanitizeDisplayFilename(files[0].name, files[0].type) : String(files.length) + ' files',
+      tempId: 'up-' + crypto.randomUUID(),
+    }))
+    setUploadingItems(prev => [...prev, ...jobs.map(({ kind, name, tempId }) => ({ kind, name, tempId }))])
+    for (const job of jobs) {
+      if (signal.aborted) return
+      const { tempId, kind, name } = job
       try {
-        const uploaded = await amail.uploadAttachment(file, {
-          kind,
-          name: displayName,
-        })
-        if (uploaded.kind === 'image') {
+        let uploaded: AmailAttachment
+        if (kind === 'torrent') {
+          const torrent = await torrents.createAndSeedFile(job.files, { scope: 'amail', targetLabel: 'Agmail', signal })
+          if (!torrent) throw new Error('Cannot prepare the torrent. Check device storage and try again.')
+          if (signal.aborted) {
+            void discardMailDraftShare(torrent.swarmId)
+            return
+          }
+          unsavedShares.current.add(torrent.swarmId)
+          uploaded = mailTorrentAttachment(torrent)
+        } else {
+          const file = job.files[0]
+          uploaded = await amail.uploadAttachment(file, { kind, name })
+          if (signal.aborted) return
           try {
             const previewUrl = URL.createObjectURL(file)
-            composeLocalPreviewsRef.current = {
-              ...composeLocalPreviewsRef.current,
-              [uploaded.id]: previewUrl,
-            }
-            setComposeLocalPreviews((prev) => ({ ...prev, [uploaded.id]: previewUrl }))
+            composeLocalPreviewsRef.current[uploaded.id] = previewUrl
+            setComposeLocalPreviews({ ...composeLocalPreviewsRef.current })
           } catch {
-            // Ignore preview errors
+            // The message can still include the image when previews are unavailable.
           }
         }
-        setComposeAttachments((prev) =>
-          prev.length >= MAX_AMAIL_ATTACHMENTS ? prev : [...prev, uploaded],
-        )
-        setUploadingItems((prev) => prev.filter((item) => item.tempId !== tempId))
+        setComposeAttachments(prev => [...prev, uploaded])
+        setUploadingItems(prev => prev.filter(item => item.tempId !== tempId))
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Attachment upload failed.'
-        setUploadingItems((prev) =>
-          prev.map((item) => (item.tempId === tempId ? { ...item, error: msg } : item)),
-        )
-        engine.pushToast('error', 'Attachment upload failed', msg)
+        if (signal.aborted) return
+        const msg = err instanceof Error ? err.message : 'Could not prepare attachment.'
+        setUploadingItems(prev => prev.map(item => item.tempId === tempId ? { ...item, error: msg } : item))
+        setComposeError(msg)
       }
     }
   }
@@ -2348,7 +2394,7 @@ export function AmailView({
   const handleComposeImageInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files
     if (files && files.length > 0) {
-      void handleUploadComposeFiles(files, 'image')
+      void handleUploadComposeFiles(files)
     }
     e.target.value = ''
   }
@@ -2356,7 +2402,7 @@ export function AmailView({
   const handleComposeFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files
     if (files && files.length > 0) {
-      void handleUploadComposeFiles(files)
+      void handleUploadComposeFiles(files, 'torrent')
     }
     e.target.value = ''
   }
@@ -2412,6 +2458,7 @@ export function AmailView({
 
   const handleRemoveComposeAttachment = (attachmentId: string) => {
     onPlaySound?.('click')
+    if (unsavedShares.current.delete(attachmentId)) void discardMailDraftShare(attachmentId)
     setComposeAttachments((prev) => prev.filter((a) => a.id !== attachmentId))
     const previewUrl = composeLocalPreviewsRef.current[attachmentId]
     if (previewUrl) {
@@ -2433,6 +2480,7 @@ export function AmailView({
 
   const handleRecordedVoicemail = async (rec: RecordedVoiceMemo) => {
     revokeVoicePreviewUrl(rec)
+    const signal = getDraftSignal()
     const tempId = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const voiceName = `voicemail-${Date.now()}.webm`
     setUploadingItems((prev) => [...prev, { tempId, name: 'Voicemail', kind: 'voice' }])
@@ -2446,12 +2494,14 @@ export function AmailView({
         durationSec: rec.durationSec,
         peaks: normalizedPeaks,
       })
+      if (signal.aborted) return
       setComposeAttachments((prev) =>
         prev.length >= MAX_AMAIL_ATTACHMENTS ? prev : [...prev, uploaded],
       )
       setUploadingItems((prev) => prev.filter((item) => item.tempId !== tempId))
       onPlaySound?.('click')
     } catch (err) {
+      if (signal.aborted) return
       const msg = err instanceof Error ? err.message : 'Voicemail upload failed.'
       setUploadingItems((prev) =>
         prev.map((item) => (item.tempId === tempId ? { ...item, error: msg } : item)),
@@ -2522,7 +2572,7 @@ export function AmailView({
     }
   }
 
-  const handleDownloadFileAttachment = async (att: AmailAttachment) => {
+  const handleDownloadFileAttachment = async (att: AmailBlobAttachment) => {
     const dlKey = att.id || att.sha256 || att.url
     if (fileDownloads[dlKey]?.loading) return
     setFileDownloads((prev) => ({ ...prev, [dlKey]: { loading: true } }))
@@ -2555,7 +2605,7 @@ export function AmailView({
 
   const handleSendMail = async (e: FormEvent) => {
     e.preventDefault()
-    if (sendingMail || hasInFlightUploads || isRecordingVoice) return
+    if (composingBusy.current || uploadingItems.length || isRecordingVoice) return
     const { to, cc, bcc, invalidInputs } = collectFinalRecipients()
     if (invalidInputs.length > 0) {
       setComposeError(
@@ -2575,6 +2625,8 @@ export function AmailView({
 
     const primary = to[0] ?? cc[0] ?? bcc[0]
     setComposeError(null)
+    const signal = getDraftSignal()
+    composingBusy.current = true
     setSendingMail(true)
     try {
       const sent = await amail.sendMail({
@@ -2590,8 +2642,11 @@ export function AmailView({
         requestReadReceipt: requestReceipt,
         ttlSec: composeTtlSec,
         draftId: composeDraftId,
+        startMailShares: torrents.startMailShares,
       })
       if (sent) {
+        unsavedShares.current.clear()
+        if (composeDraftId) releaseDraftFiles(composeDraftId, composeAttachments)
         onPlaySound?.('send')
         revokeAllComposePreviews()
         setComposeAttachments([])
@@ -2626,6 +2681,8 @@ export function AmailView({
         setSelectedMessageId(sent.id)
       }
     } finally {
+      composingBusy.current = false
+      if (signal.aborted) releaseUnsentShares()
       setSendingMail(false)
     }
   }
@@ -2633,20 +2690,36 @@ export function AmailView({
   const handleSaveDraft = async () => {
     const { to, cc, bcc } = collectFinalRecipients()
     const primary = to[0] ?? cc[0] ?? bcc[0]
-    const saved = await amail.saveDraft({
-      id: composeDraftId,
-      toPubkey: primary?.pubkey,
-      toPubkeys: to.map((r) => r.pubkey),
-      ccPubkeys: cc.map((r) => r.pubkey),
-      bccPubkeys: bcc.map((r) => r.pubkey),
-      subject: subjectDraft.trim(),
-      body: bodyDraft,
-      attachments: composeAttachments.length > 0 ? composeAttachments : undefined,
-      inReplyTo: composeInReplyTo,
-      threadId: composeThreadId,
-      requestReadReceipt: requestReceipt,
-      ttlSec: composeTtlSec,
-    })
+    if (composingBusy.current || uploadingItems.length || isRecordingVoice) return
+    const signal = getDraftSignal()
+    composingBusy.current = true
+    setSendingMail(true)
+    let saved
+    try {
+      saved = await amail.saveDraft({
+        id: composeDraftId,
+        toPubkey: primary?.pubkey,
+        toPubkeys: to.map((r) => r.pubkey),
+        ccPubkeys: cc.map((r) => r.pubkey),
+        bccPubkeys: bcc.map((r) => r.pubkey),
+        subject: subjectDraft.trim(),
+        body: bodyDraft,
+        attachments: composeAttachments.length > 0 ? composeAttachments : undefined,
+        inReplyTo: composeInReplyTo,
+        threadId: composeThreadId,
+        requestReadReceipt: requestReceipt,
+        ttlSec: composeTtlSec,
+      })
+      unsavedShares.current.clear()
+      if (composeDraftId) releaseDraftFiles(composeDraftId, composeAttachments)
+    } catch (err) {
+      setComposeError(err instanceof Error ? err.message : 'Could not save this draft.')
+      return
+    } finally {
+      composingBusy.current = false
+      if (signal.aborted) releaseUnsentShares()
+      setSendingMail(false)
+    }
     setComposeDraftId(saved.id)
     onPlaySound?.('click')
     engine.pushToast('info', 'Saved draft')
@@ -2660,6 +2733,7 @@ export function AmailView({
   }
 
   const handleDiscardCompose = () => {
+    if (composingBusy.current) return
     onPlaySound?.('click')
     hideTooltip()
     stopAndDiscardVoiceRecorder()
@@ -2667,7 +2741,7 @@ export function AmailView({
     setComposeAttachments([])
     setUploadingItems([])
     if (composeDraftId) {
-      void amail.deleteDraft(composeDraftId)
+      void amail.deleteDraft(composeDraftId).then(() => releaseDraftFiles(composeDraftId))
     }
     setSelectedMessageId(null)
     setComposing(false)
@@ -3362,9 +3436,11 @@ export function AmailView({
 
                   {item.attachments && item.attachments.length > 0 && (() => {
                     const msgAttachments = item.attachments
-                    const imageAtts = msgAttachments.filter((a) => a.kind === 'image')
-                    const voiceAtts = msgAttachments.filter((a) => a.kind === 'voice')
-                    const fileAtts = msgAttachments.filter((a) => a.kind === 'file')
+                    const blobAtts = msgAttachments.filter(a => a.kind !== 'torrent')
+                    const imageAtts = blobAtts.filter((a) => a.kind === 'image')
+                    const voiceAtts = blobAtts.filter((a) => a.kind === 'voice')
+                    const torrentAtts = msgAttachments.filter(a => a.kind === 'torrent')
+                    const fileAtts = blobAtts.filter((a) => a.kind === 'file')
                     const isSenderOwn = fromIsSelf || item.direction === 'out'
                     const isSenderTrusted = isSenderOwn || engine.isTrusted(item.fromPubkey)
                     const canLoadVoice = isSenderOwn || engine.canLoadVoiceMemo(item.fromPubkey)
@@ -3439,6 +3515,23 @@ export function AmailView({
                             })}
                           </div>
                         )}
+
+                        {torrentAtts.map(att => (
+                          <TorrentAttachmentCard
+                            key={att.id}
+                            torrent={att.torrent}
+                            senderPubkey={item.fromPubkey}
+                            senderNickname={item.fromName}
+                            senderDisplayHandle={item.fromName}
+                            isTrusted={isSenderTrusted}
+                            isOwn={isSenderOwn}
+                            isDmMode
+                            torrents={torrents}
+                            onTrustSender={handleTrustAttachmentSender}
+                            onInspectSender={handleInspectAttachmentSender}
+                            onBlockSender={handleBlockAttachmentSender}
+                          />
+                        ))}
 
                         {fileAtts.length > 0 && (
                           <div className="ag-amail-reader-files">
@@ -3747,7 +3840,7 @@ export function AmailView({
   const renderCompose = () => {
     const activeAttachmentSlots =
       composeAttachments.length + uploadingItems.filter((u) => !u.error).length
-    const atAttachmentCap = activeAttachmentSlots >= MAX_AMAIL_ATTACHMENTS
+    const atAttachmentCap = activeAttachmentSlots >= MAX_AMAIL_ATTACHMENTS || hasInFlightUploads || sendingMail
 
     return (
       <form
@@ -3761,7 +3854,7 @@ export function AmailView({
         {composeDragOver && (
           <div className="ag-amail-drop-overlay" aria-hidden="true">
             <Paperclip size={22} />
-            <span>Drop files to encrypt &amp; attach</span>
+            <span>Drop images inline or share files as a torrent</span>
           </div>
         )}
 
@@ -3785,7 +3878,7 @@ export function AmailView({
             <button
               type="button"
               className="ag-amail-tonal-btn"
-              disabled={hasInFlightUploads || isRecordingVoice}
+              disabled={sendingMail || uploadingItems.length > 0 || isRecordingVoice}
               onClick={() => void handleSaveDraft()}
             >
               <span>Save Draft</span>
@@ -3793,6 +3886,7 @@ export function AmailView({
             <button
               type="button"
               className="ag-amail-icon-btn danger"
+              disabled={sendingMail}
               onClick={handleDiscardCompose}
               aria-label="Discard draft"
               {...tipProps('Discard draft')}
@@ -4020,6 +4114,11 @@ export function AmailView({
         {/* Compose Attachments Tray */}
         {(composeAttachments.length > 0 || uploadingItems.length > 0) && (
           <div className="ag-amail-compose-attachments" aria-label="Pending attachments">
+            {composeAttachments.some(att => att.kind === 'torrent') && (
+              <span className="ag-amail-torrent-note">
+                Only the encrypted torrent details travel with the mail. Keep Agnostr open on this device while recipients download.
+              </span>
+            )}
             {composeAttachments.map((att) => {
               const localThumb = att.kind === 'image' ? composeLocalPreviews[att.id] : undefined
               const displayName =
@@ -4027,7 +4126,7 @@ export function AmailView({
                   ? `Voicemail · ${formatVoiceDuration(att.durationSec ?? 0)}`
                   : sanitizeDisplayFilename(att.name, att.mime)
               const fileIconKind =
-                att.kind === 'file' ? getFileIconKind(att.mime, att.name) : 'file'
+                att.kind === 'torrent' ? getFileIconKind(att.mime, att.name) : 'file'
               const FileKindIcon =
                 fileIconKind === 'audio'
                   ? FileAudio
@@ -4069,13 +4168,14 @@ export function AmailView({
                       {displayName}
                     </span>
                     <span className="ag-amail-attach-chip-size mono">
-                      {formatBytes(att.size)} · E2EE
+                      {formatBytes(att.size)} · {att.kind === 'torrent' ? 'P2P torrent' : 'E2EE'}
                     </span>
                   </div>
 
                   <button
                     type="button"
                     className="ag-amail-attach-chip-rm"
+                    disabled={sendingMail}
                     onClick={() => handleRemoveComposeAttachment(att.id)}
                     aria-label={`Remove ${displayName}`}
                     title="Remove attachment"
@@ -4090,7 +4190,7 @@ export function AmailView({
               <div
                 key={up.tempId}
                 className={`ag-amail-attach-chip ${up.error ? 'is-error' : 'is-uploading'}`}
-                title={up.error || `Encrypting & uploading ${up.name}…`}
+                title={up.error || `Preparing ${up.name}…`}
               >
                 <span className="ag-amail-attach-chip-icon" aria-hidden="true">
                   {up.error ? (
@@ -4102,7 +4202,7 @@ export function AmailView({
                 <div className="ag-amail-attach-chip-copy">
                   <span className="ag-amail-attach-chip-name truncate">{up.name}</span>
                   <span className="ag-amail-attach-chip-size">
-                    {up.error ? 'Upload failed' : 'Encrypting…'}
+                    {up.error ? 'Failed' : up.kind === 'torrent' ? 'Preparing torrent…' : 'Encrypting…'}
                   </span>
                 </div>
                 {up.error && (
@@ -4172,8 +4272,8 @@ export function AmailView({
               className="ag-amail-icon-btn"
               disabled={atAttachmentCap || isRecordingVoice}
               onClick={() => composeFileInputRef.current?.click()}
-              aria-label="Attach file"
-              title="Attach file (any type)"
+              aria-label="Share files as a torrent"
+              title="Share files as an encrypted torrent"
             >
               <Paperclip size={16} />
             </button>
@@ -4188,14 +4288,14 @@ export function AmailView({
           <button
             type="submit"
             className="ag-amail-action-primary"
-            disabled={sendingMail || hasInFlightUploads || isRecordingVoice}
+            disabled={sendingMail || uploadingItems.length > 0 || isRecordingVoice}
           >
             <Send size={14} />
             <span>
               {sendingMail
                 ? 'Sending…'
                 : hasInFlightUploads
-                  ? 'Uploading…'
+                  ? 'Preparing…'
                   : 'Send'}
             </span>
           </button>

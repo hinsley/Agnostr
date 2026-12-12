@@ -254,8 +254,10 @@ export function TorrentDownloadModal({
               <Wifi size={14} />
             </span>
             <span>
-              <strong>Direct P2P IP Exposure:</strong> Connecting over WebRTC torrents reveals your
-              IP address to the sender and any connected trusted swarm peers.
+              <strong>Direct P2P connection</strong>{' '}
+              {torrent.mailOnly
+                ? 'WebRTC can reveal your IP address to the sender. Keep Agnostr open until the download finishes.'
+                : 'WebRTC can reveal your IP address to the sender and any connected trusted swarm peers.'}
             </span>
           </li>
           <li className="ag-torrent-download-modal-point">

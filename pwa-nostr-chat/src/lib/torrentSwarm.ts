@@ -367,6 +367,7 @@ export class TorrentSwarmManager {
     if (!pk || pk === selfPk) return false
     if (this.cb.getBlockedSet().has(pk)) return false
     if (pk === session.senderPubkey) return true
+    if (session.torrent.mailOnly) return false
     if (this.cb.getOwnPubkeys().has(pk)) return true
     return this.cb.getTrustedSet().has(pk)
   }
@@ -394,6 +395,7 @@ export class TorrentSwarmManager {
     })
     if (expectedProof !== authProof.toLowerCase()) return false
 
+    if (share.scope === 'amail') return !share.isReSeed && !!share.mailRecipients?.includes(pk)
     if (this.cb.getOwnPubkeys().has(pk) || this.cb.getTrustedSet().has(pk)) {
       return true
     }
@@ -415,7 +417,7 @@ export class TorrentSwarmManager {
     const pk = peerPubkey.trim().toLowerCase()
     const selfPk = this.cb.getSelfPubkey().toLowerCase()
     if (!pk || pk === selfPk) return false
-    if (session.aborted || session.completedPieces.size === 0 || !session.pieceHashes) return false
+    if (session.torrent.mailOnly || session.aborted || session.completedPieces.size === 0 || !session.pieceHashes) return false
     if (this.cb.getBlockedSet().has(pk)) return false
     if (!this.cb.getOwnPubkeys().has(pk) && !this.cb.getTrustedSet().has(pk)) return false
 
@@ -652,7 +654,7 @@ export class TorrentSwarmManager {
         session.transport === 'ble-mesh'
           ? session.meshResponsivePeers.size
           : this.getLinksForTorrent(swarmId, 'downloader').length
-      if (openPeerCount < MAX_DOWNLOADER_PEERS_PER_TORRENT) {
+      if (!session.torrent.mailOnly && openPeerCount < MAX_DOWNLOADER_PEERS_PER_TORRENT) {
         void this.cb
           .publishSwarmBroadcast(
             {
@@ -1806,6 +1808,7 @@ export class TorrentSwarmManager {
   ): void {
     const clean = swarmId.toLowerCase()
     const now = Date.now()
+    if (this.downloads.get(clean)?.torrent.mailOnly || this.cb.getActiveSeedShare(clean)?.scope === 'amail') return
     const last = this.lastHereBroadcastAt.get(clean) ?? 0
     if (now - last < HERE_BROADCAST_THROTTLE_MS) return
     this.lastHereBroadcastAt.set(clean, now)
@@ -1839,6 +1842,7 @@ export class TorrentSwarmManager {
       const hasOpenDc = this.getLinksForTorrent(session.torrent.swarmId, 'downloader').some(
         (l) => l.dc?.readyState === 'open'
       )
+      if (session.torrent.mailOnly && !this.isOfflineMeshOnly()) return
       if (!hasOpenDc && session.discoveredPeers.size > 0) {
         this.activateMeshTransport(session, Array.from(session.discoveredPeers))
       }
@@ -2429,7 +2433,7 @@ export class TorrentSwarmManager {
     await this.cb.onDownloadCompleted(session.torrent, computedPieceHashes)
     this.emitTransferState(session, 'completed', {
       completedAvailable: true,
-      isReSeeding: true,
+      isReSeeding: !session.torrent.mailOnly,
     })
   }
 

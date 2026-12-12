@@ -10,9 +10,12 @@ import {
   MAX_AMAIL_ATTACHMENTS,
   type AmailAckTombstone,
   type AmailAttachment,
-  type AmailAttachmentKind,
+  type AmailBlobAttachment,
+  type AmailTorrentAttachment,
   type AmailSealedCapsule,
 } from '../types/amail.ts'
+import { normalizeTorrentAttachment } from './torrentProtocol.ts'
+import type { TorrentAttachment } from '../types/torrent.ts'
 import { cleanMimeType, MAX_MEDIA_BLOB_BYTES } from './blossom.ts'
 import { bytesToHex, type IdentityManager, type SigningKeyMaterial } from './identity.ts'
 
@@ -54,7 +57,7 @@ const MAX_ATTACHMENT_MIME_LEN = 120
 const MAX_ATTACHMENT_NAME_LEN = 120
 const MAX_ATTACHMENT_PEAKS = 64
 
-function isAttachmentKind(v: unknown): v is AmailAttachmentKind {
+function isAttachmentKind(v: unknown): v is AmailBlobAttachment['kind'] {
   return v === 'image' || v === 'voice' || v === 'file'
 }
 
@@ -88,7 +91,18 @@ export function sanitizeAttachmentFilename(raw: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
-export function sanitizeAmailAttachments(raw: unknown): AmailAttachment[] | undefined {
+export function mailTorrentAttachment(torrent: TorrentAttachment): AmailTorrentAttachment {
+  return {
+    id: torrent.swarmId,
+    kind: 'torrent',
+    name: torrent.fileName,
+    mime: torrent.mime,
+    size: torrent.size,
+    torrent: { ...torrent, mailOnly: true },
+  }
+}
+
+export function sanitizeAmailAttachments(raw: unknown, senderPubkey?: string): AmailAttachment[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const seenIds = new Set<string>()
   const clean: AmailAttachment[] = []
@@ -98,6 +112,13 @@ export function sanitizeAmailAttachments(raw: unknown): AmailAttachment[] | unde
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const rec = item as Record<string, unknown>
 
+    if (rec.kind === 'torrent') {
+      const torrent = normalizeTorrentAttachment(rec.torrent, senderPubkey)
+      if (!torrent || !torrent.senderPubkey || seenIds.has(torrent.swarmId)) continue
+      seenIds.add(torrent.swarmId)
+      clean.push(mailTorrentAttachment(torrent))
+      continue
+    }
     const id = typeof rec.id === 'string' ? rec.id.trim() : ''
     if (!id || id.length > MAX_ATTACHMENT_ID_LEN || seenIds.has(id)) continue
 
@@ -183,6 +204,29 @@ export function sanitizeAmailAttachments(raw: unknown): AmailAttachment[] | unde
   return clean.length > 0 ? clean : undefined
 }
 
+export function outgoingAmailAttachments(raw: AmailAttachment[] | undefined, senderPubkey: string) {
+  if (raw === undefined || raw.length === 0) return undefined
+  const clean = sanitizeAmailAttachments(raw)
+  if (!clean || clean.length !== raw.length) throw new Error('Invalid or duplicate Agmail attachments.')
+  for (const att of clean) {
+    if (att.kind === 'torrent') {
+      if (att.torrent.senderPubkey !== senderPubkey.toLowerCase()) {
+        throw new Error('Choose a local copy to share this file as a new torrent.')
+      }
+      continue
+    }
+    if (att.kind === 'image' && /^image\/(png|jpeg|gif|webp|bmp|avif)$/.test(att.mime)) continue
+    if (att.kind === 'voice' && /^audio\/(webm|mp4|ogg|wav|flac|aac|mpeg)$/.test(att.mime)) continue
+    throw new Error('Share files as torrents. Only inline images and voicemail can be attached directly.')
+  }
+  // Keep the list of file descriptors small even when a message includes several multi-file shares.
+  const torrents = clean.filter(att => att.kind === 'torrent')
+  if (utf8Encoder.encode(JSON.stringify(torrents)).byteLength > 12 * 1024) {
+    throw new Error('Too many file details for one Agmail. Split the torrents across messages.')
+  }
+  return clean
+}
+
 function sanitizeInnerRecipients(raw: unknown): AmailInnerRecipient[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const seen = new Set<string>()
@@ -204,11 +248,11 @@ function sanitizeInnerRecipients(raw: unknown): AmailInnerRecipient[] | undefine
   return clean
 }
 
-function sanitizePayloadForWire(payload: AmailInnerPayload): AmailInnerPayload {
+function sanitizePayloadForWire(payload: AmailInnerPayload, senderPubkey: string): AmailInnerPayload {
   if (payload.type === 'mail') {
     const cleanTo = sanitizeInnerRecipients(payload.to)
     const cleanCc = sanitizeInnerRecipients(payload.cc)
-    const cleanAttachments = sanitizeAmailAttachments(payload.attachments)
+    const cleanAttachments = outgoingAmailAttachments(payload.attachments, senderPubkey)
     // Strictly allow-list wire fields so BCC recipients can NEVER leak into any sealed capsule
     return {
       v: 1,
@@ -391,7 +435,7 @@ export async function sealAmailCapsule(params: {
   const clampedMaxHops = Math.max(1, Math.min(12, Math.floor(params.maxHops)))
   const expiresAt = createdAt + clampedTtl
 
-  const wirePayload = sanitizePayloadForWire(params.payload)
+  const wirePayload = sanitizePayloadForWire(params.payload, material.pubkey)
   const sealedPayload = await encryptNip44(
     JSON.stringify(wirePayload),
     recipientPk,
@@ -525,7 +569,7 @@ export async function unsealAmailCapsule(
       }
       const to = sanitizeInnerRecipients(parsed.to)
       const cc = sanitizeInnerRecipients(parsed.cc)
-      const attachments = sanitizeAmailAttachments(parsed.attachments)
+      const attachments = sanitizeAmailAttachments(parsed.attachments, capsule.senderPubkey)
       return {
         v: 1,
         type: 'mail',

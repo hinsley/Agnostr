@@ -73,7 +73,8 @@ const IDB_STATS_THROTTLE_MS = 1_500
 const UI_STATS_THROTTLE_MS = 300
 
 function stripStoredPieceHashes(stored: StoredTorrentShare): TorrentShareRecord {
-  const { pieceHashes: _ignored, ...record } = stored
+  const { pieceHashes: _ignored, mailRecipients: _private, ...record } = stored
+  void _private
   void _ignored
   return record
 }
@@ -335,7 +336,11 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       sendDirectSignal: async (recipientPubkey, payload: TorrentDirectSignalPayload, relays) => {
         const material = identityManager.getMasterKeyMaterial()
         if (material.mode === 'extension') return
-        const targetRelays = getSignalRelays(relays)
+        // Keep file chunks off relays. The local mesh may carry them when a direct WebRTC connection is unavailable.
+        const mailTransfer = allSharesRef.current.get(payload.swarmId)?.scope === 'amail' ||
+          activeDownloadsMap.get(payload.swarmId)?.scope === 'amail'
+        const meshOnly = mailTransfer && payload.action.startsWith('mesh-')
+        const targetRelays = meshOnly ? [] : getSignalRelays(relays)
         const tmpl = await buildTorrentDirectSignalTemplate({
           material,
           recipientPubkey,
@@ -451,10 +456,10 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           encryption: torrent.encryption,
           relays: getSignalRelays(torrent.relays),
           senderPubkey: origSender,
-          scope: dlMeta?.scope ?? 'dm',
+          scope: torrent.mailOnly ? 'amail' : dlMeta?.scope ?? 'dm',
           ...(dlMeta?.isEncryptedGroup ? { isEncryptedGroup: true } : {}),
           targetLabel,
-          status: isClosed ? 'closed' : 'active',
+          status: isClosed || torrent.mailOnly ? 'closed' : 'active',
           hasLocalData: true,
           createdAt: torrent.createdAt ?? Date.now(),
           activePeerCount: 0,
@@ -856,6 +861,14 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       const store = storeRef.current
       if (!store) return null
 
+      const senderPubkey = masterPkRef.current
+      const preparingMail = ctx.scope === 'amail'
+      if (preparingMail && identityManager.getMasterKeyMaterial().mode === 'extension') {
+        throw new Error('Agmail torrents require a local signing key for P2P transfers.')
+      }
+      const cancelled = () => ctx.signal?.aborted || storeRef.current !== store || masterPkRef.current !== senderPubkey
+      let partialId: string | undefined
+
       const { data, fileName, mime, files } = makeTorrentPayload(selection)
       const size = data.size
       const pieceLength = selectTorrentPieceLength(size)
@@ -870,6 +883,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         const fullHasher = sha256.create()
         const pieceHashes: string[] = []
         for (let i = 0; i < pieceCount; i += 1) {
+          if (cancelled()) throw new Error('Cancelled')
           const start = i * pieceLength
           const end = Math.min(start + pieceLength, size)
           const plainBuf = await data.slice(start, end).arrayBuffer()
@@ -892,8 +906,10 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         })
         const swarmId = computeTorrentSwarmId(infoHash, keyBytes)
 
+        partialId = swarmId
         // Pass 2: Encrypt every piece with AES-256-GCM + AAD and persist under unique swarmId (NO expiry)
         for (let i = 0; i < pieceCount; i += 1) {
+          if (cancelled()) throw new Error('Cancelled')
           const start = i * pieceLength
           const end = Math.min(start + pieceLength, size)
           const plainBuf = await data.slice(start, end).arrayBuffer()
@@ -904,11 +920,12 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
             pieceIndex: i,
             plaintext: new Uint8Array(plainBuf),
           })
-          await store.putPiece(swarmId, i, encrypted)
+          if (!await store.putPiece(swarmId, i, encrypted)) {
+            throw new Error('Unable to store the encrypted file. Check available device storage.')
+          }
         }
 
         const relays = getSignalRelays(ctx.extraRelays)
-        const senderPubkey = masterPkRef.current
         const createdAt = Date.now()
         const shareRecord: StoredTorrentShare = {
           infoHash,
@@ -930,7 +947,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
             ? { targetPeerPubkey: ctx.targetPeerPubkey.trim().toLowerCase() }
             : {}),
           ...(ctx.isEncryptedGroup ? { isEncryptedGroup: true } : {}),
-          status: 'active',
+          status: preparingMail ? 'closed' : 'active',
           hasLocalData: true,
           createdAt,
           activePeerCount: 0,
@@ -940,20 +957,20 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           pieceHashes,
         }
 
-        await store.putShare(shareRecord)
+        if (cancelled()) throw new Error('Cancelled')
+        if (!await store.putShare(shareRecord)) throw new Error('Unable to save this file share.')
+        if (cancelled()) throw new Error('Cancelled')
         // Only clear revocation for this brand-new swarmId — never alter any other share/re-seed of the same file
         clearClosedBySender(swarmId)
 
         allSharesRef.current.set(swarmId, shareRecord)
         syncSharesStateFromRef()
 
-        // Publish signed replaceable kind:30078 'active' status (best-effort)
-        const statusTmpl = buildTorrentStatusEventTemplate({
-          swarmId,
-          status: 'active',
-          updatedAt: createdAt,
-        })
-        void signAndPublishTemplate(statusTmpl, relays)
+        // Drafts stay off the network until the final recipient list is known.
+        if (!preparingMail) {
+          const statusTmpl = buildTorrentStatusEventTemplate({ swarmId, status: 'active', updatedAt: createdAt })
+          void signAndPublishTemplate(statusTmpl, relays)
+        }
 
         return {
           v: files ? 2 : 1,
@@ -973,6 +990,9 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           createdAt,
         }
       } catch (err) {
+        if (partialId && storeRef.current === store) await store.deleteShare(partialId)
+        if (cancelled()) return null
+        if (preparingMail) throw err
         pushToastRef.current(
           'error',
           'Failed to prepare P2P file',
@@ -981,8 +1001,49 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         return null
       }
     },
-    [getSignalRelays, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender]
+    [getSignalRelays, signAndPublishTemplate, syncSharesStateFromRef, clearClosedBySender, identityManager]
   )
+
+  const discardMailDraftShare = useCallback(async (swarmId: string) => {
+    const share = allSharesRef.current.get(swarmId)
+    if (share?.scope !== 'amail' || share.isReSeed || share.mailRecipients) return
+    allSharesRef.current.delete(swarmId)
+    syncSharesStateFromRef()
+    await storeRef.current?.deleteShare(swarmId)
+  }, [syncSharesStateFromRef])
+
+  const startMailShares = useCallback(async (ids: string[], recipients: string[]) => {
+    const store = storeRef.current
+    const sender = masterPkRef.current
+    if (!store) throw new Error('Local file storage is unavailable.')
+    const staged: StoredTorrentShare[] = []
+    for (const id of ids) {
+      const share = allSharesRef.current.get(id)
+      if (share?.scope !== 'amail' || share.isReSeed || share.senderPubkey !== sender ||
+          share.mailRecipients || !share.hasLocalData || !(await store.hasAllPieces(id, share.pieceCount))) {
+        throw new Error('This draft needs its local files. Send from the original device or select the files again.')
+      }
+      staged.push(share)
+    }
+    const activated = staged.map(share => ({
+      ...share, status: 'active' as const, mailRecipients: [...recipients], targetLabel: 'Agmail',
+    }))
+    for (const share of activated) {
+      if (storeRef.current !== store || !await store.putShare(share)) {
+        if (storeRef.current === store) await Promise.all(staged.map(s => store.putShare(s)))
+        throw new Error('Could not start sharing these files. Check device storage and try again.')
+      }
+    }
+    if (storeRef.current !== store) throw new Error('Your active profile changed.')
+    for (const share of activated) {
+      allSharesRef.current.set(share.swarmId, share)
+      const status = buildTorrentStatusEventTemplate({
+        swarmId: share.swarmId, status: 'active', updatedAt: Date.now(),
+      })
+      void signAndPublishTemplate(status, share.relays)
+    }
+    syncSharesStateFromRef()
+  }, [signAndPublishTemplate, syncSharesStateFromRef])
 
   const requestDownload = useCallback(
     (
@@ -991,6 +1052,10 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       senderNickname: string,
       senderDisplayHandle: string
     ) => {
+      if (torrent.mailOnly && identityManager.getMasterKeyMaterial().mode === 'extension') {
+        pushToastRef.current('error', 'Agmail torrents require a local signing key for P2P transfers.')
+        return
+      }
       const senderPk = senderPubkey.trim().toLowerCase()
       const infoHash = torrent.infoHash.trim().toLowerCase()
       const swarmId = torrent.swarmId.trim().toLowerCase()
@@ -1024,7 +1089,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       pendingDownloadRef.current = req
       setPendingDownloadRequest(req)
     },
-    [isTrustedOrOwnSender]
+    [identityManager, isTrustedOrOwnSender]
   )
 
   const cancelPendingDownload = useCallback(() => {
@@ -1060,8 +1125,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       senderPubkey: senderPk,
       senderDisplayHandle: req.senderDisplayHandle,
       relays,
-      scope: currentScope?.scope ?? 'dm',
-      isEncryptedGroup: Boolean(currentScope?.isEncryptedGroup),
+      scope: req.torrent.mailOnly ? 'amail' : currentScope?.scope ?? 'dm',
+      isEncryptedGroup: !req.torrent.mailOnly && Boolean(currentScope?.isEncryptedGroup),
     })
 
     const initialTransport = meshBridgeRef.current?.isOfflineMeshOnly() ? 'ble-mesh' : 'webrtc'
@@ -1155,7 +1220,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       const clean = swarmId.trim().toLowerCase()
       const store = storeRef.current
       const existing = allSharesRef.current.get(clean) ?? (await store?.getShare(clean)) ?? null
-      if (!existing || !existing.isReSeed || !existing.hasLocalData) {
+      if (!existing || !existing.isReSeed || !existing.hasLocalData || existing.scope === 'amail') {
         return false
       }
       if (closedBySenderRef.current[clean]) {
@@ -1326,6 +1391,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       const clean = swarmId.trim().toLowerCase()
       const store = storeRef.current
       const existing = allSharesRef.current.get(clean) ?? (await store?.getShare(clean)) ?? null
+      if (existing?.scope === 'amail' && !existing.mailRecipients) return
       if (existing?.isReSeed) {
         await resumeReSeeding(clean)
         return
@@ -1458,7 +1524,9 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
   }, [])
 
   const shares = useMemo<TorrentShareRecord[]>(
-    () => sortSharesActiveFirst(allStoredShares.map(stripStoredPieceHashes)),
+    () => sortSharesActiveFirst(allStoredShares
+      .filter(s => s.scope !== 'amail' || s.isReSeed || s.mailRecipients)
+      .map(stripStoredPieceHashes)),
     [allStoredShares]
   )
 
@@ -1477,6 +1545,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       sharesModalOpen,
       setSharesModalOpen,
       createAndSeedFile,
+      startMailShares,
+      discardMailDraftShare,
       requestDownload,
       confirmPendingDownload,
       cancelPendingDownload,
@@ -1502,6 +1572,8 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       pendingDownloadRequest,
       sharesModalOpen,
       createAndSeedFile,
+      startMailShares,
+      discardMailDraftShare,
       requestDownload,
       confirmPendingDownload,
       cancelPendingDownload,

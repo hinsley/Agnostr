@@ -17,6 +17,8 @@ const HEX_64_RE = /^[0-9a-f]{64}$/i
 const HEX_32_RE = /^[0-9a-f]{32}$/i
 
 export interface StoredTorrentShare extends TorrentShareRecord {
+  /** Kept in the sender's local vault. Omitted until the draft is sent. */
+  mailRecipients?: string[]
   /** Verified per-piece plaintext SHA-256 hex digests matching `piecesRoot` */
   pieceHashes: string[]
 }

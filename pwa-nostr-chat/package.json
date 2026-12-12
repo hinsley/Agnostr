@@ -13,6 +13,7 @@
     "test:lunar-orientation": "node --experimental-strip-types --test scripts/check-lunar-orientation.mjs",
     "test:content-filter": "node --experimental-strip-types --test scripts/check-content-filter-worker.mjs",
     "test:agmail-reply-chain": "node --experimental-strip-types --test scripts/check-agmail-reply-chain.mjs",
+    "test:agmail-torrents": "node --experimental-strip-types --test scripts/check-agmail-torrents.mjs",
     "test:device-sync": "node --experimental-strip-types --test scripts/check-device-sync.mjs",
     "test:group-retrieval": "node --experimental-strip-types --test scripts/check-group-retrieval.mjs",
     "test:room-roster": "node --experimental-strip-types --test scripts/check-room-roster.mjs",

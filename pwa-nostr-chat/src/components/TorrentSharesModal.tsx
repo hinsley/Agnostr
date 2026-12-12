@@ -100,7 +100,7 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
               </span>
               {ext && <span className="ag-torrent-ext-pill mono">.{ext}</span>}
               <span className={`ag-torrent-role-pill${isPeerSeed ? ' is-peer' : ' is-own'}`}>
-                {isPeerSeed ? 'Seeding Peer File' : 'Your Share'}
+                {isPeerSeed ? (share.scope === 'amail' ? 'Agmail download' : 'Peer File') : 'Your Share'}
               </span>
               {isPeerSeed ? (
                 closedByOriginalSender ? (
@@ -154,7 +154,7 @@ export function TorrentSharesModal({ open, torrents, onClose }: TorrentSharesMod
         <div className="ag-torrent-shares-item-actions">
           {isPeerSeed ? (
             <>
-              {!closedByOriginalSender &&
+              {share.scope !== 'amail' && !closedByOriginalSender &&
                 (isActive ? (
                   <button
                     type="button"

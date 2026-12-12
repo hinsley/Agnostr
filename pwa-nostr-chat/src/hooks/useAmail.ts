@@ -6,8 +6,8 @@ import type { ToastLevel, TrustedPeerEntry } from '../types/protocol.ts'
 import {
   DEFAULT_AMAIL_RELAY_SETTINGS,
   type AmailAckTombstone,
-  type AmailAttachment,
-  type AmailAttachmentKind,
+  type AmailBlobAttachment,
+  type AmailInlineKind,
   type AmailBuiltinFolder,
   type AmailContact,
   type AmailCustomFolder,
@@ -27,6 +27,7 @@ import {
 } from '../types/amail.ts'
 import {
   createSignedAckTombstone,
+  outgoingAmailAttachments,
   sanitizeAmailAttachments,
   sanitizeAttachmentFilename,
   sealAmailCapsule,
@@ -47,7 +48,10 @@ import {
   normalizeBlossomServerUrl,
   uploadBlobToBlossom,
 } from '../lib/blossom.ts'
+import { inferInlineRasterMime } from '../lib/inlineChatImage.ts'
+import { inferInlineVoiceMime } from '../lib/inlineChatVoice.ts'
 import {
+  MAX_RAW_IMAGE_BYTES,
   isSupportedImageFile,
   prepareImageFile,
   revokeImagePreviewUrl,
@@ -706,14 +710,14 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
     async (
       file: File | Blob,
       opts?: {
-        kind?: AmailAttachmentKind
+        kind?: AmailInlineKind
         name?: string
         width?: number
         height?: number
         durationSec?: number
         peaks?: number[]
       }
-    ): Promise<AmailAttachment> => {
+    ): Promise<AmailBlobAttachment> => {
       if (!file || file.size <= 0) {
         throw new Error('Cannot attach an empty file.')
       }
@@ -722,18 +726,17 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
       const inferredName = sanitizeAttachmentFilename(
         opts?.name ?? (file instanceof File ? file.name : undefined)
       )
-      const isSvg = rawMime === 'image/svg+xml'
-      const kind: AmailAttachmentKind =
-        opts?.kind === 'image' || opts?.kind === 'voice' || opts?.kind === 'file'
-          ? opts.kind
-          : !isSvg &&
-              (rawMime.startsWith('image/') ||
-                (file instanceof File && isSupportedImageFile(file)))
-            ? 'image'
-            : 'file'
+      const kind = opts?.kind ?? 'image'
+      if (kind === 'image') {
+        if (file.size > MAX_RAW_IMAGE_BYTES || rawMime === 'image/svg+xml' ||
+            !(file instanceof File ? isSupportedImageFile(file) : rawMime.startsWith('image/'))) {
+          throw new Error('Choose a supported inline image or share this file as a torrent.')
+        }
+      } else if (kind !== 'voice' || !rawMime.startsWith('audio/') || file.size > MAX_MEDIA_BLOB_BYTES) {
+        throw new Error('Only inline images and voicemail can be uploaded. Share other files as torrents.')
+      }
 
       let blobToEncrypt: Blob = file
-      let finalMime = rawMime
       let finalName = inferredName
       let width =
         typeof opts?.width === 'number' && Number.isFinite(opts.width) && opts.width > 0
@@ -744,7 +747,7 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
           ? Math.floor(opts.height)
           : undefined
 
-      if (kind === 'image' && rawMime !== 'image/gif' && !isSvg) {
+      if (kind === 'image' && rawMime !== 'image/gif') {
         const asFile =
           file instanceof File
             ? file
@@ -752,7 +755,6 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
         try {
           const prepared = await prepareImageFile(asFile)
           blobToEncrypt = prepared.blob
-          finalMime = prepared.mime
           width = prepared.width
           height = prepared.height
           if (!finalName) {
@@ -760,7 +762,7 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
           }
           revokeImagePreviewUrl(prepared)
         } catch {
-          // Graceful fallback for non-canvas/unsupported image formats (still bounded by MAX_MEDIA_BLOB_BYTES)
+          // If the browser cannot resize the image, verify its original bytes below.
         }
       }
 
@@ -772,6 +774,8 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
         throw new Error('Attachment exceeds the 15 MiB maximum encrypted size limit.')
       }
 
+      const cleanMime = kind === 'image' ? inferInlineRasterMime(plaintextBytes) : inferInlineVoiceMime(plaintextBytes)
+      if (!cleanMime) throw new Error('Unsupported inline media. Share this file as a torrent.')
       const encrypted = await encryptMediaBytesAesGcm(plaintextBytes)
       if (encrypted.ciphertext.byteLength > MAX_MEDIA_BLOB_BYTES) {
         throw new Error('Encrypted attachment exceeds the 15 MiB Blossom size limit.')
@@ -821,9 +825,8 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
         if (clamped.length > 0) peaks = clamped
       }
 
-      const cleanMime = cleanMimeType(finalMime, 'application/octet-stream').slice(0, 120)
       const sha256 = uploaded.sha256.toLowerCase()
-      const attachment: AmailAttachment = {
+      const attachment: AmailBlobAttachment = {
         id: makeAmailId('att'),
         kind,
         url: validatedHttpsUrl,
@@ -846,9 +849,9 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
   )
 
   const downloadAttachment = useCallback(
-    async (attachment: AmailAttachment): Promise<Blob> => {
+    async (attachment: AmailBlobAttachment): Promise<Blob> => {
       const sanitized = sanitizeAmailAttachments([attachment])?.[0]
-      if (!sanitized) {
+      if (!sanitized || sanitized.kind === 'torrent') {
         throw new Error('Malformed or unsafe Agmail attachment descriptor.')
       }
 
@@ -971,7 +974,13 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
       const sentAt = Math.floor(Date.now() / 1000)
       const rawSubject = input.subject.trim()
       const body = input.body.trim()
-      const cleanAttachments = sanitizeAmailAttachments(input.attachments)
+      let cleanAttachments
+      try {
+        cleanAttachments = outgoingAmailAttachments(input.attachments, myPk)
+      } catch (err) {
+        pushToastRef.current?.('error', 'Check Agmail attachments', err instanceof Error ? err.message : undefined)
+        return null
+      }
       if (!rawSubject && !body && !(cleanAttachments && cleanAttachments.length > 0)) {
         pushToastRef.current?.(
           'error',
@@ -1016,6 +1025,12 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
             maxHops: curSettings.maxHops,
           })
           sealedCapsules.push(capsule)
+        }
+
+        const swarmIds = cleanAttachments?.filter(a => a.kind === 'torrent').map(a => a.id) ?? []
+        if (swarmIds.length) {
+          if (!input.startMailShares) throw new Error('Cannot seed these files. Select them again on this device.')
+          await input.startMailShares(swarmIds, remoteRecipients.map(r => r.pubkey))
         }
 
         // Store outbound sealed capsules in relayVault so couriers can pick them up via anti-entropy
@@ -1206,7 +1221,7 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
       const nowSec = Math.floor(Date.now() / 1000)
       const ttlSec = draft.ttlSec ?? curSettings.defaultTtlSec
 
-      const cleanAttachments = sanitizeAmailAttachments(draft.attachments)
+      const cleanAttachments = outgoingAmailAttachments(draft.attachments, myPk)
 
       const entry: AmailMessage = {
         id,
@@ -1813,7 +1828,7 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
           continue
         }
         const local = storage.getMessage(rm.id)
-        const cleanRemoteAttachments = sanitizeAmailAttachments(rm.attachments)
+        const cleanRemoteAttachments = sanitizeAmailAttachments(rm.attachments, rm.fromPubkey)
         if (!local) {
           const sanitizedRemote: AmailMessage = { ...rm }
           if (cleanRemoteAttachments) {
@@ -1852,7 +1867,7 @@ export function useAmail(options: UseAmailOptions): AmailEngine {
           (remoteNewer ? rm.isBccRecipient : local.isBccRecipient) ??
           local.isBccRecipient ??
           rm.isBccRecipient
-        const cleanLocalAttachments = sanitizeAmailAttachments(local.attachments)
+        const cleanLocalAttachments = sanitizeAmailAttachments(local.attachments, local.fromPubkey)
         const mergedAttachments =
           (remoteNewer ? cleanRemoteAttachments : cleanLocalAttachments) ??
           cleanLocalAttachments ??

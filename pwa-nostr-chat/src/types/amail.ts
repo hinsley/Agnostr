@@ -2,19 +2,33 @@
    Agmail — E2EE Store-and-Forward Meshnet Mail Types
    ========================================================================== */
 
+import type { TorrentAttachment } from './torrent.ts'
 import type { VoiceMemoEncryption } from './protocol.ts'
 
 export type AmailBuiltinFolder = 'inbox' | 'starred' | 'sent' | 'drafts' | 'archive' | 'trash'
 export type AmailFolder = AmailBuiltinFolder | (string & {})
 export type AmailFolderSortMode = 'manual' | 'az' | 'za'
 
-export type AmailAttachmentKind = 'image' | 'voice' | 'file'
+export type AmailInlineKind = 'image' | 'voice'
+export type AmailAttachmentKind = AmailInlineKind | 'file' | 'torrent'
 
 export const MAX_AMAIL_ATTACHMENTS = 10
 
-export interface AmailAttachment {
+export type AmailAttachment = AmailBlobAttachment | AmailTorrentAttachment
+
+export interface AmailTorrentAttachment {
   id: string
-  kind: AmailAttachmentKind
+  kind: 'torrent'
+  name: string
+  mime: string
+  size: number
+  torrent: TorrentAttachment
+}
+
+export interface AmailBlobAttachment {
+  id: string
+  /** Old messages may reference files uploaded to Blossom. New uploads must be inline media. */
+  kind: AmailInlineKind | 'file'
   url: string
   sha256: string
   mime: string
@@ -216,6 +230,7 @@ export interface AmailSendInput {
   requestReadReceipt?: boolean
   ttlSec?: number
   draftId?: string
+  startMailShares?: (swarmIds: string[], recipientPubkeys: string[]) => Promise<void>
 }
 
 export interface AmailDraftInput {
@@ -263,15 +278,15 @@ export interface AmailEngine {
   uploadAttachment: (
     file: File | Blob,
     opts?: {
-      kind?: AmailAttachmentKind
+      kind?: AmailInlineKind
       name?: string
       width?: number
       height?: number
       durationSec?: number
       peaks?: number[]
     }
-  ) => Promise<AmailAttachment>
-  downloadAttachment: (attachment: AmailAttachment) => Promise<Blob>
+  ) => Promise<AmailBlobAttachment>
+  downloadAttachment: (attachment: AmailBlobAttachment) => Promise<Blob>
   sendMail: (input: AmailSendInput) => Promise<AmailMessage | null>
   saveDraft: (draft: AmailDraftInput) => Promise<AmailMessage>
   deleteDraft: (id: string) => Promise<void>

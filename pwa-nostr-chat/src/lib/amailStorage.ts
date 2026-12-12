@@ -61,7 +61,7 @@ function normalizeFolderSortMode(raw: unknown): AmailFolderSortMode {
 
 function sanitizeStoredMessage(msg: AmailMessage): AmailMessage {
   if (!('attachments' in msg) || msg.attachments === undefined) return msg
-  const clean = sanitizeAmailAttachments(msg.attachments)
+  const clean = sanitizeAmailAttachments(msg.attachments, msg.fromPubkey)
   if (clean && clean.length > 0) {
     return { ...msg, attachments: clean }
   }
