@@ -74,11 +74,27 @@ pub enum SignalPayload {
     #[serde(rename = "ping-hosts")]
     PingHosts { v: u8, ts: u64 },
     #[serde(rename = "cloud-offer", rename_all = "camelCase")]
-    CloudOffer { v: u8, session_id: String, sdp: String, ts: u64 },
+    CloudOffer {
+        v: u8,
+        session_id: String,
+        sdp: String,
+        ts: u64,
+    },
     #[serde(rename = "pickup-offer", rename_all = "camelCase")]
-    PickupOffer { v: u8, session_id: String, sdp: String, token: String, ts: u64 },
+    PickupOffer {
+        v: u8,
+        session_id: String,
+        sdp: String,
+        token: String,
+        ts: u64,
+    },
     #[serde(rename = "cloud-answer", rename_all = "camelCase")]
-    CloudAnswer { v: u8, session_id: String, sdp: String, ts: u64 },
+    CloudAnswer {
+        v: u8,
+        session_id: String,
+        sdp: String,
+        ts: u64,
+    },
     #[serde(rename = "connect-offer")]
     ConnectOffer {
         v: u8,

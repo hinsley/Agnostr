@@ -209,7 +209,11 @@ fn cloud_settings(current: &CloudConfig) -> Result<Option<CloudConfig>> {
             current.directory.as_deref().and_then(Path::to_str).unwrap_or(""),
         )? else { return Ok(None) };
         next.directory = (!folder.trim().is_empty()).then(|| PathBuf::from(folder.trim()));
-        if next.directory.as_ref().is_some_and(|path| !path.is_absolute() || !path.is_dir()) {
+        if next
+            .directory
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute() || !path.is_dir())
+        {
             dialogs::alert("The cloud folder must exist. Use its full path.")?;
             return Ok(None);
         }

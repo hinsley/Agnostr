@@ -1188,8 +1188,17 @@ async fn main() -> Result<()> {
                     println!("  Host npub:   {}", cfg.host_npub()?);
                     println!("  Owner npub:  {}", cfg.owner_npub()?);
                     println!("  Relays:      {}", cfg.relays.join(", "));
-                    println!("  Cloud limit: {} bytes (0 disables hosting)", cfg.cloud.quota_bytes);
-                    println!("  Cloud path:  {}", cfg.cloud.directory(&cfg_path).join(&cfg.owner_pubkey).display());
+                    println!(
+                        "  Cloud limit: {} bytes (0 disables hosting)",
+                        cfg.cloud.quota_bytes
+                    );
+                    println!(
+                        "  Cloud path:  {}",
+                        cfg.cloud
+                            .directory(&cfg_path)
+                            .join(&cfg.owner_pubkey)
+                            .display()
+                    );
                     let displays = list_display_infos();
                     println!("  Displays:    {}", displays.len());
                     for d in displays {
