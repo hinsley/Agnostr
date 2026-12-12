@@ -6,6 +6,7 @@ export const TORRENT_REVOCATIONS_STORAGE_KEY = 'agnostr:v3:torrent_revocations'
 
 const LEGACY_REVOCATIONS_STORAGE_KEY = 'agnostr:v2:torrent_revocations'
 const TORRENT_DB_PREFIX = 'agnostr-torrent-vault-'
+const GUEST_PREFIX = TORRENT_DB_PREFIX + 'guest-locked-'
 const TORRENT_DB_REGISTRY_KEY = 'agnostr:v2:torrent_db_registry'
 const TORRENT_DB_VERSION = 2
 const STORE_SHARES = 'shares_v2'
@@ -20,8 +21,9 @@ const HEX_32_RE = /^[0-9a-f]{32}$/i
 export interface StoredTorrentShare extends TorrentShareRecord {
   /** Kept in the sender's local vault. Omitted until the draft is sent. */
   mailRecipients?: string[]
-  /** Verified per-piece plaintext SHA-256 hex digests matching `piecesRoot` */
+  /** Small shares retain the piece digests for older peers. Large shares retain only the root. */
   pieceHashes: string[]
+  fileHashes?: string[]
 }
 
 interface StoredPieceEntry {
@@ -94,7 +96,7 @@ export function getProfileTorrentDbName(masterPubkey: string): string {
   return `${TORRENT_DB_PREFIX}${prefix}`
 }
 
-function deleteIndexedDbByName(dbName: string): Promise<void> {
+function deleteIndexedDbByName(dbName: string, temporary = false): Promise<void> {
   return new Promise<void>((resolve) => {
     if (typeof indexedDB === 'undefined' || !dbName) {
       resolve()
@@ -104,7 +106,7 @@ function deleteIndexedDbByName(dbName: string): Promise<void> {
     const finish = () => {
       if (settled) return
       settled = true
-      unregisterTorrentDbName(dbName)
+      if (!temporary) unregisterTorrentDbName(dbName)
       resolve()
     }
     const fallbackTimer = globalThis.setTimeout(finish, 2500)
@@ -222,37 +224,63 @@ function makePieceKey(swarmId: string, pieceIndex: number): string {
   return `${swarmId.toLowerCase()}:${pieceIndex}`
 }
 
-function toCopiedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength)
-  copy.set(bytes)
-  return copy.buffer
-}
+// Keep a small fallback for restricted environments. A failed disk write never switches an active vault to RAM.
+const MEMORY_PIECE_LIMIT = 16 * 1024 * 1024
 
-function isQuotaError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false
-  const name = (err as { name?: unknown }).name
-  return name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED'
-}
-
-/**
- * Profile-scoped persistent IndexedDB vault for E2EE torrent metadata and encrypted pieces.
- * Stores shares with ZERO TTL / ZERO automatic expiry until explicitly closed or deleted.
- * Automatically falls back to an in-memory map if IndexedDB is unavailable or hits storage quota.
- */
 export class TorrentVaultStore {
   private readonly dbName: string
+  private readonly temporary?: { name: string; release?: () => void }
+  private disposed = false
   private dbPromise: Promise<IDBDatabase | null> | null = null
   private dbInstance: IDBDatabase | null = null
   private useMemoryFallback = false
   private readonly memShares = new Map<string, StoredTorrentShare>()
+  private memoryBytes = 0
   private readonly memPieces = new Map<string, Uint8Array>()
 
   private readonly getCloudKey?: () => Promise<CryptoKey>
   private readonly writing = new Map<string, Promise<boolean>>()
 
-  constructor(masterPubkey: string, getCloudKey?: () => Promise<CryptoKey>) {
+  constructor(masterPubkey: string, getCloudKey?: () => Promise<CryptoKey>, temporary?: { name: string; release?: () => void }) {
     this.getCloudKey = getCloudKey
-    this.dbName = getProfileTorrentDbName(masterPubkey)
+    this.temporary = temporary
+    this.dbName = temporary?.name ?? getProfileTorrentDbName(masterPubkey)
+  }
+
+  static async createTemporary() {
+    const id = crypto.randomUUID()
+    if (typeof navigator !== 'undefined' && navigator.locks && typeof indexedDB !== 'undefined' && indexedDB.databases) {
+      const name = GUEST_PREFIX + id
+      // Hold the lock before opening the database. A crashed tab releases its lock automatically.
+      const release = await new Promise<(() => void) | null>(resolve => {
+        void navigator.locks.request(name, () => new Promise<void>(unlock => resolve(unlock))).catch(() => resolve(null))
+      })
+      if (release) {
+        try {
+          for (const db of await indexedDB.databases()) {
+            const other = db.name
+            if (!other?.startsWith(GUEST_PREFIX) || other === name) continue
+            await navigator.locks.request(other, { ifAvailable: true }, async lock => {
+              if (lock) await deleteIndexedDbByName(other, true)
+            })
+          }
+        } catch {
+          // A browser can allow transfers while denying database enumeration.
+        }
+        return new TorrentVaultStore('', undefined, { name, release })
+      }
+    }
+    return new TorrentVaultStore('', undefined, { name: TORRENT_DB_PREFIX + 'guest-' + id })
+  }
+
+  async discardTemporary() {
+    if (!this.temporary || this.disposed) return
+    this.disposed = true
+    this.close()
+    this.memPieces.clear()
+    this.memoryBytes = 0
+    await deleteIndexedDbByName(this.dbName, true)
+    this.temporary.release?.()
   }
 
   getDbName(): string {
@@ -260,6 +288,7 @@ export class TorrentVaultStore {
   }
 
   private open(): Promise<IDBDatabase | null> {
+    if (this.disposed) return Promise.resolve(null)
     if (this.useMemoryFallback || typeof indexedDB === 'undefined') {
       this.useMemoryFallback = true
       return Promise.resolve(null)
@@ -267,7 +296,7 @@ export class TorrentVaultStore {
     if (this.dbInstance) return Promise.resolve(this.dbInstance)
     if (this.dbPromise) return this.dbPromise
 
-    registerTorrentDbName(this.dbName)
+    if (!this.temporary) registerTorrentDbName(this.dbName)
     this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const req = indexedDB.open(this.dbName, TORRENT_DB_VERSION)
@@ -316,35 +345,23 @@ export class TorrentVaultStore {
               if (hasLegacyPieces) {
                 const oldPiecesStore = upgradeTx.objectStore(LEGACY_STORE_PIECES)
                 const newPiecesStore = upgradeTx.objectStore(STORE_PIECES)
-                const piecesReq = oldPiecesStore.getAll()
+                const piecesReq = oldPiecesStore.openCursor()
                 piecesReq.onsuccess = () => {
-                  const oldPieces = Array.isArray(piecesReq.result)
-                    ? (piecesReq.result as Array<{
-                        infoHash?: string
-                        pieceIndex?: number
-                        data?: ArrayBuffer
-                      }>)
-                    : []
-                  for (const piece of oldPieces) {
-                    if (
-                      !piece ||
-                      typeof piece.infoHash !== 'string' ||
-                      typeof piece.pieceIndex !== 'number' ||
-                      !Number.isInteger(piece.pieceIndex) ||
-                      piece.pieceIndex < 0 ||
-                      !(piece.data instanceof ArrayBuffer)
-                    ) {
-                      continue
+                  const cursor = piecesReq.result
+                  if (cursor) {
+                    const piece = cursor.value
+                    const id = typeof piece?.infoHash === 'string'
+                      ? infoHashToSwarmId.get(piece.infoHash.trim().toLowerCase()) : undefined
+                    if (id && Number.isInteger(piece.pieceIndex) && piece.pieceIndex >= 0 && piece.data instanceof ArrayBuffer) {
+                      newPiecesStore.put({
+                        key: makePieceKey(id, piece.pieceIndex),
+                        swarmId: id,
+                        pieceIndex: piece.pieceIndex,
+                        data: piece.data,
+                      } satisfies StoredPieceEntry)
                     }
-                    const targetSwarm = infoHashToSwarmId.get(piece.infoHash.trim().toLowerCase())
-                    if (!targetSwarm) continue
-                    const migratedPiece: StoredPieceEntry = {
-                      key: makePieceKey(targetSwarm, piece.pieceIndex),
-                      swarmId: targetSwarm,
-                      pieceIndex: piece.pieceIndex,
-                      data: piece.data,
-                    }
-                    newPiecesStore.put(migratedPiece)
+                    cursor.continue()
+                    return
                   }
                   if (db.objectStoreNames.contains(LEGACY_STORE_PIECES)) {
                     db.deleteObjectStore(LEGACY_STORE_PIECES)
@@ -363,6 +380,7 @@ export class TorrentVaultStore {
         }
         req.onsuccess = () => {
           const db = req.result
+          if (this.disposed) { db.close(); resolve(null); return }
           this.dbInstance = db
           db.onversionchange = () => {
             db.close()
@@ -428,20 +446,8 @@ export class TorrentVaultStore {
         const tx = db.transaction(STORE_SHARES, 'readwrite')
         tx.objectStore(STORE_SHARES).put(sealed ?? normalized)
         tx.oncomplete = () => resolve(true)
-        tx.onerror = () => {
-          if (isQuotaError(tx.error)) {
-            this.useMemoryFallback = true
-          }
-          resolve(false)
-        }
-        tx.onabort = () => {
-          if (isQuotaError(tx.error)) {
-            this.useMemoryFallback = true
-          }
-          resolve(false)
-        }
-      } catch (err) {
-        if (isQuotaError(err)) this.useMemoryFallback = true
+        tx.onerror = tx.onabort = () => resolve(false)
+      } catch {
         resolve(false)
       }
     })
@@ -522,36 +528,26 @@ export class TorrentVaultStore {
     const key = makePieceKey(cleanSwarm, pieceIndex)
     const db = await this.open()
     if (!db) {
+      if (this.disposed) return false
+      const next = this.memoryBytes + data.length - (this.memPieces.get(key)?.length ?? 0)
+      if (next > MEMORY_PIECE_LIMIT) return false
       this.memPieces.set(key, new Uint8Array(data))
+      this.memoryBytes = next
       return true
     }
     const entry: StoredPieceEntry = {
       key,
       swarmId: cleanSwarm,
       pieceIndex,
-      data: toCopiedArrayBuffer(data),
+      data: data.buffer instanceof ArrayBuffer && data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer,
     }
     return await new Promise<boolean>((resolve) => {
       try {
         const tx = db.transaction(STORE_PIECES, 'readwrite')
         tx.objectStore(STORE_PIECES).put(entry)
         tx.oncomplete = () => resolve(true)
-        tx.onerror = () => {
-          if (isQuotaError(tx.error)) {
-            this.memPieces.set(key, new Uint8Array(data))
-          }
-          resolve(false)
-        }
-        tx.onabort = () => {
-          if (isQuotaError(tx.error)) {
-            this.memPieces.set(key, new Uint8Array(data))
-          }
-          resolve(false)
-        }
-      } catch (err) {
-        if (isQuotaError(err)) {
-          this.memPieces.set(key, new Uint8Array(data))
-        }
+        tx.onerror = tx.onabort = () => resolve(false)
+      } catch {
         resolve(false)
       }
     })
@@ -624,21 +620,45 @@ export class TorrentVaultStore {
     })
   }
 
-  async hasAllPieces(swarmId: string, pieceCount: number): Promise<boolean> {
-    if (!Number.isInteger(pieceCount) || pieceCount < 1) return false
-    const indices = await this.listPieceIndices(swarmId)
-    if (indices.length < pieceCount) return false
-    for (let i = 0; i < pieceCount; i += 1) {
-      if (indices[i] !== i) return false
+  // The existing string keys sort lexicographically. Check numeric batches without reading ciphertext.
+  async contiguousPieces(swarmId: string, pieceCount: number, check?: () => void): Promise<number> {
+    const db = await this.open()
+    let first = 0
+    if (!db) {
+      while (first < pieceCount && this.memPieces.has(makePieceKey(swarmId, first))) first++
+      return first
     }
-    return true
+    while (first < pieceCount) {
+      check?.()
+      const end = Math.min(pieceCount, first + 128)
+      const missing = await new Promise<number>((resolve, reject) => {
+        const tx = db.transaction(STORE_PIECES, 'readonly')
+        const store = tx.objectStore(STORE_PIECES)
+        let gap = end
+        for (let i = first; i < end; i++) {
+          const request = store.getKey(makePieceKey(swarmId, i))
+          request.onsuccess = () => { if (request.result === undefined && i < gap) gap = i }
+        }
+        tx.oncomplete = () => resolve(gap)
+        tx.onabort = () => reject(tx.error)
+      })
+      if (missing < end) return missing
+      first = end
+    }
+    return first
+  }
+
+  async hasAllPieces(swarmId: string, pieceCount: number): Promise<boolean> {
+    return Number.isInteger(pieceCount) && pieceCount > 0 && await this.contiguousPieces(swarmId, pieceCount) === pieceCount
   }
 
   async deletePiecesForSwarm(swarmId: string): Promise<void> {
     const cleanSwarm = swarmId.trim().toLowerCase()
     const prefix = `${cleanSwarm}:`
-    for (const k of Array.from(this.memPieces.keys())) {
-      if (k.startsWith(prefix)) this.memPieces.delete(k)
+    for (const [k, bytes] of this.memPieces) {
+      if (!k.startsWith(prefix)) continue
+      this.memoryBytes -= bytes.length
+      this.memPieces.delete(k)
     }
     const db = await this.open()
     if (!db) return

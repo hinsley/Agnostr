@@ -1,3 +1,4 @@
+import { sha256 } from '@noble/hashes/sha256'
 import { mediaChunkSize as CHUNK } from './mediaRange.ts'
 import type { SigningKeyMaterial } from './identity.ts'
 import type { CloudHostClient } from '../types/aggregate.ts'
@@ -86,8 +87,6 @@ const sortKey = (entry: CloudEntry) => directory(entry.parent) + normalize(entry
 const byId = (entry: CloudEntry) => entry.id
 const relocated = (entry: CloudEntry) => !!(entry.parent || entry.originalName) && entry.kind !== 'folder'
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
-// Only the encrypted index contains the hash of the ordered plaintext chunk digests.
-const fingerprint = (digests: string[]) => cloudDigest(enc.encode(digests.join('')))
 const PAGE = 96
 const PARTS = 256
 const invalid = () => new Error('Cloud data failed verification. Check the private key and storage device.')
@@ -406,7 +405,7 @@ export class PersonalVault {
       throw new Error('Insufficient space for this file and its encrypted index. Choose another device.')
     }
     const id = source?.id ?? hex(random(16))
-    const digests: string[] = []
+    const digests = sha256.create()
     const staged: string[] = []
     const session = hex(random(16))
     const journal = this.store.journal
@@ -419,7 +418,7 @@ export class PersonalVault {
     try {
       for await (const bytes of chunks) {
         checkAbort(signal)
-        digests.push(await cloudDigest(bytes))
+        digests.update(enc.encode(await cloudDigest(bytes)))
         parts.push(await this.write(`chunk/${id}/${n++}`, bytes, staged, session))
         if (parts.length === PARTS) {
           pages.push(await writeJson(`parts/${id}/${pages.length}`, parts))
@@ -435,7 +434,7 @@ export class PersonalVault {
         ...(folder ? { parent: folder.id } : {}),
         ...(source?.mime || mime ? { mime: source?.mime || mime?.slice(0, 128) } : {}),
         ...(source?.originalName ? { originalName: source.originalName } : {}),
-        createdAt: source?.createdAt ?? Date.now(), manifest, fingerprint: await fingerprint(digests) }
+        createdAt: source?.createdAt ?? Date.now(), manifest, fingerprint: hex(digests.digest()) }
       if (source) {
         if (source.fingerprint !== entry.fingerprint) throw invalid()
         await this.verify(entry, n => progress?.(size + n, size * 2), signal)
@@ -486,17 +485,17 @@ export class PersonalVault {
   async *download(entry: CloudEntry, progress?: Progress, signal?: AbortSignal) {
     let n = 0
     let read = 0
-    const digests: string[] = []
+    const digests = sha256.create()
     for await (const part of this.parts(entry)) {
       checkAbort(signal)
       const bytes = await this.read(`chunk/${entry.id}/${n++}`, part)
       if (bytes.length !== Math.min(CHUNK, entry.size - read)) throw invalid()
-      digests.push(await cloudDigest(bytes))
+      digests.update(enc.encode(await cloudDigest(bytes)))
       read += bytes.length
       progress?.(read, entry.size)
       yield bytes
     }
-    if (read !== entry.size || await fingerprint(digests) !== entry.fingerprint) throw invalid()
+    if (read !== entry.size || hex(digests.digest()) !== entry.fingerprint) throw invalid()
   }
 
   async remove(entry: CloudEntry) {

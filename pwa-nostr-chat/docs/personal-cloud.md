@@ -95,7 +95,7 @@ go to the destination library’s top level and can be organized separately.
 
 Choose **Share** on a file in any reachable library, or **Share from
 device** (**Send** on phones) to pick a file without adding it to
-the library. Select one non-empty file of up to 512 MiB. Chat backups
+the library. Select one non-empty file. Chat backups
 are excluded from the sharing controls.
 
 - **Agnostr DM** sends the torrent metadata in an encrypted direct
@@ -121,7 +121,7 @@ metadata is encrypted with the profile key in the browser.
 A link opens a standalone receiver. The recipient chooses **Receive
 file** before any relay or peer connection begins. It uses a temporary
 signing key, stores no Agnostr profile and does not reseed. It verifies
-the file length, piece hashes and full SHA-256 before offering **Save
+the file length, Merkle root and full SHA-256 before offering **Save
 file** and supported previews. Direct WebRTC connections can reveal IP
 addresses to peers and may fail on restrictive networks. Relays see
 signaling metadata and signed availability changes, never the file bytes.
@@ -130,6 +130,31 @@ Open **File Shares** (**Shares** on phones) to copy an active link again, close 
 reopen a share or remove its local seed. If host removal is pending,
 retry with the host online. Closing a link cannot recall downloaded files.
 Deleting the original library entry does not close the separate share.
+
+### Large transfers
+
+- Keep the source available during preparation. The sender reads it once
+  to calculate the checksums and again to encrypt and store the pieces.
+  A file on a remote host travels to the sending browser twice. If the
+  contents change between passes, preparation stops.
+- Allow room in browser storage for an encrypted copy on each end, plus
+  the recipient’s destination file. The sender’s copy survives a reload.
+  A guest’s encrypted pieces are temporary and are discarded on cancellation
+  or when leaving the page. A browser quota can be smaller than free disk
+  space. A failed storage write stops the transfer.
+- Files over 16 MiB save through a writable file picker or a download
+  streamed by the service worker. Keep the page open through the save.
+  If neither method is available, use a browser with streaming downloads.
+  Preview limits apply independently.
+- For large transfers the sender and receiver compute the Merkle root
+  incrementally. The receiver authenticates each encrypted piece and
+  verifies the entire file before allowing saves or reseeding. For a
+  large bundle, local per-file checksums allow each save to read only
+  the pieces containing that file.
+- Use current clients on both ends. Each piece has a 32-bit index in its
+  encryption nonce. At 2 MiB per piece the format can address 2³² pieces,
+  with a maximum safe byte count of 2⁵³ − 1. Device storage, browser quotas
+  and filesystem limits usually apply much sooner.
 
 ## Privacy and indexing
 
@@ -171,9 +196,9 @@ authority. Verify independent copies before relying on them.
   An interruption during the final index update or cleanup can leave
   unreferenced encrypted objects. The app preserves data when it cannot
   establish which version committed.
-- Streaming downloads use a writable file picker when available. Other
-  browsers limit in-memory downloads to 128 MiB. Chat snapshots have the
-  same limit. Copying files between locations processes one chunk at a time.
+- Regular files use the same streaming save options as large transfers.
+  Chat snapshots have a 128 MiB restore limit. Copying files between
+  locations processes one chunk at a time.
 
 ## Agmail pickup
 

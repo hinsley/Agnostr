@@ -50,7 +50,7 @@ export async function uploadMailPickup(
   { check, progress, commit }: Options & { commit?: () => Promise<void> } = {},
 ) {
   const total = mailPickupSize(shares)
-  const uploaded: string[] = []
+  let attempted = 0
   let bytes = 0
   check?.()
   const { availableBytes } = await cloud.stat(host)
@@ -69,7 +69,7 @@ export async function uploadMailPickup(
           offset += piece.length
         }
         check?.()
-        uploaded.push(id)
+        attempted++
         if (await cloud.putShared(host, token, batch) !== id) throw new Error('Unexpected Personal Cloud object ID.')
         check?.()
         bytes += size
@@ -79,11 +79,15 @@ export async function uploadMailPickup(
     await commit?.()
   } catch (error) {
     // Include the last request in case the host stored the batch before the connection failed.
-    for (const id of uploaded) {
-      try {
-        await cloud.remove(host, id)
-      } catch {
-        throw new MailPickupCleanupError('Upload failed. Retry Personal Cloud removal in File Shares when the host is online.')
+    for (const share of shares) {
+      for (const { id } of batches(host, share)) {
+        if (!attempted) break
+        attempted--
+        try {
+          await cloud.remove(host, id)
+        } catch {
+          throw new MailPickupCleanupError('Upload failed. Retry Personal Cloud removal in File Shares when the host is online.')
+        }
       }
     }
     throw error
@@ -94,18 +98,16 @@ export async function fetchMailPickup(
   cloud: Pick<CloudHostClient, 'pickup'>,
   host: string,
   share: Share,
-  store: Pick<TorrentVaultStore, 'putPiece' | 'listPieceIndices'>,
+  store: Pick<TorrentVaultStore, 'putPiece' | 'contiguousPieces'>,
   { check, progress }: Options = {},
 ) {
   const keyBytes = base64UrlDecode(share.encryption.keyB64)
   const noncePrefixBytes = base64UrlDecode(share.encryption.noncePrefixB64)
   if (!keyBytes || !noncePrefixBytes) throw new Error('Missing file key.')
-  const saved = new Set(await store.listPieceIndices(share.swarmId))
+  const saved = await store.contiguousPieces(share.swarmId, share.pieceCount, check)
   for (const { start, end, size, token } of batches(host, share)) {
     check?.()
-    let missing = start
-    while (missing < end && saved.has(missing)) missing++
-    if (missing === end) {
+    if (end <= saved) {
       progress?.(Math.min(end * share.pieceLength, share.size), share.size)
       continue
     }

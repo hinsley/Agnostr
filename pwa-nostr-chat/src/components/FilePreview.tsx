@@ -4,6 +4,7 @@ import { AudioLines, Database, Image, Play } from 'lucide-react'
 import type { CloudEntry, PersonalVault } from '../lib/cloudVault.ts'
 import { fileFormat, previewLimit, type FileType } from '../lib/previewFormat.ts'
 import { streamCloudMedia } from '../lib/streamCloudMedia.ts'
+import type { GuestDownload } from '../lib/receiveTorrent.ts'
 import type { OfficeSection } from '../lib/officePreview.ts'
 import './filePreview.css'
 
@@ -22,10 +23,10 @@ export function FileGlyph({ type }: { type: FileType }) {
   </span>
 }
 
-type Source = { vault: PersonalVault; file: CloudEntry; blob?: never } |
-  { vault?: never; file: { name: string; mime?: string; size: number }; blob: Blob }
+type Source = { vault: PersonalVault; file: CloudEntry; guest?: never } |
+  { vault?: never; file: { name: string; mime?: string; size: number }; guest: GuestDownload }
 
-export function FilePreview({ vault, file, blob }: Source) {
+export function FilePreview({ vault, file, guest }: Source) {
   const { type, mime } = fileFormat(file)
   const [url, setUrl] = useState('')
   const [document, setDocument] = useState<Blob>()
@@ -46,10 +47,11 @@ export function FilePreview({ vault, file, blob }: Source) {
         return
       }
       const limit = previewLimit(type)
-      if (!blob && file.size > limit * 1024 ** 2) throw new Error('Preview limit on this device is ' + limit + ' MiB. Save the original to open it.')
-      const data = blob ? blob.slice(0, blob.size, mime) : await readCloudBlob(vault, file, signal, (n, total) => setProgress(n / total))
+      if (!(guest && (type === 'audio' || type === 'video')) && file.size > limit * 1024 ** 2) throw new Error('Preview limit on this device is ' + limit + ' MiB. Save the original to open it.')
+      const data = guest ? await guest.preview(mime, signal) : await readCloudBlob(vault, file, signal, (n, total) => setProgress(n / total))
       signal.throwIfAborted()
-      if (type === 'pdf') setDocument(data)
+      if (typeof data === 'string') setUrl(data)
+      else if (type === 'pdf') setDocument(data)
       else if (type === 'text') {
         const value = await data.text()
         if (!signal.aborted) setText(value)
@@ -67,10 +69,10 @@ export function FilePreview({ vault, file, blob }: Source) {
       controller.abort()
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [blob, file, vault, fallback, type, mime])
+  }, [guest, file, vault, fallback, type, mime])
 
   const failed = () => {
-    if (url.startsWith('/') && !fallback) { setUrl(''); setFallback(true) }
+    if (vault && url.startsWith('/') && !fallback) { setUrl(''); setFallback(true) }
     else setError('This format or codec cannot be displayed here. Save the original to open it.')
   }
   if (error || type === 'other' || type === 'history' || !file.size) return <div className="ac-unavailable">

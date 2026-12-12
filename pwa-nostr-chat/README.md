@@ -92,10 +92,13 @@ and overlays keep their standard lunar coordinates. Run
 
 In a chat, choose **Attach → Share Files (P2P Torrent)**. Select several files
 in the picker or reopen it to add more. A share accepts up to eight non-empty
-files, totaling at most 512 MiB. The files travel in one torrent, without
+files. The files travel in one torrent, without
 creating an archive. After the transfer verifies, use **Save Files** to save
 the original files individually.
 
-Multi-file shares require an updated client on both sides. Single-file shares
-still use the existing wire format. Run `npm run test:torrent-files` to check
+Use an updated client on both sides for multi-file or large shares.
+The sender reads each file twice and stores encrypted pieces in browser
+storage. The recipient needs room for encrypted pieces and the saved file.
+See [large transfers and storage](docs/personal-cloud.md#large-transfers)
+for browser requirements. Run `npm run test:torrent-files` to check
 manifest integrity, compatibility, and byte-for-byte extraction.

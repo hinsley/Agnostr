@@ -21,7 +21,9 @@ before removing the old one.
 Open a file for a local preview. Use **Share** on a file or **Share from
 device** to send an encrypted torrent by DM or create a browser link.
 Anyone with the complete link can receive the file without an account.
-Keep the sender online or choose an Aggregate Host for pickup.
+Large transfers verify and save in pieces. Allow disk space for an
+encrypted copy on each end and for the recipient’s saved file. Keep the
+sender online or choose an Aggregate Host for pickup.
 [Storage, sharing, privacy and recovery details](pwa-nostr-chat/docs/personal-cloud.md).
 
 ## Message delivery and recovery

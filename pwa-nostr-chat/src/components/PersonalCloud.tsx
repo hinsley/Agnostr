@@ -7,7 +7,9 @@ import { useBackHandler } from '../hooks/useBackNavigation.ts'
 import { Breadcrumbs, CloudDialog, FileNavigation, FileRow, FolderPicker, NameForm, type Panel } from './CloudBrowser.tsx'
 import CloudShare from './CloudShare.tsx'
 import { FilePreview } from './FilePreview.tsx'
+import { SMALL_TORRENT_BYTES } from '../lib/torrentFile.ts'
 import { fileFormat, formatSize as size } from '../lib/previewFormat.ts'
+import { saveStream } from '../lib/streamSave.ts'
 import type { AgnostrEngine } from '../types/protocol.ts'
 import { PersonalVault, hostStore, type CloudEntry, type CloudOrder } from '../lib/cloudVault.ts'
 import { localCloudStore, uploadJournal } from '../lib/cloudLocal.ts'
@@ -36,7 +38,6 @@ function capacityLabel(location: CloudLocation, stat: Capacity | null | undefine
 }
 
 type Transfer = (signal: AbortSignal, progress: (n: number, total: number) => void) => Promise<string>
-type SavePicker = (options: { suggestedName: string }) => Promise<{ createWritable(): Promise<WritableStream<Uint8Array>> }>
 const pageSize = 24
 function listingSummary(page: Page, subset: boolean, offset: number) {
   if (subset && (offset || page.more)) return 'Items ' + (offset + 1) + '–' + (offset + page.entries.length)
@@ -46,7 +47,7 @@ function listingSummary(page: Page, subset: boolean, offset: number) {
 }
 
 async function readSmall(vault: PersonalVault, entry: CloudEntry, progress: (n: number, total: number) => void, signal: AbortSignal) {
-  if (entry.size > 128 * 1024 * 1024) throw new Error('Files over 128 MiB need a browser that supports streaming downloads.')
+  if (entry.size > 128 * 1024 * 1024) throw new Error('Chat backup exceeds the 128 MiB restore limit.')
   const parts: BlobPart[] = []
   for await (const part of vault.download(entry, progress, signal)) parts.push(part)
   signal.throwIfAborted()
@@ -54,18 +55,8 @@ async function readSmall(vault: PersonalVault, entry: CloudEntry, progress: (n: 
 }
 
 async function downloadFile(vault: PersonalVault, entry: CloudEntry, progress: (n: number, total: number) => void, signal: AbortSignal) {
-  const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker
-  if (picker) {
-    const handle = await picker.call(window, { suggestedName: entry.name })
-    const writer = (await handle.createWritable()).getWriter()
-    try {
-      for await (const part of vault.download(entry, progress, signal)) await writer.write(part)
-      signal.throwIfAborted()
-      await writer.close()
-    } catch (err) {
-      await writer.abort().catch(() => {})
-      throw err
-    }
+  if ('showSaveFilePicker' in window || entry.size > SMALL_TORRENT_BYTES) {
+    await saveStream(entry.name, entry.size, vault.download(entry, progress, signal), signal)
   } else {
     const url = URL.createObjectURL(await readSmall(vault, entry, progress, signal))
     const anchor = document.createElement('a')

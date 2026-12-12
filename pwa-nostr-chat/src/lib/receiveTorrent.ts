@@ -3,10 +3,13 @@ import { AGGREGATE_DEFAULT_RELAYS, AGGREGATE_SIGNAL_TAG, buildAggregateSignalTem
 import { fetchMailPickup } from './amailPickup.ts'
 import { CloudHostTransport } from './cloudHostTransport.ts'
 import { RelayPool } from './relayPool.ts'
-import { readVerifiedTorrentFile } from './torrentFile.ts'
+import { readVerifiedTorrentFile, SMALL_TORRENT_BYTES, verifiedTorrentChunks } from './torrentFile.ts'
+import { TorrentVaultStore } from './torrentStore.ts'
+import { downloadWorker, saveStream } from './streamSave.ts'
+import { streamMedia } from './streamCloudMedia.ts'
 import type { GuestTorrent } from './torrentLink.ts'
 import {
-  buildTorrentDirectSignalTemplate, getTorrentStatusDTag, KIND_TORRENT_SIGNAL, KIND_TORRENT_STATUS,
+  base64UrlDecode, decryptTorrentPiece, buildTorrentDirectSignalTemplate, getTorrentStatusDTag, KIND_TORRENT_SIGNAL, KIND_TORRENT_STATUS,
   parseTorrentDirectSignalEvent, parseTorrentStatusEvent, TORRENT_DIRECT_SIGNAL_TAG, TORRENT_SIGNALING_RELAYS,
 } from './torrentProtocol.ts'
 import { TorrentSwarmManager } from './torrentSwarm.ts'
@@ -14,34 +17,29 @@ import { buildIceServers } from './webrtcMesh.ts'
 
 export type GuestProgress = (stage: string, bytes: number) => void
 
-// Blobs let the browser manage large ciphertext pieces without writing keys to a profile database.
-function temporaryPieces() {
-  const pieces = new Map<number, Blob>()
-  return {
-    getShare: async () => null,
-    getPiece: async (_id: string, i: number) => {
-      const piece = pieces.get(i)
-      return piece ? new Uint8Array(await piece.arrayBuffer()) : null
-    },
-    putPiece: async (_id: string, i: number, data: Uint8Array) => {
-      pieces.set(i, new Blob([data.slice()]))
-      return true
-    },
-    listPieceIndices: async () => Array.from(pieces.keys()),
-    deletePiecesForSwarm: async () => pieces.clear(),
-  }
+export type GuestDownload = {
+  blob?: Blob
+  save: (signal: AbortSignal, progress: (bytes: number) => void) => Promise<void>
+  preview: (mime: string, signal: AbortSignal) => Promise<Blob | string>
+  dispose: () => void
 }
 
 export async function receiveTorrent(file: GuestTorrent, signal: AbortSignal, progress: GuestProgress) {
   signal.throwIfAborted()
   if (typeof RTCPeerConnection === 'undefined') throw new Error('Open the link in a browser with WebRTC support.')
+  const pieces = await TorrentVaultStore.createTemporary()
+  if (signal.aborted) {
+    await pieces.discardTemporary()
+    signal.throwIfAborted()
+  }
   const secretKey = generateSecretKey()
   const pubkey = getPublicKey(secretKey)
   const material = { mode: 'local' as const, secretKey, pubkey }
   const { senderPubkey, swarmId, pickupHost } = file
   const relays = [...TORRENT_SIGNALING_RELAYS]
   const pool = new RelayPool()
-  const pieces = temporaryPieces()
+  const dispose = () => { void pieces.discardTemporary() }
+  let keepPieces = false
   const controller = new AbortController()
   const abort = (error: unknown) => controller.abort(error)
   const cancel = () => abort(signal.reason)
@@ -140,18 +138,47 @@ export async function receiveTorrent(file: GuestTorrent, signal: AbortSignal, pr
     await swarm.startDownload(file, senderPubkey, relays)
     const pieceHashes = await done
     check()
-    progress('Decrypting verified file', file.size)
-    return readVerifiedTorrentFile({ ...file, pieceHashes }, 0, async i => {
-      check()
-      return pieces.getPiece(swarmId, i)
-    })
+    const share = { ...file, pieceHashes }
+    const get = (i: number) => pieces.getPiece(swarmId, i)
+    const blob = file.size <= SMALL_TORRENT_BYTES
+      ? await readVerifiedTorrentFile(share, 0, get, controller.signal) : undefined
+    check()
+    const download: GuestDownload = {
+      blob, dispose,
+      save: (signal, onProgress) => saveStream(file.fileName, file.size,
+        verifiedTorrentChunks(share, 0, get, signal), signal, onProgress),
+      preview: async (mime, signal) => {
+        if (blob) return blob.slice(0, blob.size, mime)
+        if (/^(video|audio)\//.test(mime)) {
+          await downloadWorker()
+          signal.throwIfAborted()
+          const keyBytes = base64UrlDecode(file.encryption.keyB64)!
+          const noncePrefixBytes = base64UrlDecode(file.encryption.noncePrefixB64)!
+          return streamMedia(file.size, mime, signal, file.pieceLength, async pieceIndex => {
+            const ciphertext = await get(pieceIndex)
+            if (!ciphertext) throw new Error('Missing file piece.')
+            const bytes = await decryptTorrentPiece({ keyBytes, noncePrefixBytes, infoHash: file.infoHash, pieceIndex, ciphertext })
+            if (!bytes) throw new Error('Invalid file piece.')
+            return bytes
+          })
+        }
+        if (file.size > 48 * 1024 ** 2) throw new Error('Save the file to open it.')
+        const parts: BlobPart[] = []
+        for await (const chunk of verifiedTorrentChunks(share, 0, get, signal)) parts.push(chunk.slice())
+        return new Blob(parts, { type: mime })
+      },
+    }
+    return download
   }
   signal.addEventListener('abort', cancel, { once: true })
   try {
     const stopped = new Promise<never>((_, reject) => {
       controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
     })
-    return await Promise.race([stopped, receive()])
+    const download = await Promise.race([stopped, receive()])
+    check()
+    keepPieces = !download.blob
+    return download
   } finally {
     signal.removeEventListener('abort', cancel)
     clearTimeout(closeTimer)
@@ -160,6 +187,6 @@ export async function receiveTorrent(file: GuestTorrent, signal: AbortSignal, pr
     host.closeAll()
     pool.dispose()
     secretKey.fill(0)
-    await pieces.deletePiecesForSwarm()
+    if (!keepPieces) dispose()
   }
 }

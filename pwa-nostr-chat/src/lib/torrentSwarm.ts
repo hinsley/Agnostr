@@ -7,6 +7,8 @@ import {
   base64UrlEncode,
   computeTorrentAuthProof,
   computeTorrentMerkleRoot,
+  inlineTorrentHashes,
+  torrentDigests,
   decryptTorrentPiece,
   MESH_CHUNK_BYTES,
   MESH_HASHES_PER_PAGE,
@@ -25,6 +27,8 @@ export const TORRENT_FRAME_HEADER_BYTES = 12
 const BUFFER_LOW_THRESHOLD = 64 * 1024
 const BUFFER_HIGH_WATERMARK = 256 * 1024
 const MAX_INFLIGHT_PER_PEER = 4
+const MAX_ACTIVE_PIECES = 6
+const DOWNLOAD_WINDOW = 24
 const MAX_SEEDER_PEERS_PER_TORRENT = 8
 const MAX_DOWNLOADER_PEERS_PER_TORRENT = 6
 const MAX_PENDING_ICE = 64
@@ -158,6 +162,33 @@ interface MeshInFlightChunk {
   sentAt: number
 }
 
+// Large downloads only request a bounded window above the first missing piece.
+class CompletedPieces {
+  prefix = 0
+  private readonly ahead = new Set<number>()
+
+  reset() { this.prefix = 0; this.ahead.clear() }
+  get size() { return this.prefix + this.ahead.size }
+  has(i: number) { return i < this.prefix || this.ahead.has(i) }
+
+  add(i: number) {
+    if (i < this.prefix) return
+    this.ahead.add(i)
+    while (this.ahead.delete(this.prefix)) this.prefix++
+  }
+
+  bytes(torrent: TorrentAttachment) {
+    const last = this.has(torrent.pieceCount - 1)
+    const tail = last ? torrent.pieceCount * torrent.pieceLength - torrent.size : 0
+    return this.size * torrent.pieceLength - tail
+  }
+
+  *indices() {
+    for (let i = 0; i < this.prefix; i++) yield i
+    yield* this.ahead
+  }
+}
+
 interface ActiveDownloadSession {
   torrent: TorrentAttachment
   senderPubkey: string
@@ -166,7 +197,8 @@ interface ActiveDownloadSession {
   noncePrefixBytes: Uint8Array
   transport: TorrentTransport
   pieceHashes: string[] | null
-  completedPieces: Set<number>
+  inlineHashes: boolean
+  completedPieces: CompletedPieces
   verifyingPieces: Set<number>
   inFlightGlobal: Map<number, string> // pieceIndex -> peerPubkey
   bytesTransferred: number
@@ -212,10 +244,10 @@ export interface TorrentSwarmCallbacks {
     patch: { activePeerCount?: number; bytesUploadedDelta?: number; completedDownloadsDelta?: number }
   ) => void
   onRemoteClosedBySender: (swarmId: string, closedAt: number) => void
-  onDownloadCompleted: (torrent: TorrentAttachment, pieceHashes: string[]) => Promise<void>
+  onDownloadCompleted: (torrent: TorrentAttachment, pieceHashes: string[], fileHashes?: string[]) => Promise<void>
 }
 
-type PieceStore = Pick<TorrentVaultStore, 'getPiece' | 'putPiece' | 'deletePiecesForSwarm' | 'listPieceIndices' | 'getShare'>
+type PieceStore = Pick<TorrentVaultStore, 'contiguousPieces' | 'getPiece' | 'putPiece' | 'deletePiecesForSwarm' | 'listPieceIndices' | 'getShare'>
 const senderOnly = (torrent: TorrentAttachment) => torrent.mailOnly || torrent.linkOnly
 
 export class TorrentSwarmManager {
@@ -223,6 +255,7 @@ export class TorrentSwarmManager {
   private readonly cb: TorrentSwarmCallbacks
   /** Active download sessions keyed strictly by unique 32-hex swarmId */
   private readonly downloads = new Map<string, ActiveDownloadSession>()
+  private readonly starting = new Map<string, symbol>()
   /** Active WebRTC links keyed strictly by `${role}:${swarmId}:${peerPubkey}` */
   private readonly links = new Map<string, TorrentPeerLink>()
   private readonly pendingCloseHandles = new Set<{
@@ -438,7 +471,7 @@ export class TorrentSwarmManager {
   private emitTransferState(
     session: ActiveDownloadSession,
     phase: TorrentTransferState['phase'],
-    opts?: { error?: string; completedAvailable?: boolean; isReSeeding?: boolean }
+    opts?: { error?: string; completedAvailable?: boolean; isReSeeding?: boolean; verified?: number }
   ): void {
     const now = Date.now()
     const cutoff = now - 5_000
@@ -465,7 +498,7 @@ export class TorrentSwarmManager {
       transport: session.transport,
       piecesCompleted: session.completedPieces.size,
       pieceCount: session.torrent.pieceCount,
-      bytesTransferred: Math.min(session.bytesTransferred, session.torrent.size),
+      bytesTransferred: opts?.verified ?? Math.min(session.bytesTransferred, session.torrent.size),
       totalBytes: session.torrent.size,
       speedBytesPerSec,
       connectedPeers,
@@ -516,63 +549,85 @@ export class TorrentSwarmManager {
       return
     }
 
-    // Resume or restart cleanly (strictly scoped to this unique swarmId)
+    // Replacing the token also stops an earlier scan for this download.
     if (this.downloads.has(swarmId)) {
       this.cancelDownload(swarmId, false)
     }
 
-    let existingIndices = (await this.store.listPieceIndices(swarmId)).filter(
-      (i) => i >= 0 && i < torrent.pieceCount
-    )
-    const existingShare = await this.store.getShare(swarmId)
-    const shareMetaMatches =
-      !existingShare ||
-      (existingShare.infoHash.toLowerCase() === infoHash &&
-        existingShare.encryption.keyB64 === torrent.encryption.keyB64 &&
-        existingShare.encryption.noncePrefixB64 === torrent.encryption.noncePrefixB64)
+    const inlineHashes = inlineTorrentHashes(torrent)
+    const token = Symbol()
+    this.starting.set(swarmId, token)
+    const current = () => !this.destroyed && this.starting.get(swarmId) === token
+    const check = () => { if (!current()) throw new DOMException('Download cancelled.', 'AbortError') }
+    const completedPieces = new CompletedPieces()
+    let existingShare: StoredTorrentShare | null
+    let shareMetaMatches: boolean
+    try {
+      if (inlineHashes) {
+        for (const i of await this.store.listPieceIndices(swarmId)) {
+          if (i >= 0 && i < torrent.pieceCount) completedPieces.add(i)
+        }
+      } else {
+        completedPieces.prefix = await this.store.contiguousPieces(swarmId, torrent.pieceCount, check)
+      }
+      check()
+      existingShare = await this.store.getShare(swarmId)
+      shareMetaMatches =
+        !existingShare ||
+        (existingShare.infoHash.toLowerCase() === infoHash &&
+          existingShare.encryption.keyB64 === torrent.encryption.keyB64 &&
+          existingShare.encryption.noncePrefixB64 === torrent.encryption.noncePrefixB64)
 
-    // Belt-and-suspenders key verification: ensure any cached pieces under swarmId actually decrypt with this torrent's key
-    if (existingIndices.length > 0) {
-      let sampleValid = shareMetaMatches
-      if (sampleValid) {
-        const sampleCipher = await this.store.getPiece(swarmId, existingIndices[0])
-        if (!sampleCipher) {
-          sampleValid = false
-        } else {
-          const samplePlain = await decryptTorrentPiece({
-            keyBytes,
-            noncePrefixBytes,
-            infoHash,
-            pieceIndex: existingIndices[0],
-            ciphertext: sampleCipher,
-          })
-          sampleValid = Boolean(
-            samplePlain &&
-              samplePlain.byteLength === this.expectedPlaintextPieceSize(torrent, existingIndices[0])
-          )
+      // Check the key against one cached piece before reusing the download.
+      if (completedPieces.size > 0) {
+        const first = completedPieces.indices().next().value as number
+        let sampleValid = shareMetaMatches
+        if (sampleValid) {
+          const sampleCipher = await this.store.getPiece(swarmId, first)
+          if (!sampleCipher) {
+            sampleValid = false
+          } else {
+            const samplePlain = await decryptTorrentPiece({
+              keyBytes,
+              noncePrefixBytes,
+              infoHash,
+              pieceIndex: first,
+              ciphertext: sampleCipher,
+            })
+            sampleValid = Boolean(
+              samplePlain &&
+                samplePlain.byteLength === this.expectedPlaintextPieceSize(torrent, first)
+            )
+          }
+        }
+        check()
+        if (!sampleValid) {
+          await this.store.deletePiecesForSwarm(swarmId)
+          completedPieces.reset()
         }
       }
-      if (!sampleValid) {
-        await this.store.deletePiecesForSwarm(swarmId)
-        existingIndices = []
-      }
+      check()
+    } catch {
+      if (!current()) return
+      this.cb.onTransferUpdate({
+        swarmId, infoHash, phase: 'error', piecesCompleted: 0, pieceCount: torrent.pieceCount,
+        bytesTransferred: 0, totalBytes: torrent.size, speedBytesPerSec: 0, connectedPeers: 0,
+        completedAvailable: false, isReSeeding: false, updatedAt: Date.now(),
+        error: 'Could not check the stored download. Check available storage and try again.',
+      })
+      return
+    } finally {
+      if (this.starting.get(swarmId) === token) this.starting.delete(swarmId)
     }
 
-    if (this.destroyed) return
-    const completedPieces = new Set<number>(existingIndices)
     const cachedHashes =
-      existingShare &&
+      inlineHashes && existingShare &&
       shareMetaMatches &&
       Array.isArray(existingShare.pieceHashes) &&
       existingShare.pieceHashes.length === torrent.pieceCount &&
       computeTorrentMerkleRoot(existingShare.pieceHashes) === torrent.piecesRoot
         ? existingShare.pieceHashes
         : null
-
-    let initialBytes = 0
-    for (const idx of completedPieces) {
-      initialBytes += this.expectedPlaintextPieceSize(torrent, idx)
-    }
 
     const startInMesh = this.isOfflineMeshOnly()
     const session: ActiveDownloadSession = {
@@ -582,17 +637,18 @@ export class TorrentSwarmManager {
       keyBytes,
       noncePrefixBytes,
       transport: startInMesh ? 'ble-mesh' : 'webrtc',
+      inlineHashes,
       pieceHashes: cachedHashes,
       completedPieces,
       verifyingPieces: new Set(),
       inFlightGlobal: new Map(),
-      bytesTransferred: Math.min(initialBytes, torrent.size),
+      bytesTransferred: completedPieces.bytes(torrent),
       speedSamples: [],
       discoveredPeers: new Set(),
       meshPeers: [],
       meshResponsivePeers: new Set(),
       meshPeerCursor: 0,
-      meshMetaHashes: cachedHashes ? [...cachedHashes] : new Array<string | undefined>(torrent.pieceCount),
+      meshMetaHashes: [],
       meshMetaInFlight: new Map(),
       meshPieceBuffers: new Map(),
       meshInFlightChunks: new Map(),
@@ -706,6 +762,7 @@ export class TorrentSwarmManager {
 
   cancelDownload(swarmId: string, emitIdle = true): void {
     const clean = swarmId.trim().toLowerCase()
+    this.starting.delete(clean)
     const session = this.downloads.get(clean)
     if (session) {
       session.aborted = true
@@ -1379,7 +1436,7 @@ export class TorrentSwarmManager {
         this.sendControl(dc, {
           t: 'bitfield',
           infoHash,
-          indices: Array.from(source.session.completedPieces),
+          indices: Array.from(source.session.completedPieces.indices()),
         })
       }
     }
@@ -1470,7 +1527,7 @@ export class TorrentSwarmManager {
         let offset = 0
         while (offset < totalLen) {
           if (link.closed || !link.dc || link.dc.readyState !== 'open') return
-          if (link.dc.bufferedAmount > BUFFER_HIGH_WATERMARK) {
+          while (link.dc.bufferedAmount > BUFFER_HIGH_WATERMARK) {
             await this.waitForBufferedAmountLow(link.dc)
             if (link.closed || !link.dc || link.dc.readyState !== 'open') return
           }
@@ -1478,9 +1535,9 @@ export class TorrentSwarmManager {
           const slice = encryptedPiece.subarray(offset, end)
           const frame = encodeTorrentPieceChunkFrame(pieceIndex, offset, totalLen, slice)
           link.dc.send(frame)
-          this.cb.onShareStatsUpdate(link.swarmId, { bytesUploadedDelta: slice.byteLength })
           offset = end
         }
+        this.cb.onShareStatsUpdate(link.swarmId, { bytesUploadedDelta: totalLen })
       }
     } catch {
       this.closeLink(link)
@@ -1539,7 +1596,7 @@ export class TorrentSwarmManager {
         piecesHave: session.completedPieces.size,
         pieceCount: session.torrent.pieceCount,
       })
-      if (!session.pieceHashes) {
+      if (session.inlineHashes && !session.pieceHashes) {
         this.sendControl(dc, { t: 'meta-req', infoHash: session.torrent.infoHash })
       }
       this.emitTransferState(session, 'downloading')
@@ -1593,6 +1650,7 @@ export class TorrentSwarmManager {
     }
 
     if (msg.t === 'meta-res') {
+      if (!session.inlineHashes || session.pieceHashes) return
       if (
         Array.isArray(msg.pieceHashes) &&
         msg.pieceHashes.length === session.torrent.pieceCount
@@ -1616,7 +1674,7 @@ export class TorrentSwarmManager {
     if (msg.t === 'bitfield') {
       if (msg.all) {
         link.remoteHasAll = true
-      } else if (Array.isArray(msg.indices)) {
+      } else if (session.inlineHashes && Array.isArray(msg.indices)) {
         for (const i of msg.indices) {
           if (Number.isInteger(i) && i >= 0 && i < session.torrent.pieceCount) {
             link.remotePieces.add(i)
@@ -1627,7 +1685,7 @@ export class TorrentSwarmManager {
       return
     }
 
-    if (msg.t === 'have') {
+    if (msg.t === 'have' && session.inlineHashes) {
       if (
         Number.isInteger(msg.index) &&
         msg.index >= 0 &&
@@ -1647,11 +1705,12 @@ export class TorrentSwarmManager {
     const frame = decodeTorrentPieceChunkFrame(rawFrame)
     if (!frame) return
     const { pieceIndex, byteOffset, totalPieceByteLength, payload } = frame
-    if (pieceIndex >= session.torrent.pieceCount) return
+    if (pieceIndex >= session.torrent.pieceCount || !link.inFlightRequests.has(pieceIndex)) return
     if (session.completedPieces.has(pieceIndex) || session.verifyingPieces.has(pieceIndex)) return
 
-    const maxEncryptedSize = session.torrent.pieceLength + 32
-    if (totalPieceByteLength > maxEncryptedSize) {
+    if (totalPieceByteLength !== this.expectedEncryptedPieceSize(session.torrent, pieceIndex) ||
+        byteOffset % TORRENT_SUBCHUNK_BYTES !== 0 ||
+        payload.length !== Math.min(TORRENT_SUBCHUNK_BYTES, totalPieceByteLength - byteOffset)) {
       this.closeLink(link)
       return
     }
@@ -1676,7 +1735,7 @@ export class TorrentSwarmManager {
 
     if (assembly.receivedBytes < assembly.totalLength) return
 
-    // Full encrypted piece assembled — verify AES-256-GCM tag + AAD + Merkle piece hash!
+    // Authenticate the piece before writing any ciphertext to disk.
     link.pieceBuffers.delete(pieceIndex)
     link.inFlightRequests.delete(pieceIndex)
     if (session.inFlightGlobal.get(pieceIndex) === link.peerPubkey) {
@@ -1736,14 +1795,16 @@ export class TorrentSwarmManager {
       session.verifyingPieces.delete(pieceIndex)
     }
 
-    // Notify ALL connected peers (downloaders & seeder upload channels) that we now have this piece
-    for (const peerLink of this.getLinksForTorrent(session.torrent.swarmId)) {
-      if (peerLink.dc?.readyState === 'open') {
-        this.sendControl(peerLink.dc, {
-          t: 'have',
-          infoHash: session.torrent.infoHash,
-          index: pieceIndex,
-        })
+    // Only advertise partial pieces when their hashes were checked against the signed root.
+    if (session.pieceHashes) {
+      for (const peerLink of this.getLinksForTorrent(session.torrent.swarmId)) {
+        if (peerLink.dc?.readyState === 'open') {
+          this.sendControl(peerLink.dc, {
+            t: 'have',
+            infoHash: session.torrent.infoHash,
+            index: pieceIndex,
+          })
+        }
       }
     }
 
@@ -1764,7 +1825,7 @@ export class TorrentSwarmManager {
     if (downloaderLinks.length === 0) return
 
     // Request piece hashes first if we don't have them yet
-    if (!session.pieceHashes) {
+    if (session.inlineHashes && !session.pieceHashes) {
       for (const link of downloaderLinks) {
         if (link.dc) {
           this.sendControl(link.dc, { t: 'meta-req', infoHash: session.torrent.infoHash })
@@ -1775,7 +1836,8 @@ export class TorrentSwarmManager {
 
     for (const link of downloaderLinks) {
       if (!link.dc || link.dc.readyState !== 'open') continue
-      while (link.inFlightRequests.size < MAX_INFLIGHT_PER_PEER) {
+      while (link.inFlightRequests.size < MAX_INFLIGHT_PER_PEER &&
+             session.inFlightGlobal.size + session.verifyingPieces.size < MAX_ACTIVE_PIECES) {
         const nextIdx = this.pickNextPieceForLink(session, link)
         if (nextIdx === null) break
         link.inFlightRequests.add(nextIdx)
@@ -1793,7 +1855,9 @@ export class TorrentSwarmManager {
     session: ActiveDownloadSession,
     link: TorrentPeerLink
   ): number | null {
-    for (let i = 0; i < session.torrent.pieceCount; i += 1) {
+    const start = session.completedPieces.prefix
+    const end = session.inlineHashes ? session.torrent.pieceCount : Math.min(start + DOWNLOAD_WINDOW, session.torrent.pieceCount)
+    for (let i = start; i < end; i += 1) {
       if (session.completedPieces.has(i) || session.verifyingPieces.has(i)) continue
       if (session.inFlightGlobal.has(i)) continue
       if (link.remoteHasAll || link.remotePieces.has(i)) {
@@ -1947,7 +2011,7 @@ export class TorrentSwarmManager {
     const now = Date.now()
 
     // Phase 1: Paginate Merkle-verified piece hashes (20 hashes per frame, < 4096 B)
-    if (!session.pieceHashes) {
+    if (session.inlineHashes && !session.pieceHashes) {
       for (const [offset, meta] of Array.from(session.meshMetaInFlight.entries())) {
         if (now - meta.sentAt >= MESH_RETRY_TIMEOUT_MS) {
           session.meshMetaInFlight.delete(offset)
@@ -2064,7 +2128,9 @@ export class TorrentSwarmManager {
   private pickNextMeshChunk(
     session: ActiveDownloadSession
   ): { pieceIndex: number; chunkIndex: number } | null {
-    for (let pieceIndex = 0; pieceIndex < session.torrent.pieceCount; pieceIndex += 1) {
+    const start = session.completedPieces.prefix
+    const end = Math.min(start + MAX_ACTIVE_PIECES, session.torrent.pieceCount)
+    for (let pieceIndex = start; pieceIndex < end; pieceIndex += 1) {
       if (session.completedPieces.has(pieceIndex) || session.verifyingPieces.has(pieceIndex)) {
         continue
       }
@@ -2081,10 +2147,7 @@ export class TorrentSwarmManager {
   }
 
   private recomputeMeshBytesTransferred(session: ActiveDownloadSession): number {
-    let total = 0
-    for (const idx of session.completedPieces) {
-      total += this.expectedPlaintextPieceSize(session.torrent, idx)
-    }
+    let total = session.completedPieces.bytes(session.torrent)
     for (const [pieceIndex, assembly] of session.meshPieceBuffers.entries()) {
       if (session.completedPieces.has(pieceIndex)) continue
       const plainLen = this.expectedPlaintextPieceSize(session.torrent, pieceIndex)
@@ -2154,7 +2217,7 @@ export class TorrentSwarmManager {
     const infoHash = payload.infoHash.toLowerCase()
     const swarmId = payload.swarmId.toLowerCase()
     const session = this.downloads.get(swarmId)
-    if (!session || session.aborted || session.verifying || session.pieceHashes) return
+    if (!session || session.aborted || session.verifying || !session.inlineHashes || session.pieceHashes) return
     if (session.torrent.infoHash.toLowerCase() !== infoHash) return
     if (!this.canConnectToPeerForDownload(session, peerPubkey)) return
     if (payload.totalHashes !== session.torrent.pieceCount) return
@@ -2285,7 +2348,7 @@ export class TorrentSwarmManager {
     const infoHash = payload.infoHash.toLowerCase()
     const swarmId = payload.swarmId.toLowerCase()
     const session = this.downloads.get(swarmId)
-    if (!session || session.aborted || session.verifying || !session.pieceHashes) return
+    if (!session || session.aborted || session.verifying || (session.inlineHashes && !session.pieceHashes)) return
     if (session.torrent.infoHash.toLowerCase() !== infoHash) return
     if (!this.canConnectToPeerForDownload(session, peerPubkey)) return
     if (payload.pieceIndex < 0 || payload.pieceIndex >= session.torrent.pieceCount) return
@@ -2296,6 +2359,7 @@ export class TorrentSwarmManager {
       return
     }
 
+    if (!session.meshInFlightChunks.has(`${payload.pieceIndex}:${payload.chunkIndex}`)) return
     const expectedPlain = this.expectedPlaintextPieceSize(session.torrent, payload.pieceIndex)
     const expectedCipher = expectedPlain + GCM_TAG_BYTES
     const expectedTotalChunks = Math.ceil(expectedCipher / MESH_CHUNK_BYTES)
@@ -2341,7 +2405,6 @@ export class TorrentSwarmManager {
       return
     }
 
-    // All encrypted chunks for this piece assembled — verify AES-256-GCM + AAD + Merkle piece hash!
     session.meshPieceBuffers.delete(payload.pieceIndex)
     session.verifyingPieces.add(payload.pieceIndex)
     this.driveMeshDownload(session)
@@ -2369,7 +2432,10 @@ export class TorrentSwarmManager {
         }
       }
 
-      await this.store.putPiece(swarmId, payload.pieceIndex, assembly.buffer)
+      if (!await this.store.putPiece(swarmId, payload.pieceIndex, assembly.buffer)) {
+        await this.failDownload(session, 'Unable to store the file. Check available space and retry.')
+        return
+      }
       if (session.aborted) return
 
       session.completedPieces.add(payload.pieceIndex)
@@ -2393,11 +2459,11 @@ export class TorrentSwarmManager {
     session.verifying = true
     this.clearSessionTimers(session)
 
-    this.emitTransferState(session, 'verifying')
+    this.emitTransferState(session, 'verifying', { verified: 0 })
 
     const swarmId = session.torrent.swarmId
-    const fullHasher = sha256.create()
-    const computedPieceHashes: string[] = []
+    const digests = torrentDigests(session.torrent)
+    let progressAt = 0
     let totalVerifiedBytes = 0
 
     for (let i = 0; i < session.torrent.pieceCount; i += 1) {
@@ -2414,21 +2480,25 @@ export class TorrentSwarmManager {
         pieceIndex: i,
         ciphertext: encrypted,
       })
-      if (!decrypted) {
+      if (!decrypted || decrypted.length !== this.expectedPlaintextPieceSize(session.torrent, i)) {
+        await this.store.deletePiecesForSwarm(swarmId)
         await this.failDownload(session, 'Piece decryption integrity verification failed.')
         return
       }
-      fullHasher.update(decrypted)
-      computedPieceHashes.push(bytesToHex(sha256(decrypted)))
+      digests.add(decrypted)
       totalVerifiedBytes += decrypted.byteLength
+      if (Date.now() - progressAt >= 200 && !session.aborted) {
+        progressAt = Date.now()
+        this.emitTransferState(session, 'verifying', { verified: totalVerifiedBytes })
+      }
     }
 
-    const actualFullHash = bytesToHex(fullHasher.digest())
-    const actualPiecesRoot = computeTorrentMerkleRoot(computedPieceHashes)
+    if (session.aborted) return
+    const { plaintextSha256, piecesRoot, pieceHashes, fileHashes } = digests.finish()
     if (
       totalVerifiedBytes !== session.torrent.size ||
-      actualFullHash !== session.torrent.plaintextSha256.toLowerCase() ||
-      actualPiecesRoot !== session.torrent.piecesRoot.toLowerCase()
+      plaintextSha256 !== session.torrent.plaintextSha256.toLowerCase() ||
+      piecesRoot !== session.torrent.piecesRoot.toLowerCase()
     ) {
       await this.store.deletePiecesForSwarm(swarmId)
       await this.failDownload(session, 'SHA-256 verification mismatch — file rejected.')
@@ -2445,7 +2515,7 @@ export class TorrentSwarmManager {
     }
 
     this.downloads.delete(swarmId)
-    await this.cb.onDownloadCompleted(session.torrent, computedPieceHashes)
+    await this.cb.onDownloadCompleted(session.torrent, pieceHashes, fileHashes)
     this.emitTransferState(session, 'completed', {
       completedAvailable: true,
       isReSeeding: !senderOnly(session.torrent),
@@ -2453,6 +2523,8 @@ export class TorrentSwarmManager {
   }
 
   private async failDownload(session: ActiveDownloadSession, error: string): Promise<void> {
+    if (session.aborted) return
+    session.aborted = true
     this.clearSessionTimers(session)
     this.downloads.delete(session.torrent.swarmId)
     for (const link of this.getLinksForTorrent(session.torrent.swarmId, 'downloader')) {
@@ -2530,6 +2602,7 @@ export class TorrentSwarmManager {
 
   destroy(): void {
     this.destroyed = true
+    this.starting.clear()
     if (this.meshPeerExpiryTimer !== null) {
       globalThis.clearTimeout(this.meshPeerExpiryTimer)
       this.meshPeerExpiryTimer = null

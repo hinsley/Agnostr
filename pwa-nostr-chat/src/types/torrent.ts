@@ -33,6 +33,13 @@ export interface TorrentEncryption {
   noncePrefixB64: string
 }
 
+export type TorrentInput = File | {
+  name: string
+  type: string
+  size: number
+  open: () => AsyncIterable<Uint8Array>
+}
+
 export interface TorrentFileEntry {
   fileName: string
   mime: string
@@ -58,7 +65,7 @@ export interface TorrentAttachment {
   pieceCount: number
   /** 64-hex SHA-256 of the entire decrypted file */
   plaintextSha256: string
-  /** 64-hex binary Merkle root over encrypted piece SHA-256 digests */
+  /** 64-hex binary Merkle root over plaintext piece SHA-256 digests */
   piecesRoot: string
   encryption: TorrentEncryption
   relays?: string[]
@@ -145,7 +152,7 @@ export interface TorrentEngine {
   sharesModalOpen: boolean
   setSharesModalOpen: (open: boolean) => void
   createAndSeedFile: (
-    files: readonly File[],
+    files: readonly TorrentInput[],
     ctx: TorrentCreateScopeContext
   ) => Promise<TorrentAttachment | null>
   discardMailDraftShare: (swarmId: string) => Promise<void>
@@ -167,7 +174,7 @@ export interface TorrentEngine {
   saveLocalFile: (swarmId: string) => Promise<boolean>
   pendingSaveShareId: string | null
   closePendingSave: () => void
-  prepareLocalFile: (swarmId: string, fileIndex: number) => Promise<Blob | null>
+  prepareLocalFile: (swarmId: string, fileIndex: number, signal?: AbortSignal, progress?: (bytes: number) => void) => Promise<Blob | 'saved' | null>
   closeShareDownloads: (swarmId: string) => Promise<void>
   reopenShareDownloads: (swarmId: string) => Promise<void>
   deleteShareLocalData: (swarmId: string) => Promise<void>

@@ -1,4 +1,4 @@
-import { sha256 } from '@noble/hashes/sha256'
+import { prepareTorrentSeed } from '../lib/torrentSeed.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, EventTemplate, Filter } from 'nostr-tools'
 import type { CloudHostClient } from '../types/aggregate.ts'
@@ -10,36 +10,29 @@ import type {
   TorrentAttachment,
   TorrentCreateScopeContext,
   TorrentEngine,
+  TorrentInput,
   TorrentMeshBridge,
   TorrentShareRecord,
   TorrentShareScope,
   TorrentShareStatus,
   TorrentTransferState,
 } from '../types/torrent.ts'
-import { bytesToHex, encodeNpubSafe, type IdentityManager } from '../lib/identity.ts'
+import { encodeNpubSafe, type IdentityManager } from '../lib/identity.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
 import {
-  base64UrlDecode,
   buildTorrentDirectSignalTemplate,
   buildTorrentStatusEventTemplate,
   buildTorrentSwarmBroadcastTemplate,
-  computeTorrentInfoHash,
-  computeTorrentMerkleRoot,
-  computeTorrentSwarmId,
-  encryptTorrentPiece,
   formatTorrentBytes,
-  generateTorrentEncryption,
   getTorrentStatusDTag,
   getTorrentSwarmTag,
   KIND_TORRENT_SIGNAL,
   KIND_TORRENT_STATUS,
-  makeTorrentPayload,
   parseTorrentDirectSignalEvent,
   parseTorrentStatusEvent,
   parseTorrentSwarmBroadcastEvent,
   sanitizeTorrentFileName,
   validateTorrentSelection,
-  selectTorrentPieceLength,
   TORRENT_DIRECT_SIGNAL_TAG,
   TORRENT_SIGNALING_RELAYS,
   type TorrentDirectSignalPayload,
@@ -53,7 +46,8 @@ import {
   type StoredTorrentShare,
 } from '../lib/torrentStore.ts'
 import { TorrentSwarmManager } from '../lib/torrentSwarm.ts'
-import { readVerifiedTorrentFile } from '../lib/torrentFile.ts'
+import { saveStream } from '../lib/streamSave.ts'
+import { readVerifiedTorrentFile, verifiedTorrentChunks, SMALL_TORRENT_BYTES } from '../lib/torrentFile.ts'
 
 export interface UseTorrentEngineOptions {
   cloud?: CloudHostClient
@@ -76,8 +70,9 @@ const IDB_STATS_THROTTLE_MS = 1_500
 const UI_STATS_THROTTLE_MS = 300
 
 function stripStoredPieceHashes(stored: StoredTorrentShare): TorrentShareRecord {
-  const { pieceHashes: _ignored, mailRecipients: _private, ...record } = stored
+  const { pieceHashes: _ignored, fileHashes: _local, mailRecipients: _private, ...record } = stored
   void _private
+  void _local
   void _ignored
   return record
 }
@@ -448,7 +443,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         if (cancelled) return
         recordClosedBySender(swarmId, closedAt)
       },
-      onDownloadCompleted: async (torrent, pieceHashes) => {
+      onDownloadCompleted: async (torrent, pieceHashes, fileHashes) => {
         if (cancelled) return
         const infoHash = torrent.infoHash.toLowerCase()
         const swarmId = torrent.swarmId.toLowerCase()
@@ -483,6 +478,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           bytesUploaded: 0,
           isReSeed: true,
           pieceHashes,
+          fileHashes,
         }
         allSharesRef.current.set(swarmId, reSeedShare)
         syncSharesStateFromRef()
@@ -491,7 +487,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
         pushToastRef.current(
           'success',
           'P2P download verified',
-          `${torrent.fileName} (${formatTorrentBytes(torrent.size)}) verified. ${torrent.files ? "Choose Save Files to save them individually." : "Saving file to your device."}`
+          `${torrent.fileName} (${formatTorrentBytes(torrent.size)}) verified. ${torrent.files || torrent.size > SMALL_TORRENT_BYTES ? "Choose Save to export to your device." : "Saving file to your device."}`
         )
       },
     })
@@ -927,7 +923,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
   }, [syncSharesStateFromRef])
 
   const createAndSeedFile = useCallback(
-    async (selection: readonly File[], ctx: TorrentCreateScopeContext): Promise<TorrentAttachment | null> => {
+    async (selection: readonly TorrentInput[], ctx: TorrentCreateScopeContext): Promise<TorrentAttachment | null> => {
       const invalid = validateTorrentSelection(selection)
       if (invalid) {
         pushToastRef.current('error', 'Cannot share files', invalid)
@@ -950,64 +946,16 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       const cancelled = () => ctx.signal?.aborted || storeRef.current !== store || masterPkRef.current !== senderPubkey
       let partialId: string | undefined
 
-      const { data, fileName, mime, files } = makeTorrentPayload(selection)
-      const size = data.size
-      const pieceLength = selectTorrentPieceLength(size)
-      const pieceCount = Math.ceil(size / pieceLength)
-      const encryption = generateTorrentEncryption()
-      const keyBytes = base64UrlDecode(encryption.keyB64)
-      const noncePrefixBytes = base64UrlDecode(encryption.noncePrefixB64)
-      if (!keyBytes || !noncePrefixBytes) return null
-
+      const size = selection.reduce((sum, file) => sum + file.size, 0)
+      const total = size * (pickupHost ? 3 : 2)
       try {
-        // Pass 1: Stream-hash plaintext pieces & full file without holding whole file in RAM
-        const fullHasher = sha256.create()
-        const pieceHashes: string[] = []
-        for (let i = 0; i < pieceCount; i += 1) {
-          if (cancelled()) throw new Error('Cancelled')
-          const start = i * pieceLength
-          const end = Math.min(start + pieceLength, size)
-          const plainBuf = await data.slice(start, end).arrayBuffer()
-          const plainBytes = new Uint8Array(plainBuf)
-          fullHasher.update(plainBytes)
-          ctx.progress?.(end, size * (pickupHost ? 3 : 2))
-          pieceHashes.push(bytesToHex(sha256(plainBytes)))
-        }
-
-        const plaintextSha256 = bytesToHex(fullHasher.digest())
-        const piecesRoot = computeTorrentMerkleRoot(pieceHashes)
-        const infoHash = computeTorrentInfoHash({
-          files,
-          fileName,
-          mime,
-          size,
-          pieceLength,
-          pieceCount,
-          plaintextSha256,
-          piecesRoot,
-        })
-        const swarmId = computeTorrentSwarmId(infoHash, keyBytes)
-
-        partialId = swarmId
-        // Pass 2: Encrypt every piece with AES-256-GCM + AAD and persist under unique swarmId (NO expiry)
-        for (let i = 0; i < pieceCount; i += 1) {
-          if (cancelled()) throw new Error('Cancelled')
-          const start = i * pieceLength
-          const end = Math.min(start + pieceLength, size)
-          const plainBuf = await data.slice(start, end).arrayBuffer()
-          const encrypted = await encryptTorrentPiece({
-            keyBytes,
-            noncePrefixBytes,
-            infoHash,
-            pieceIndex: i,
-            plaintext: new Uint8Array(plainBuf),
-          })
-          ctx.progress?.(size + end, size * (pickupHost ? 3 : 2))
-          if (!await store.putPiece(swarmId, i, encrypted)) {
-            throw new Error('Unable to store the encrypted file. Check available device storage.')
-          }
-        }
-
+        const check = () => { if (cancelled()) throw new DOMException('Cancelled', 'AbortError') }
+        const prepared = await prepareTorrentSeed(selection, (id, index, data) => {
+          partialId = id
+          return store.putPiece(id, index, data)
+        }, check, done => ctx.progress?.(done, total))
+        const { infoHash, swarmId, fileName, mime, files, pieceLength, pieceCount,
+          plaintextSha256, piecesRoot, encryption, pieceHashes, fileHashes } = prepared
         const relays = link ? [...TORRENT_SIGNALING_RELAYS] : getSignalRelays(ctx.extraRelays)
         const createdAt = Date.now()
         const shareRecord: StoredTorrentShare = {
@@ -1038,6 +986,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           bytesUploaded: 0,
           isReSeed: false,
           pieceHashes,
+          fileHashes,
         }
 
         if (cancelled()) throw new Error('Cancelled')
@@ -1052,7 +1001,7 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
           updatingPickup.current.add(swarmId)
           try {
             await activateShares(store, [shareRecord], [hosted],
-              done => ctx.progress?.(size * 2 + done, size * 3), ctx.signal)
+              (done, bytes) => ctx.progress?.(size * 2 + size * (done / bytes), total), ctx.signal)
             if (storeRef.current !== store) return null
             allSharesRef.current.set(swarmId, hosted)
           } finally {
@@ -1683,16 +1632,26 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
     [closeShareDownloads, removeDownloadedSeed, syncSharesStateFromRef]
   )
 
-  const prepareLocalFile = useCallback(async (swarmId: string, index: number): Promise<Blob | null> => {
+  const prepareLocalFile = useCallback<TorrentEngine['prepareLocalFile']>(async (swarmId, index, signal, progress) => {
     const clean = swarmId.trim().toLowerCase()
     const store = storeRef.current
     if (!store) return null
     try {
       const share = allSharesRef.current.get(clean) ?? (await store.getShare(clean))
       if (!share?.hasLocalData) throw new Error('Local encrypted copy not found.')
-      const blob = await readVerifiedTorrentFile(share, index, (piece) => store.getPiece(clean, piece))
+      const file = share.files?.[index] ?? share
+      const read = (piece: number) => {
+        if (store !== storeRef.current) throw new DOMException('Profile changed.', 'AbortError')
+        return store.getPiece(clean, piece)
+      }
+      if (file.size > SMALL_TORRENT_BYTES) {
+        await saveStream(sanitizeTorrentFileName(file.fileName), file.size, verifiedTorrentChunks(share, index, read, signal), signal, progress)
+        return 'saved'
+      }
+      const blob = await readVerifiedTorrentFile(share, index, read, signal)
       return store === storeRef.current ? blob : null
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return null
       pushToastRef.current('error', 'Save failed', err instanceof Error ? err.message : 'Unable to decrypt file.')
       return null
     }
@@ -1708,11 +1667,12 @@ export function useTorrentEngine(opts: UseTorrentEngineOptions): TorrentEngine {
       pushToastRef.current('error', 'File unavailable', 'Local encrypted copy not found.')
       return false
     }
-    if (share.files) {
+    if (share.files || share.size > SMALL_TORRENT_BYTES) {
       setPendingSave({ owner: masterPkRef.current, swarmId: clean })
       return true
     }
     const blob = await prepareLocalFile(clean, 0)
+    if (blob === 'saved') return true
     if (!blob || typeof document === 'undefined') return false
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')

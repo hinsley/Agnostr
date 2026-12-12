@@ -40,6 +40,7 @@ import type {
 } from '../types/protocol.ts'
 import type {
   TorrentCreateScopeContext,
+  TorrentInput,
   TorrentMeshBridge,
   TorrentShareScope,
 } from '../types/torrent.ts'
@@ -6454,7 +6455,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   // P2P E2EE Torrent Filesharing (creates persistent AES-256-GCM seed & publishes attachment to active DM/Group/Channel)
   const sendTorrentAttachment = useCallback(
-    async (files: readonly File[], caption?: string, dm?: DmSendContext & { signal?: AbortSignal; progress?: (n: number, total: number) => void }): Promise<boolean> => {
+    async (files: readonly TorrentInput[], caption?: string, dm?: DmSendContext & { signal?: AbortSignal; progress?: (n: number, total: number) => void }): Promise<boolean> => {
       if (!pool) return false
 
       const view = dm ? { type: 'dm' as const, peerPubkey: dm.peerPubkey } : activeViewRef.current

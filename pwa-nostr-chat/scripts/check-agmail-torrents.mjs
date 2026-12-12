@@ -9,7 +9,7 @@ import {
 import {
   base64UrlDecode, buildTorrentDirectSignalTemplate, computeTorrentAuthProof, computeTorrentInfoHash,
   computeTorrentMerkleRoot, computeTorrentSwarmId, encryptTorrentPiece, generateTorrentEncryption,
-  makeTorrentPayload, parseTorrentDirectSignalEvent, selectTorrentPieceLength,
+  torrentMetadata, parseTorrentDirectSignalEvent, selectTorrentPieceLength,
 } from '../src/lib/torrentProtocol.ts'
 import { fetchMailPickup, mailPickupSize, removeMailPickup, uploadMailPickup } from '../src/lib/amailPickup.ts'
 import { readVerifiedTorrentFile } from '../src/lib/torrentFile.ts'
@@ -45,10 +45,12 @@ const seal = attachments => sealAmailCapsule({
 })
 
 async function fixture(repeats = 180) {
-  const { data, ...meta } = makeTorrentPayload([
+  const files = [
     new File(['Private data '.repeat(repeats)], 'one.txt', { type: 'text/plain' }),
     new File(['Second file'], 'two.bin'),
-  ])
+  ]
+  const meta = torrentMetadata(files)
+  const data = new Blob(files)
   const plaintext = new Uint8Array(await data.arrayBuffer())
   const hash = digest(plaintext)
   const pieceLength = selectTorrentPieceLength(data.size)

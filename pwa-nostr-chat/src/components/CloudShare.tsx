@@ -1,11 +1,10 @@
-import { readCloudBlob } from '../lib/cloudBlob.ts'
 import { useMemo, useState } from 'react'
 import { Check, Copy, HardDrive, Link2, Send, Share2 } from 'lucide-react'
 import type { AgnostrEngine } from '../types/protocol.ts'
 import type { CloudEntry, PersonalVault } from '../lib/cloudVault.ts'
 import { decodePubkeyInput, encodeNpubSafe } from '../lib/identity.ts'
 import { fileFormat, formatSize } from '../lib/previewFormat.ts'
-import { MAX_TORRENT_FILE_BYTES } from '../lib/torrentProtocol.ts'
+import type { TorrentInput } from '../types/torrent.ts'
 import { buildTorrentLink } from '../lib/torrentLink.ts'
 
 type Transfer = (signal: AbortSignal, progress: (n: number, total: number) => void) => Promise<string>
@@ -40,17 +39,16 @@ export default function CloudShare({ engine, entry, vault, local, busy, run, don
   }, [dmThreads, trustedPubkeys, identity.masterPubkey, blockedPubkeys, query])
 
   const size = (local ?? entry).size
-  if ((entry && entry.kind !== 'file') || size > MAX_TORRENT_FILE_BYTES || !size) {
-    return <p>Choose a non-empty file up to {formatSize(MAX_TORRENT_FILE_BYTES)} to share a torrent.</p>
+  if ((entry && entry.kind !== 'file') || !size) {
+    return <p>Choose a non-empty file to share a torrent.</p>
   }
   const send = () => void run(mode === 'dm' ? 'Sending encrypted torrent' : 'Creating encrypted torrent', async (signal, progress) => {
-    const file = local ?? new File([
-      await readCloudBlob(vault, entry, signal, (n, t) => progress(n, t * 3)),
-    ], entry.name, { type: fileFormat(entry).mime })
-    signal.throwIfAborted()
-    const update = local ? progress : (n: number, total: number) => progress(1 + 2 * n / total, 3)
+    const file: TorrentInput = local ?? {
+      name: entry.name, type: fileFormat(entry).mime, size: entry.size,
+      open: () => vault.download(entry, undefined, signal),
+    }
     if (mode === 'dm') {
-      const ok = await engine.sendTorrentAttachment([file], caption, { peerPubkey: recipient, signal, progress: update })
+      const ok = await engine.sendTorrentAttachment([file], caption, { peerPubkey: recipient, signal, progress })
       signal.throwIfAborted()
       if (!ok) throw new Error('Could not queue the torrent. Check File Shares and your connection.')
       done()
@@ -58,7 +56,7 @@ export default function CloudShare({ engine, entry, vault, local, busy, run, don
     }
     const torrent = await torrents.createAndSeedFile([file], {
       scope: 'link', targetLabel: 'Anyone with the link',
-      signal, pickupHost: host || undefined, progress: update,
+      signal, pickupHost: host || undefined, progress,
     })
     signal.throwIfAborted()
     const record = torrent && torrents.getShare(torrent.swarmId)

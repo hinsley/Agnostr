@@ -7,7 +7,7 @@ import type { DeviceSyncEngine } from './deviceSync.ts'
 import type { GameEngineController } from '../hooks/useGameEngine.ts'
 import type { NotificationEngine, PendingNotificationAction } from './notifications.ts'
 import type { ServersEngine } from './servers.ts'
-import type { TorrentAttachment, TorrentEngine } from './torrent.ts'
+import type { TorrentAttachment, TorrentEngine, TorrentInput } from './torrent.ts'
 import type { TranscriptionEngine } from './transcription.ts'
 import type { TranslatorEngine } from './translator.ts'
 import type { NearbyController } from '../hooks/useNearbyRuntime.ts'
@@ -620,7 +620,7 @@ export interface AgnostrEngine {
   fetchImageAttachmentBlob: (image: ImageAttachment, senderPubkey: string) => Promise<string>
   /** P2P E2EE Torrent Filesharing (no expiry, close downloads anytime, strictly trusted peers) */
   torrents: TorrentEngine
-  sendTorrentAttachment: (files: readonly File[], caption?: string, dm?: DmSendContext & { signal?: AbortSignal; progress?: (n: number, total: number) => void }) => Promise<boolean>
+  sendTorrentAttachment: (files: readonly TorrentInput[], caption?: string, dm?: DmSendContext & { signal?: AbortSignal; progress?: (n: number, total: number) => void }) => Promise<boolean>
 
   // Relays & telemetry
   relays: RelayTelemetry[]

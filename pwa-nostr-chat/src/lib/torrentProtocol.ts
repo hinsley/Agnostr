@@ -32,8 +32,9 @@ export const TORRENT_SWARM_TAG_PREFIX = 'agnostr-torrent-'
 /** Shared `#t` tag for NIP-44 encrypted direct peer-to-peer WebRTC signaling */
 export const TORRENT_DIRECT_SIGNAL_TAG = 'agnostr-torrent-sig-v1'
 
-/** Maximum supported torrent file size (512 MiB) */
-export const MAX_TORRENT_FILE_BYTES = 512 * 1024 * 1024
+// Each AES-GCM nonce and data frame reserves four bytes for the zero-based piece index.
+export const MAX_TORRENT_PIECES = 2 ** 32
+export const MAX_INLINE_HASHES = 1024
 export const MAX_TORRENT_FILES = 8
 
 /** Max age window for accepting ephemeral torrent signaling events (aligned with BLE gateway 120s window) */
@@ -245,9 +246,8 @@ export function base64UrlDecode(str: string): Uint8Array | null {
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength)
-  copy.set(bytes)
-  return copy.buffer
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength) return bytes.buffer
+  return bytes.slice().buffer
 }
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -264,7 +264,10 @@ export function selectTorrentPieceLength(size: number): number {
   if (size <= 64 * 1024 * 1024) {
     return 256 * 1024 // 256 KiB
   }
-  return 512 * 1024 // 512 KiB
+  // Leave room for the list of hex digests and JSON overhead in a 64 KiB control message.
+  if (size <= 448 * 1024 ** 2) return 512 * 1024
+  if (size <= 4 * 1024 ** 3) return 1024 ** 2
+  return MAX_PIECE_LENGTH
 }
 
 export function sanitizeTorrentFileName(raw: string): string {
@@ -292,7 +295,7 @@ export function sanitizeTorrentFileName(raw: string): string {
 export function formatTorrentBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   if (bytes < 1024) return `${Math.round(bytes)} B`
-  const units = ['KB', 'MB', 'GB', 'TB']
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB']
   let val = bytes / 1024
   let unitIdx = 0
   while (val >= 1024 && unitIdx < units.length - 1) {
@@ -328,35 +331,36 @@ export function normalizeTorrentMime(raw: unknown): string {
     : 'application/octet-stream'
 }
 
-export function validateTorrentSelection(files: readonly File[]): string | undefined {
+export function inlineTorrentHashes(torrent: { size: number; pieceCount: number }): boolean {
+  // Existing peers exchange a single list. Larger transfers verify the tree incrementally.
+  return torrent.pieceCount <= MAX_INLINE_HASHES && torrent.size <= 512 * 1024 ** 2
+}
+
+export function validateTorrentSelection(files: readonly { size: number }[]): string | undefined {
   if (!files.length || files.some((file) => !file || !Number.isSafeInteger(file.size) || file.size < 1)) {
     return 'Choose non-empty files to share via P2P.'
   }
   if (files.length > MAX_TORRENT_FILES) return `Choose up to ${MAX_TORRENT_FILES} files per P2P share.`
   const size = files.reduce((bytes, file) => bytes + file.size, 0)
-  if (size > MAX_TORRENT_FILE_BYTES) {
-    return `The combined size must be at most ${formatTorrentBytes(MAX_TORRENT_FILE_BYTES)}.`
+  if (!Number.isSafeInteger(size) || Math.ceil(size / selectTorrentPieceLength(size)) > MAX_TORRENT_PIECES) {
+    return 'This selection exceeds the torrent’s addressable range.'
   }
 }
 
-export function makeTorrentPayload(files: readonly File[]): {
-  data: Blob
-  fileName: string
-  mime: string
-  files?: TorrentFileEntry[]
-} {
+export function torrentMetadata(files: readonly { name: string; type: string; size: number }[]) {
   const error = validateTorrentSelection(files)
   if (error) throw new Error(error)
-  const entries = files.map((file) => ({
+  const entries = files.map(file => ({
     fileName: sanitizeTorrentFileName(file.name),
     mime: normalizeTorrentMime(file.type),
     size: file.size,
   }))
-  if (entries.length === 1) {
-    return { data: files[0], fileName: entries[0].fileName, mime: entries[0].mime }
+  const single = entries.length === 1
+  return {
+    fileName: single ? entries[0].fileName : `${entries.length} files`,
+    mime: single ? entries[0].mime : 'application/octet-stream',
+    ...(single ? {} : { files: entries }),
   }
-  const mime = 'application/octet-stream'
-  return { data: new Blob([...files], { type: mime }), fileName: `${entries.length} files`, mime, files: entries }
 }
 
 export function getTorrentFileRange(
@@ -476,39 +480,95 @@ export async function decryptTorrentPiece(params: {
   }
 }
 
+function joinHashes(left: Uint8Array, right: Uint8Array) {
+  return sha256.create().update(Uint8Array.of(1)).update(left).update(right).digest()
+}
+
+// Only one unfinished subtree is needed at each height. An odd last node is paired with itself.
+export class TorrentMerkleTree {
+  private levels: (Uint8Array | undefined)[] = []
+
+  add(digest: Uint8Array) {
+    if (digest.length !== 32) throw new Error('Invalid piece digest.')
+    let node = sha256.create().update(Uint8Array.of(0)).update(digest).digest()
+    let level = 0
+    while (this.levels[level]) {
+      node = joinHashes(this.levels[level]!, node)
+      this.levels[level++] = undefined
+    }
+    this.levels[level] = node
+  }
+
+  root() {
+    let right: Uint8Array | undefined
+    let height = 0
+    for (const [level, left] of this.levels.entries()) {
+      if (!left) continue
+      if (!right) {
+        right = left
+        height = level
+      } else {
+        while (height < level) {
+          right = joinHashes(right, right)
+          height++
+        }
+        right = joinHashes(left, right)
+        height++
+      }
+    }
+    return bytesToHex(right ?? sha256(new Uint8Array(0)))
+  }
+}
+
+// Keep at most one local digest per file in large bundles. A later save only reads the selected range.
+export function torrentDigests(torrent: Pick<TorrentAttachment, 'size' | 'pieceCount' | 'files'>) {
+  const inline = inlineTorrentHashes(torrent)
+  const full = sha256.create()
+  const tree = new TorrentMerkleTree()
+  const pieceHashes: string[] = []
+  const files = inline ? undefined : torrent.files
+  const fileHashes: string[] = []
+  let file = files && sha256.create()
+  let offset = 0
+  return {
+    add(bytes: Uint8Array) {
+      full.update(bytes)
+      const digest = sha256(bytes)
+      tree.add(digest)
+      if (inline) pieceHashes.push(bytesToHex(digest))
+      if (!files || !file) return
+      for (let start = 0; start < bytes.length;) {
+        const size = files[fileHashes.length].size
+        const count = Math.min(size - offset, bytes.length - start)
+        file.update(bytes.subarray(start, start + count))
+        start += count
+        offset += count
+        if (offset === size) {
+          fileHashes.push(bytesToHex(file.digest()))
+          file = sha256.create()
+          offset = 0
+        }
+      }
+    },
+    finish() {
+      return {
+        plaintextSha256: bytesToHex(full.digest()),
+        piecesRoot: tree.root(),
+        pieceHashes,
+        ...(files ? { fileHashes } : {}),
+      }
+    },
+  }
+}
+
 export function computeTorrentMerkleRoot(pieceDigestsHex: readonly string[]): string {
-  if (pieceDigestsHex.length === 0) {
-    return bytesToHex(sha256(new Uint8Array(0)))
+  const tree = new TorrentMerkleTree()
+  for (const hex of pieceDigestsHex) {
+    const clean = hex.trim()
+    if (!HEX_64_RE.test(clean)) throw new Error('Invalid piece digest.')
+    tree.add(hexToBytes(clean)!)
   }
-  const leafPrefix = new Uint8Array([0x00])
-  const nodePrefix = new Uint8Array([0x01])
-  let level: Uint8Array[] = pieceDigestsHex.map((hex) => {
-    const clean = hex.trim().toLowerCase()
-    if (!HEX_64_RE.test(clean)) {
-      throw new Error('Invalid 64-hex piece digest for Merkle root computation.')
-    }
-    const raw = hexToBytes(clean)
-    if (!raw || raw.length !== 32) {
-      throw new Error('Invalid 32-byte piece digest for Merkle root computation.')
-    }
-    return sha256(concatBytes(leafPrefix, raw))
-  })
-
-  while (level.length > 1) {
-    const next: Uint8Array[] = []
-    for (let i = 0; i < level.length; i += 2) {
-      const left = level[i]
-      const right = level[i + 1] ?? left
-      const combined = new Uint8Array(1 + left.length + right.length)
-      combined[0] = nodePrefix[0]
-      combined.set(left, 1)
-      combined.set(right, 1 + left.length)
-      next.push(sha256(combined))
-    }
-    level = next
-  }
-
-  return bytesToHex(level[0])
+  return tree.root()
 }
 
 export function computeTorrentInfoHash(meta: {
@@ -601,21 +661,12 @@ export function normalizeTorrentAttachment(
     return null
   }
 
-  const size = typeof obj.size === 'number' && Number.isFinite(obj.size) ? Math.floor(obj.size) : -1
-  if (size < 1 || size > MAX_TORRENT_FILE_BYTES) return null
-
-  const pieceLength =
-    typeof obj.pieceLength === 'number' && Number.isFinite(obj.pieceLength)
-      ? Math.floor(obj.pieceLength)
-      : 0
-  if (pieceLength < MIN_PIECE_LENGTH || pieceLength > MAX_PIECE_LENGTH) return null
-
-  const expectedPieceCount = Math.ceil(size / pieceLength)
-  const pieceCount =
-    typeof obj.pieceCount === 'number' && Number.isFinite(obj.pieceCount)
-      ? Math.floor(obj.pieceCount)
-      : 0
-  if (pieceCount !== expectedPieceCount || pieceCount < 1) return null
+  const { size, pieceLength, pieceCount } = obj
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 1 ||
+      typeof pieceLength !== 'number' || !Number.isSafeInteger(pieceLength) ||
+      pieceLength < MIN_PIECE_LENGTH || pieceLength > MAX_PIECE_LENGTH ||
+      typeof pieceCount !== 'number' || pieceCount !== Math.ceil(size / pieceLength) ||
+      pieceCount < 1 || pieceCount > MAX_TORRENT_PIECES) return null
 
   const fileName =
     typeof obj.fileName === 'string' ? sanitizeTorrentFileName(obj.fileName) : ''
@@ -632,6 +683,7 @@ export function normalizeTorrentAttachment(
           typeof entry.mime !== 'string' || entry.mime.length > 128 ||
           !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > size) return null
       total += entry.size
+      if (!Number.isSafeInteger(total) || total > size) return null
       files.push({ fileName: sanitizeTorrentFileName(entry.fileName), mime: normalizeTorrentMime(entry.mime), size: entry.size })
     }
     if (total !== size || fileName !== `${files.length} files` || mime !== 'application/octet-stream') return null

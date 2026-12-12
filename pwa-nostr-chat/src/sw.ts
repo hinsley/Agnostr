@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import { acceptSave, savePath, saveResponse } from './lib/streamSaveWorker.ts'
 import { mediaPath, mediaRange } from './lib/mediaRange.ts'
 import { CacheableResponsePlugin } from 'workbox-cacheable-response'
 import { ExpirationPlugin } from 'workbox-expiration'
@@ -63,6 +64,12 @@ const APP_ICON = `${BASE_PATH}icon-192.png`
 // 1. Workbox precaching & offline caching (preserving all existing PWA offline capabilities)
 cleanupOutdatedCaches()
 precacheAndRoute(self.__WB_MANIFEST)
+
+swSelf.addEventListener('message', acceptSave)
+registerRoute(
+  ({ sameOrigin, url }) => sameOrigin && url.pathname.startsWith(savePath),
+  async ({ url }) => saveResponse(url.pathname)
+)
 
 // Only the tab playing this file can answer a range request. Never cache decrypted bytes.
 registerRoute(
