@@ -1250,6 +1250,44 @@ fn parse_ice_pair_display(display: &str) -> Option<(String, String, String, Stri
     Some((local_typ, local_addr, remote_typ, remote_addr))
 }
 
+fn direct_peer_locality(pair: &str, local_ips: &HashSet<String>) -> Option<bool> {
+    let (local_type, local, remote_type, remote) = parse_ice_pair_display(pair)?;
+    // A public NAT address or a relay can represent multiple computers.
+    if local_type != "host" || !matches!(remote_type.as_str(), "host" | "prflx") {
+        return None;
+    }
+    let local = normalize_ip_addr(&local).parse::<std::net::IpAddr>().ok()?;
+    let remote = normalize_ip_addr(&remote)
+        .parse::<std::net::IpAddr>()
+        .ok()?;
+    if local.is_unspecified() || remote.is_unspecified() {
+        return None;
+    }
+    Some(is_same_machine_ice_pair(
+        &local.to_string(),
+        &remote.to_string(),
+        local_ips,
+    ))
+}
+
+pub(crate) async fn owner_is_local(pc: &RTCPeerConnection) -> Option<bool> {
+    let pair = pc
+        .sctp()
+        .transport()
+        .ice_transport()
+        .get_selected_candidate_pair()
+        .await?;
+    let mut local_ips = HashSet::new();
+    for report in pc.get_stats().await.reports.values() {
+        if let StatsReportType::LocalCandidate(candidate) = report {
+            if candidate.candidate_type == CandidateType::Host {
+                local_ips.insert(normalize_ip_addr(&candidate.ip));
+            }
+        }
+    }
+    direct_peer_locality(&pair.to_string(), &local_ips)
+}
+
 async fn detect_same_machine_connection(
     pc: &RTCPeerConnection,
     local_host_ips: &Mutex<HashSet<String>>,
@@ -1406,6 +1444,26 @@ mod tests {
         ));
         assert!(!is_same_machine_ice_pair("", "", &local_ips));
         assert!(!is_same_machine_ice_pair("0.0.0.0", "0.0.0.0", &local_ips));
+    }
+
+    #[test]
+    fn only_direct_connections_identify_the_owners_computer() {
+        let ips = HashSet::from(["192.168.8.4".to_string()]);
+        let check = |local: &str, remote: &str| {
+            direct_peer_locality(
+                &format!("(local) udp {local}:123 <-> (remote) udp {remote}:456"),
+                &ips,
+            )
+        };
+        assert_eq!(check("host 10.0.0.2", "prflx 10.0.0.2"), Some(true));
+        assert_eq!(check("host 10.0.0.2", "host 192.168.8.4"), Some(true));
+        assert_eq!(check("host 10.0.0.2", "host 10.0.0.3"), Some(false));
+        assert_eq!(check("host ::1", "host ::1"), Some(true));
+        assert_eq!(check("host 10.0.0.2", "host device.local"), None);
+        assert_eq!(check("host 10.0.0.2", "host 0.0.0.0"), None);
+        assert_eq!(check("host 10.0.0.2", "relay 10.0.0.2"), None);
+        assert_eq!(check("srflx 203.0.113.1", "prflx 203.0.113.1"), None);
+        assert_eq!(check("host 10.0.0.2", "srflx 10.0.0.2"), None);
     }
 
     #[test]

@@ -245,6 +245,7 @@ fn build_presence_payload(
         "clipboard".to_string(),
         "multi-display".to_string(),
         "remote-update".to_string(),
+        "locality-v1".to_string(),
         "guest-invite".to_string(),
     ];
     if cfg.cloud.quota_bytes > 0 {

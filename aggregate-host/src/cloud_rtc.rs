@@ -70,9 +70,7 @@ impl Sessions {
         sender: String,
         payload: SignalPayload,
     ) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
+        let store = self.store.clone();
         let (sid, sdp, token) = match payload {
             SignalPayload::CloudOffer {
                 v: 1,
@@ -86,7 +84,7 @@ impl Sessions {
                 sdp,
                 token,
                 ..
-            } => (session_id, sdp, Some(token)),
+            } if store.is_some() => (session_id, sdp, Some(token)),
             _ => return,
         };
         let pickup = token.is_some();
@@ -116,7 +114,12 @@ impl Sessions {
             let run = async {
                 // Reject unknown file tokens before starting ICE or sending anything to the requester.
                 if let Some(token) = token {
-                    if !store.shared_exists(&token).await? {
+                    if !store
+                        .as_ref()
+                        .context("cloud disabled")?
+                        .shared_exists(&token)
+                        .await?
+                    {
                         return Ok(());
                     }
                 }
@@ -133,7 +136,8 @@ impl Sessions {
                         };
                         pool.publish_payload_to(&sender, &payload, vec![])?;
                         let channel = timeout(CONNECT, ready.recv()).await?.context("cloud channel closed")?;
-                        channel.serve(store, pickup).await
+                        let locality = if pickup { None } else { crate::rtc::owner_is_local(&pc).await };
+                        channel.serve(store, pickup, locality).await
                     } => result
                 };
                 let _ = timeout(Duration::from_secs(2), pc.close()).await;
@@ -225,6 +229,7 @@ async fn answer_offer(
 #[derive(Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Request {
+    Locality,
     Stat,
     List {
         after: String,
@@ -310,7 +315,20 @@ impl Channel {
         Ok(())
     }
 
-    async fn dispatch(&mut self, store: &Store, pickup: bool, request: Request) -> Result<Vec<u8>> {
+    async fn dispatch(
+        &mut self,
+        store: Option<&Store>,
+        pickup: bool,
+        locality: Option<bool>,
+        request: Request,
+    ) -> Result<Vec<u8>> {
+        // This check uses only the authenticated connection and works with storage turned off.
+        if !pickup && matches!(request, Request::Locality) {
+            return Ok(serde_json::to_vec(
+                &serde_json::json!({"sameMachine": locality}),
+            )?);
+        }
+        let store = store.context("cloud disabled")?;
         if pickup {
             // No owner operations are available on connections created by a file token.
             let Request::Pickup { token } = request else {
@@ -337,11 +355,16 @@ impl Channel {
                 store.put(id, data, expected, shared).await?;
                 Ok(Vec::new())
             }
-            Request::Pickup { .. } => anyhow::bail!("file token not allowed"),
+            Request::Pickup { .. } | Request::Locality => anyhow::bail!("request not allowed"),
         }
     }
 
-    async fn serve(mut self, store: Store, pickup: bool) -> Result<()> {
+    async fn serve(
+        mut self,
+        store: Option<Store>,
+        pickup: bool,
+        locality: Option<bool>,
+    ) -> Result<()> {
         loop {
             let msg = self.next().await?;
             ensure!(
@@ -349,7 +372,10 @@ impl Channel {
                 "invalid cloud request"
             );
             let request = serde_json::from_slice(&msg.data)?;
-            match self.dispatch(&store, pickup, request).await {
+            match self
+                .dispatch(store.as_ref(), pickup, locality, request)
+                .await
+            {
                 Ok(data) => self.send(data, pickup).await?,
                 Err(e) => {
                     // Keep local file names and database diagnostics off the wire.
@@ -445,7 +471,21 @@ mod tests {
                 .set_remote_description(RTCSessionDescription::answer(answer)?)
                 .await?;
             let mut channel = ready.recv().await.context("missing data channel")?;
+            let locality = crate::rtc::owner_is_local(&server).await;
+            assert_eq!(locality, Some(true));
+            let reply = channel
+                .dispatch(None, false, locality, Request::Locality)
+                .await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply)?,
+                json!({"sameMachine":true})
+            );
+            assert!(channel
+                .dispatch(None, false, locality, Request::Stat)
+                .await
+                .is_err());
             for op in [
+                Request::Locality,
                 Request::Stat,
                 Request::Get { id: "f".repeat(64) },
                 Request::Remove { id: "f".repeat(64) },
@@ -459,14 +499,14 @@ mod tests {
             ] {
                 assert_eq!(
                     channel
-                        .dispatch(&store, true, op)
+                        .dispatch(Some(&store), true, None, op)
                         .await
                         .unwrap_err()
                         .to_string(),
                     "file token required"
                 );
             }
-            let worker = tokio::spawn(channel.serve(store, false));
+            let worker = tokio::spawn(channel.serve(Some(store), false, locality));
             let id = "d".repeat(64);
             let bytes = vec![3; FRAME * 40 + 7];
             dc.send_text(json!({"op":"put","id":id,"size":bytes.len(),"expected":""}).to_string())
