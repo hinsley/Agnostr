@@ -91,7 +91,11 @@ test('sealed mail contains bounded torrent metadata, never file bytes or private
   assert.ok(!JSON.stringify(capsule).includes(torrent.encryption.keyB64))
   const conversation = nip44.v2.utils.getConversationKey(receiver.getMasterKeyMaterial().secretKey, sender.pubkey)
   const wire = nip44.v2.decrypt(capsule.sealedPayload, conversation)
-  assert.doesNotMatch(wire, /Private data|mailRecipients|fileBytes|bcc/)
+  assert.doesNotMatch(wire, /Private data/)
+  JSON.parse(wire, (key, value) => {
+    assert.ok(!['mailRecipients', 'fileBytes', 'bcc'].includes(key), `Unexpected mail field ${key}`)
+    return value
+  })
   assert.ok(!wire.includes(outsider.pubkey))
   assert.equal(await unsealAmailCapsule(capsule, outsider), null)
   const parsed = await unsealAmailCapsule(capsule, receiver)
