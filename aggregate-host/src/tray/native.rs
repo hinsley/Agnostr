@@ -61,12 +61,10 @@ pub(super) async fn show(
                     let mac = cfg!(target_os = "macos");
                     let icon =
                         Icon::from_rgba(icon_pixels(mac), ICON_SIZE as u32, ICON_SIZE as u32)?;
-                    let builder = TrayIconBuilder::new();
-                    let builder = if mac {
-                        builder.with_icon_templated(icon)
-                    } else {
-                        builder.with_icon(icon)
-                    };
+                    #[cfg(target_os = "macos")]
+                    let builder = TrayIconBuilder::new().with_icon_templated(icon);
+                    #[cfg(target_os = "windows")]
+                    let builder = TrayIconBuilder::new().with_icon(icon);
                     Ok(builder
                         .with_tooltip(TITLE)
                         .with_menu(Box::new(menu))

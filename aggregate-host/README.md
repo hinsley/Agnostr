@@ -85,7 +85,7 @@ aggregate-host uninstall-service
 
 ## Personal Cloud and file pickup
 
-Host version 0.3.0 adds the `cloud-v1` capability. For a source install, run
+Host version 0.3.1 includes the `cloud-v1` capability. For a source install, run
 `cargo install --path aggregate-host --locked` from the repository root.
 Run setup on a new host, then install or refresh the login service as above.
 Authorize the computer in Aggregate and select it in Personal Cloud. The
