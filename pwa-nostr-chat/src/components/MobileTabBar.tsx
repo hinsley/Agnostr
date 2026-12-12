@@ -29,7 +29,6 @@ export interface MobileTabBarProps {
   onSelectWallet: () => void
   onSelectAggregate?: () => void
   onOpenSearch: () => void
-  onOpenCloud: () => void
   onOpenSettings: () => void
   onOpenNotificationOptions?: () => void
 }
@@ -58,7 +57,6 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   onSelectWallet,
   onSelectAggregate,
   onOpenSearch,
-  onOpenCloud,
   onOpenSettings,
   onOpenNotificationOptions,
 }) => {
@@ -186,7 +184,6 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
           else onSelectAggregate?.()
         }}
         onOpenSearch={onOpenSearch}
-        onOpenCloud={onOpenCloud}
         onOpenSettings={onOpenSettings}
         onOpenNotificationOptions={onOpenNotificationOptions}
       />

@@ -67,15 +67,6 @@ export function localCloudStore(owner: string): CloudStore {
   }
 }
 
-export const rememberedCloudKey = (owner: string) =>
-  transact(owner, 'key', 'readonly', value => value as CryptoKey | undefined)
-
-export const rememberCloudKey = (owner: string, key?: CryptoKey) =>
-  transact(owner, 'key', 'readwrite', (_, store) => {
-    if (key) store.put(key, 'key')
-    else store.delete('key')
-  })
-
 export async function deleteCloudStorage(owner: string) {
   if (typeof indexedDB === 'undefined') return
   const db = await connections.get(owner)?.catch(() => null)

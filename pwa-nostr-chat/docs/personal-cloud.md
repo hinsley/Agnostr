@@ -2,14 +2,25 @@
 
 ## Locations and recovery
 
-A location has its own encrypted file index. **This device** stores files in
-the current browser profile. Clearing site data or deleting that profile
-removes those files and any remembered cloud key. If available, **Request
+Open **Apps → Aggregate → Personal Cloud**. Your active Agnostr profile
+unlocks its files automatically. Back up its private key (`nsec`) before
+storing files. Anyone with that key can decrypt the profile’s cloud data
+if they obtain it. An extension-only signer cannot provide the local key
+material required to unlock this library.
+
+**This device** stores files in the current browser profile. Clearing site
+data or deleting that profile removes those files. If available, **Request
 persistent storage** asks the browser to reduce automatic eviction.
+
+When Aggregate recognizes a local host, the computer has one device card.
+Choose **This browser** for local files or **Aggregate Host** to make files
+available to other devices. Each library has its own encrypted index.
+If the host was paired elsewhere, select **Mark as this computer** on its
+card under **Computers**. Use **Not this computer?** to undo that choice.
 
 For a computer that stays available while your phone is asleep, install
 [Aggregate Host 0.3.1 or newer](../../aggregate-host/README.md#personal-cloud-and-file-pickup)
-and pair it in **Apps → Aggregate**. Use **Cloud Storage** in the host tray
+and pair it in **Apps → Aggregate → Computers**. Use **Cloud Storage** in the host tray
 to choose its folder and quota. Remote access requires a running host, a
 shared signaling relay and a WebRTC route. Desktop guests cannot browse
 cloud storage.
@@ -22,8 +33,7 @@ planning estimate. The linked device list shows the latest browser reports
 from encrypted device sync, with timestamps. A linked browser can see
 paired hosts but cannot receive arbitrary remote writes.
 
-1. Select a location in **Apps → Personal Cloud**. Create a cloud key once
-   and save it outside Agnostr, for example in a password manager.
+1. Select the device and library where you want to store the file.
 2. Select **Add files** or **Back up chats**. Only the selected location
    receives a copy. Use the beginning of a filename to search.
 3. To protect a particular file or backup, open **Copies** and choose
@@ -32,8 +42,8 @@ paired hosts but cannot receive arbitrary remote writes.
    publishing the copy in that location’s index. **Verify** checks an
    existing copy and transfers the whole file. A repeated copy request
    checks the existing copy without storing a duplicate.
-4. On another device, sign into the same profile, select the online host
-   and paste your saved cloud key. Use **Save** to download a decrypted
+4. On another device, sign into the same profile and select the online
+   host. Use **Save** to download a decrypted
    file. If a location is offline, select one holding a verified copy.
    **Move** removes the source after the destination verifies. Deleting a
    file affects only the selected location. Copies do not synchronize
@@ -47,15 +57,13 @@ paired hosts but cannot receive arbitrary remote writes.
 
 ## Privacy and indexing
 
-A cryptographically random 256-bit secret is encoded as an `agcloud1-`
-recovery key with a checksum. The browser uses HKDF-SHA-256 with the
-profile public key as salt and a versioned context to derive a
-non-extractable AES-256-GCM key. Encryption uses a fresh random 96-bit
-nonce for each object. The host receives neither the recovery key nor the
-derived encryption key. Nostr signing and encrypted signaling continue to
-authenticate the connection separately. A remembered key is usable by
-the app on that browser profile. Choose **Lock** to forget it there.
-Keep the recovery key even if you enable this option.
+The client derives a non-extractable AES-256-GCM key using HKDF-SHA-256
+with the profile’s private key, its public key as salt, and the context
+`agnostr/cloud/profile/1`. Each encrypted object uses a fresh random
+96-bit nonce. Files, names, chat snapshots and index pages are encrypted
+on the client. Neither the profile’s private key nor the derived key is
+sent to a host or relay. The derived key stays in memory while the library
+is open. Nostr signing and encrypted signaling authenticate the connection.
 
 The host sees the owner’s public key, opaque object IDs, ciphertext sizes,
 timestamps, access patterns and shared-object flags. It can deny service,
@@ -91,7 +99,7 @@ authority. Verify independent copies before relying on them.
 
 In Agmail, explicitly select a host for encrypted torrent pickup to keep
 a file available with the sender’s browser closed. This uses the torrent’s
-own encryption key. Recipients do not need the sender’s cloud key. A
+own encryption key. Recipients do not need the sender’s profile key. A
 separate secret token derived for each ciphertext batch authorizes only
 that download. If the host is unavailable, Agmail can fall back to the
 sender. Use **File Shares** to stop sharing or retry incomplete cleanup.

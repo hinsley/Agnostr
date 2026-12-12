@@ -135,14 +135,13 @@ function DeleteProfileConfirmModalInner({
         <ul className="ag-rotate-confirm-list">
           <li>
             <strong>Permanent local data removal:</strong> Deletes this profile&apos;s chats, DMs,
-            groups, Agmail inbox, outbox, local cloud files, saved cloud key, settings,
-            and any unbacked-up Agwallet funds on this device. Keep a separate copy of
-            your cloud key to unlock files on other devices.
+            groups, Agmail inbox, outbox, local cloud files, settings, and any unbacked-up
+            Agwallet funds on this device.
           </li>
           <li>
             <strong>Private key backup required:</strong> Without a saved copy of this
             profile&apos;s private key (<span className="mono">nsec</span>), you cannot recover
-            this identity or its funds after removal.
+            this identity, its funds, or its encrypted files on other devices after removal.
           </li>
           <li>
             <strong>Other profiles stay safe:</strong> Your active and other saved profiles remain

@@ -1,5 +1,5 @@
 import { isNativeAndroidBuild, isNativeAppBuild, isNativeMacBuild } from '../lib/appPlatform.ts'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import {
@@ -11,7 +11,6 @@ import {
   BellRing,
   Bluetooth,
   Camera,
-  Cloud,
   Captions,
   Check,
   ChevronDown,
@@ -97,10 +96,7 @@ import { AvatarImg } from './AvatarImg.tsx'
 import { DeleteProfileConfirmModal } from './DeleteProfileConfirmModal.tsx'
 import type { QrShareTarget } from './QrShareModal.tsx'
 
-const PersonalCloud = lazy(() => import('./PersonalCloud.tsx'))
-
 export type SettingsTab =
-  | 'cloud'
   | 'profile'
   | 'notifications'
   | 'privacy'
@@ -244,14 +240,6 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     description: 'Manage your display name, photo, zaps, saved profiles, synced devices, and Nostr keys.',
     keywords:
       'profile identity display name avatar photo picture zap lightning address lud16 qr dm link profiles switch create import delete device sync linked npub nsec key keys signer extension rotate nip07 backup',
-  },
-  {
-    id: 'cloud',
-    category: 'Account',
-    label: 'Personal Cloud',
-    subtitle: 'Encrypted files & chat backups',
-    description: 'Manage encrypted files and backups across this device and your Aggregate hosts.',
-    keywords: 'storage devices cloud files backup restore private key disk space capacity aggregate',
   },
   {
     id: 'appearance',
@@ -1527,8 +1515,6 @@ export function SettingsModal({
 
   const renderTabIcon = (id: SettingsTab) => {
     switch (id) {
-      case 'cloud':
-        return <Cloud size={16} />
       case 'profile':
         return <User size={16} />
       case 'notifications':
@@ -6286,11 +6272,6 @@ export function SettingsModal({
             <div className="ag-set-detail-body">
               <p className="ag-set-mobile-desc">{activeNavMeta.description}</p>
               {activeTab === 'profile' && renderProfileTab()}
-              {activeTab === 'cloud' && (
-                <Suspense fallback={<p>Opening Personal Cloud…</p>}>
-                  <PersonalCloud key={engine.identity.masterPubkey} engine={engine} />
-                </Suspense>
-              )}
               {activeTab === 'notifications' && renderNotificationsTab()}
               {activeTab === 'privacy' && renderPrivacyTab()}
               {activeTab === 'content-filter' && renderContentFilterTab()}

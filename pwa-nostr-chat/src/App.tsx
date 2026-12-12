@@ -3995,7 +3995,6 @@ export function App() {
       {/* Fixed five-destination mobile dock */}
       {isMobileViewport && (
         <MobileTabBar
-          onOpenCloud={() => handleOpenSettings('cloud')}
           workspace={workspace}
           activeTab={mobileNavActiveTab}
           agoraUnread={engine.agora.unreadNotificationCount}

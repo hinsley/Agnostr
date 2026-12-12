@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Aggregate — End-to-End Encrypted P2P Remote Desktop Workspace
+   Aggregate — Remote Desktop and Personal Cloud
    Theme-adaptive across Carbon, Indigo, Stone & Daylight + Mobile Touchscreen
    ========================================================================== */
 
@@ -97,8 +97,38 @@
   line-height: 1.3;
 }
 
+.ag-agg-sections {
+  display: flex;
+  gap: 0.18rem;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+}
+
+.ag-agg-sections button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.85rem;
+  min-height: 34px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 650;
+  border-radius: var(--radius-sm);
+}
+
+.ag-agg-sections button:hover:enabled { background: var(--bg-hover); }
+.ag-agg-sections button:disabled { opacity: 0.55; }
+.ag-agg-sections button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .ag-agg-header-actions {
   display: inline-flex;
+  justify-content: flex-end;
   align-items: center;
   gap: 0.45rem;
   flex-wrap: wrap;
@@ -2486,11 +2516,15 @@
     padding: 0.72rem 0.8rem;
   }
 
+  .ag-agg-sections { width: 100%; }
+  .ag-agg-sections button { flex: 1; min-height: 44px; padding: 0.35rem 0.15rem; }
+
   .ag-agg-header-actions {
     width: 100%;
     justify-content: flex-start;
   }
 
+  .ag-agg-header-actions .ag-agg-btn { padding: 0 0.55rem; }
   .ag-agg-scroll {
     padding: 0.85rem 0.78rem;
   }

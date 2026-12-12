@@ -454,7 +454,6 @@ export const AppRail: React.FC<AppRailProps> = ({
         <div className="ag-rail-slot" role="listitem">
           <AppLauncher
             variant="rail"
-            onOpenCloud={() => onOpenSettings('cloud')}
             workspace={workspace}
             settingsActive={settingsActive}
             mailUnread={mailUnread}

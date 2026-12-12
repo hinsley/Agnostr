@@ -463,6 +463,15 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [identityManager, relayPool]
   )
 
+  const getProfileCloudKey = useCallback(async () => {
+    const { deriveProfileCloudKey } = await import('../lib/cloudVault.ts')
+    const material = identityManager.getMasterKeyMaterial()
+    if (identityManager.getSignMode() === 'extension' && material.mode !== 'extension') {
+      throw new Error('Connect your signing extension to identify this profile.')
+    }
+    return deriveProfileCloudKey(myPubkey, material)
+  }, [identityManager, myPubkey])
+
   const cloud = useMemo(() => new CloudHostTransport({
     activate,
     authorize: (host) => myPubkey === myPubkeyRef.current &&
@@ -3897,6 +3906,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   return useMemo<AggregateEngine>(
     () => ({
       cloud,
+      getProfileCloudKey,
       active,
       activate,
       myPubkey,
@@ -3960,6 +3970,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     }),
     [
       cloud,
+      getProfileCloudKey,
       active,
       activate,
       myPubkey,

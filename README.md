@@ -3,13 +3,16 @@ Cross-platform Bitchat client (Nostr)
 
 ## Personal Cloud
 
-Open **Apps → Personal Cloud**. Create and save a separate cloud key, or
-paste your saved key on another device using the same Agnostr profile.
-Losing that key can make your files unrecoverable.
+Open **Apps → Aggregate → Personal Cloud**. Agnostr derives the encryption
+key locally from your profile’s private key. Back up your profile key
+(`nsec`) before saving files. Use the same profile to access a paired host
+from another device.
 
 Select **This device** or a paired [Aggregate Host](aggregate-host/README.md#personal-cloud-and-file-pickup)
-running version 0.3.0 or newer. **Add files** and **Back up chats** save to
-that location only. For redundancy, open a file’s **Copies** panel, choose
+running version 0.3.1 or newer. When the host runs on this computer,
+choose **This browser** or **Aggregate Host** under the same device card.
+**Add files** and **Back up chats** save to that location only.
+For redundancy, open a file’s **Copies** panel, choose
 a different computer and select **Add copy**. Browse the other computer
 directly when the original goes offline. **Move** verifies the new copy
 before removing the old one. [Storage, privacy and recovery details](pwa-nostr-chat/docs/personal-cloud.md).

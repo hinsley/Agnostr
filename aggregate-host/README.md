@@ -88,13 +88,15 @@ aggregate-host uninstall-service
 Host version 0.3.1 includes the `cloud-v1` capability. For a source install, run
 `cargo install --path aggregate-host --locked` from the repository root.
 Run setup on a new host, then install or refresh the login service as above.
-Authorize the computer in Aggregate and select it in Personal Cloud. The
+Authorize the computer under **Apps → Aggregate → Computers** and select
+it in **Aggregate → Personal Cloud**. The
 computer must be awake, online and running the daemon. The sender's browser
 can be closed, and no screen capture or desktop session is needed. Devices
 need at least one common signaling relay and a working WebRTC route.
 
-The client encrypts files and their index before upload. Keep a separate
-copy of the private cloud key. The daemon stores ciphertext, opaque object
+The client derives an AES key locally from the Agnostr profile’s private
+key and encrypts files and their index before upload. Back up the profile’s
+private key (`nsec`). The daemon stores ciphertext, opaque object
 IDs, sizes, checksums, timestamps and a sharing flag in SQLite. It cannot
 recover a lost key. Its Nostr key authenticates the WebRTC signaling.
 The file bytes travel over a dedicated data channel. Desktop invitations

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, Check, Cloud, Copy, Database, Download, File, HardDrive, Lock, RefreshCw, Search, Server, Trash2, Upload } from 'lucide-react'
 import type { AgnostrEngine } from '../types/protocol.ts'
-import { PersonalVault, generateCloudKey, hostStore, importCloudKey, type CloudEntry } from '../lib/cloudVault.ts'
-import { localCloudStore, rememberCloudKey, rememberedCloudKey, uploadJournal } from '../lib/cloudLocal.ts'
-import { sampleDeviceStorage, type DeviceStorage } from '../lib/deviceStorage.ts'
+import { PersonalVault, hostStore, type CloudEntry } from '../lib/cloudVault.ts'
+import { localCloudStore, uploadJournal } from '../lib/cloudLocal.ts'
+import { cloudDevices, deviceCapacity, type CloudLocation, type Capacity } from '../lib/cloudDevices.ts'
+import { sampleDeviceStorage } from '../lib/deviceStorage.ts'
 import './personalCloud.css'
 
 const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
@@ -13,8 +14,11 @@ const size = (n: number) => {
 }
 const errorText = (err: unknown) => err instanceof Error ? err.message : String(err)
 type Page = Awaited<ReturnType<PersonalVault['browse']>>
-type Location = { id: string; name: string; localDisk: boolean; problem?: string }
-type Capacity = Pick<DeviceStorage, 'availableBytes' | 'capacityBytes'> & { usedBytes?: number }
+function capacityLabel(location: CloudLocation, stat: Capacity | null | undefined) {
+  return location.problem ?? (stat ? `${size(stat.availableBytes)} free of ${size(stat.capacityBytes)}`
+    : stat === null ? 'Estimate unavailable' : 'Checking…')
+}
+
 type Transfer = (signal: AbortSignal, progress: (n: number, total: number) => void) => Promise<string>
 type SavePicker = (options: { suggestedName: string }) => Promise<{ createWritable(): Promise<WritableStream<Uint8Array>> }>
 const pageSize = 24
@@ -50,20 +54,20 @@ async function downloadFile(vault: PersonalVault, entry: CloudEntry, progress: (
   }
 }
 
-export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
+export default function PersonalCloud({ engine, localOs, onBusyChange }: {
+  engine: AgnostrEngine
+  localOs: 'macos' | 'linux' | 'windows' | null
+  onBusyChange: (busy: boolean) => void
+}) {
   const { aggregate, identity, deviceSync } = engine
   const owner = identity.masterPubkey
-  const { cloud, activate } = aggregate
+  const { cloud, getProfileCloudKey } = aggregate
   const [location, setLocation] = useState('local')
   const [managing, setManaging] = useState('')
   const [stats, setStats] = useState<Record<string, Capacity | null>>({})
   const [key, setKey] = useState<CryptoKey>()
-  const [secret, setSecret] = useState('')
-  const [generated, setGenerated] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const [remember, setRemember] = useState(false)
+  const [keyError, setKeyError] = useState('')
   const [persistent, setPersistent] = useState<boolean>()
-  const [ready, setReady] = useState(false)
   const [query, setQuery] = useState('')
   const [offset, setOffset] = useState(0)
   const [interrupted, setInterrupted] = useState(0)
@@ -77,33 +81,30 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
   const abort = useRef<AbortController | null>(null)
   const input = useRef<HTMLInputElement>(null)
 
-  useEffect(() => { activate() }, [activate])
   useEffect(() => {
     let live = true
     if (typeof navigator.storage?.persisted === 'function' && typeof navigator.storage?.persist === 'function') {
       void navigator.storage.persisted().then(value => { if (live) setPersistent(value) }).catch(() => {})
     }
-    rememberedCloudKey(owner).then(found => {
-      if (live && found) { setKey(found); setRemember(true) }
-    }).catch(() => {}).finally(() => { if (live) setReady(true) })
+    void getProfileCloudKey().then(next => {
+      if (live) setKey(next)
+    }).catch(err => {
+      if (live) setKeyError(errorText(err))
+    })
     return () => { live = false; abort.current?.abort() }
-  }, [owner])
+  }, [getProfileCloudKey])
 
-  const locations: Location[] = [
-    { id: 'local', name: 'This device', localDisk: true },
-    ...aggregate.hosts.filter(h => h.authorized).map(h => ({
-      id: h.hostPubkey, name: h.customLabel || h.name, localDisk: h.isLocalMachine,
-      problem: !h.online ? 'Offline' : h.capabilities.includes('cloud-disabled') ? 'Check Cloud Storage in the host tray'
-        : !h.capabilities.includes('cloud-v1') ? 'Host update needed' : undefined,
-    })),
-  ]
+  const devices = cloudDevices(aggregate.hosts)
+  const locations = devices.flatMap(d => d.locations)
+  const selectedDevice = devices.find(d => d.locations.some(l => l.id === location))
   const targets = locations.filter(l => !l.problem)
   const locationIds = targets.map(l => l.id).sort().join(',')
   const selected = locations.find(l => l.id === location)
   const active = selected && !selected.problem
+  const canMarkLocal = localOs && aggregate.hosts.some(h => h.authorized && h.hostPubkey === location && h.os === localOs)
   const storeFor = useCallback((id: string) => ({
     ...(id === 'local' ? localCloudStore(owner) : hostStore(cloud, id)),
-    journal: uploadJournal(owner, id),
+    journal: uploadJournal(owner, `profile/${id}`),
   }), [owner, cloud])
   const vault = useMemo(() => key && active ? new PersonalVault(storeFor(location), owner, key) : null, [key, active, location, owner, storeFor])
 
@@ -118,15 +119,9 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
     return () => { live = false }
   }, [cloud, locationIds, refresh])
 
-  const totals = targets.reduce((total, item) => {
-    const stat = stats[item.id]
-    if (stat) {
-      if (item.localDisk) total.local = Math.max(total.local, stat.availableBytes)
-      else total.remote += stat.availableBytes
-      total.count++
-    }
-    return total
-  }, { local: 0, remote: 0, count: 0 })
+  const capacities = devices.map(d => deviceCapacity(d, stats))
+  const available = capacities.reduce((sum, stat) => sum + (stat?.availableBytes ?? 0), 0)
+  const selectedStat = stats[location]
 
   useEffect(() => {
     let current = true
@@ -166,6 +161,12 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
     }
   }
   const busy = Boolean(task)
+  useEffect(() => {
+    if (!busy) return
+    onBusyChange(true)
+    return () => onBusyChange(false)
+  }, [busy, onBusyChange])
+
   const switchLocation = (id: string) => {
     setPage(undefined)
     setOffset(0)
@@ -177,43 +178,54 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
     setInterrupted(0)
     setLocation(id)
   }
-  const unlock = () => run('Opening library', async signal => {
-    const next = await importCloudKey(owner, secret)
-    if (!active) throw new Error('Select an available device.')
-    await new PersonalVault(storeFor(location), owner, next).browse('', 0, 1)
-    signal.throwIfAborted()
-    if (remember) await rememberCloudKey(owner, next)
-    setSecret('')
-    setGenerated(false)
-    setKey(next)
-    return ''
-  })
   return <div className="ag-cloud">
     <section>
       <div className="ac-row">
         <Cloud size={21} />
-        <div className="ac-grow"><strong className="ac-total">{totals.count ? size(totals.local + totals.remote) : '—'}</strong><small>Estimated space available now</small></div>
+        <div className="ac-grow"><strong className="ac-total">{capacities.some(Boolean) ? size(available) : '—'}</strong><small>Estimated space available now</small></div>
         <button disabled={busy} aria-label="Refresh storage" onClick={() => {
           setStats({}); setRefresh(r => r + 1); aggregate.refreshHosts()
         }}><RefreshCw size={15} />Refresh</button>
       </div>
-      <div className="ac-devices" role="group" aria-label="Storage location">
-        {locations.map(l => {
-          const stat = stats[l.id]
-          const Icon = l.id === 'local' ? HardDrive : Server
-          return <button key={l.id} className="ac-device" disabled={busy || !!l.problem} aria-pressed={location === l.id}
-            onClick={() => { if (location !== l.id) switchLocation(l.id) }}>
-            <Icon size={18} />
-            <span className="ac-grow"><strong>{l.name}</strong>
-              <small>{l.problem ?? (stat ? `${size(stat.availableBytes)} free of ${size(stat.capacityBytes)}` : stat === null ? 'Estimate unavailable' : 'Checking…')}</small>
-              {stat?.usedBytes !== undefined && !l.problem && <small>{size(stat.usedBytes)} stored, including shares</small>}
-              {stat && !l.problem && <meter aria-label={`${l.name} space used`} min={0} max={stat.capacityBytes} value={stat.capacityBytes - stat.availableBytes} />}
+      <div className="ac-devices" role="group" aria-label="Storage devices">
+        {devices.map((device, index) => {
+          const first = device.locations[0]
+          const grouped = device.locations.length > 1
+          const stat = capacities[index]
+          const Icon = first.localDisk ? HardDrive : Server
+          const current = device === selectedDevice
+          return <button key={device.id} className="ac-device" disabled={busy || !!first.problem} aria-pressed={current}
+            onClick={() => { if (!current) switchLocation(first.id) }}>
+            <Icon size={18} aria-hidden="true" />
+            <span className="ac-grow"><strong>{device.name}</strong>
+              {grouped ? <small>This computer · {stat ? `${size(stat.availableBytes)} available` : capacityLabel(first, stats[first.id])}</small>
+                : <small>{capacityLabel(first, stats[first.id])}</small>}
+              {!grouped && stat?.usedBytes !== undefined && <small>{size(stat.usedBytes)} stored, including shares</small>}
+              {!grouped && stat && <meter aria-label={`${device.name} space used`} min={0} max={stat.capacityBytes} value={stat.capacityBytes - stat.availableBytes} />}
             </span>
-            {location === l.id && <Check size={16} />}
+            {current && <Check size={16} aria-hidden="true" />}
           </button>
         })}
       </div>
-      <small>Browser storage can be cleared. The total counts this computer once. Select a device to browse its files.</small>
+      {canMarkLocal && <div className="ac-row">
+        <button disabled={busy} onClick={() => aggregate.setHostIsLocalMachine(location, true)}>Mark as this computer</button>
+        <small className="ac-grow">Group this host with the browser if both run on this computer.</small>
+      </div>}
+      {selected && selectedDevice && selectedDevice.locations.length > 1 && <div className="ac-libraries">
+        <div role="group" aria-label="Storage on this computer" className="ac-row">
+          {selectedDevice.locations.map(l => <button key={l.id} disabled={busy || !!l.problem}
+            aria-pressed={l.id === location} onClick={() => { if (l.id !== location) switchLocation(l.id) }}>
+            {l.name}{l.problem && ` · ${l.problem}`}
+          </button>)}
+        </div>
+        <small>{capacityLabel(selected, selectedStat)}
+          {active && selectedStat?.usedBytes !== undefined && ` · ${size(selectedStat.usedBytes)} stored, including shares`}
+        </small>
+        {active && selectedStat && <meter aria-label={`${selected.name} space used`} min={0} max={selectedStat.capacityBytes}
+          value={selectedStat.capacityBytes - selectedStat.availableBytes} />}
+        <small>Both libraries share this computer. The total uses the larger estimate.</small>
+      </div>}
+      {location === 'local' && <small>Clearing site data deletes browser files. Save to Aggregate Host for access from other devices.</small>}
       {persistent !== undefined && <details>
         <summary>Local storage · {persistent ? 'persistent' : 'best effort'}</summary>
         <small>Persistent storage helps protect local files and your outbox when the browser needs space. Clearing site data still removes them.</small>
@@ -233,7 +245,7 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
       </details>}
       <details>
         <summary>Connect another computer</summary>
-        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host 0.3.1 or newer</a> on a computer you own, pair it under Apps → Aggregate, then refresh here. Use the same profile and cloud key on your other devices. Keep the host running for remote access. Use Cloud Storage in its tray menu to choose a folder and limit.</small>
+        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host 0.3.1 or newer</a> on a computer you own, pair it under Computers, then refresh here. Use the same Agnostr profile on your other devices. Keep the host running for remote access. Use Cloud Storage in its tray menu to choose a folder and limit.</small>
       </details>
     </section>
 
@@ -242,35 +254,12 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
     {task && <div className="ac-row" role="status"><span className="ac-grow">{task}<progress value={fraction} max={1} /></span>
       {fraction !== undefined && <button onClick={() => abort.current?.abort()}>Cancel</button>}
     </div>}
-    {!ready ? <p>Checking this device…</p> : !key ? <section>
-      <h3><Lock size={17} />Private cloud key</h3>
-      <small>Files, names and the search index are encrypted here. Hosts can see sizes, timing and access patterns. Your Nostr key cannot recover this separate key.</small>
-      {generated ? <>
-        <strong>Save this key in your password manager.</strong>
-        <textarea aria-label="New cloud key" readOnly rows={3} value={secret} onFocus={e => e.target.select()} />
-        <div className="ac-row"><button disabled={busy} onClick={() => void run('Copying', async () => {
-          await navigator.clipboard.writeText(secret)
-          return 'Key copied. Save it somewhere private.'
-        })}><Copy size={15} />Copy key</button>
-          <button disabled={busy} onClick={() => { setGenerated(false); setSecret(''); setNotice('') }}>Cancel</button></div>
-        <label><input type="checkbox" checked={saved} onChange={e => setSaved(e.target.checked)} />I saved my private cloud key</label>
-      </> : <>
-        <input aria-label="Existing cloud key" placeholder="Paste an existing agcloud1-… key" type="password" autoComplete="off" spellCheck={false} value={secret} onChange={e => setSecret(e.target.value)} />
-        <button disabled={busy} onClick={() => void run('Creating key', async () => {
-          setSecret(await generateCloudKey()); setGenerated(true); setSaved(false)
-          return ''
-        })}>Create a new key</button>
-      </>}
-      <label><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} />Remember on this trusted device</label>
-      <button className="ac-primary" disabled={busy || !secret || (generated && !saved) || !active} onClick={unlock}>Unlock {selected?.name}</button>
-    </section> : <section>
-      <div className="ac-row"><div className="ac-grow"><h3>{selected?.name ?? 'Device removed'}</h3>
-        {active && page && <small>{page.count.toLocaleString()} {page.count === 1 ? 'file' : 'files'} · {size(page.bytes)}</small>}</div>
-        <button disabled={busy} onClick={() => void run('Locking', async () => {
-          if (remember) await rememberCloudKey(owner)
-          setRemember(false); setKey(undefined); setPage(undefined); setLoadError(''); setQuery(''); setOffset(0); setManaging('')
-          return 'Locked. Paste your saved key to unlock.'
-        })}><Lock size={14} />Lock</button>
+    {keyError ? <p className="ac-error" role="alert">{keyError}</p> : !key ? <p>Opening encrypted library…</p> : <section>
+      <div className="ac-row ac-library-heading">
+        <div className="ac-grow"><h3>{selected?.name ?? 'Device removed'}</h3>
+          {active && page && <small>{page.count.toLocaleString()} {page.count === 1 ? 'file' : 'files'} · {size(page.bytes)}</small>}
+        </div>
+        <small className="ac-key"><Lock size={13} aria-hidden="true" />Encrypted with your Agnostr key</small>
       </div>
       {!active ? <p>Select an available device above.</p> : loadError ? <p role="alert" className="ac-error">{loadError}</p> : vault && <>
         {interrupted > 0 && <button disabled={busy} onClick={() => {
@@ -292,7 +281,7 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
               await vault.upload(file.name, file, 'file', progress, signal)
             }
             setQuery(''); setOffset(0)
-            return `Saved ${files.length} ${files.length === 1 ? 'file' : 'files'} on ${selected.id === 'local' ? 'this device' : selected.name}.`
+            return `Saved ${files.length} ${files.length === 1 ? 'file' : 'files'} on ${selected.id === 'local' ? 'this browser' : selected.name}.`
           })
         }} />
         <div className="ac-row">
@@ -302,12 +291,12 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
             if (file.size > 128 * 1024 * 1024) throw new Error('Chat backup exceeds the 128 MiB restore limit.')
             await vault.upload(`Chats ${new Date().toISOString().slice(0, 19).replaceAll(':', '-')}.json`, file, 'history', progress, signal)
             setQuery(''); setOffset(0)
-            return `Saved chat backup on ${selected.id === 'local' ? 'this device' : selected.name}.`
+            return `Saved chat backup on ${selected.id === 'local' ? 'this browser' : selected.name}.`
           })}><Database size={15} />Back up chats</button>
         </div>
         <small>Backups include cached direct messages and joined group chats. Restore merges missing messages into this profile.</small>
         <label className="ac-search"><Search size={16} /><input type="search" aria-label="Find files by name" placeholder="Search by start of filename" value={query} onChange={e => { setQuery(e.target.value); setOffset(0); setPage(undefined) }} /></label>
-        {!page ? <small>Reading index…</small> : !page.entries.length ? <p>{query ? 'No matching files.' : 'No files on this device yet.'}</p> : <>
+        {!page ? <small>Reading index…</small> : !page.entries.length ? <p>{query ? 'No matching files.' : 'No files in this library yet.'}</p> : <>
           {page.entries.map(entry => <div className="ac-file" key={entry.id}>
             <div className="ac-row">{entry.kind === 'history' ? <Database size={17} /> : <File size={17} />}
               <div className="ac-grow"><strong>{entry.name}</strong>
@@ -337,9 +326,12 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
             </div>
             {managing === entry.id && <div className="ac-copies">
               <small>Each extra copy uses {size(entry.size)} plus encryption overhead. Choose a different physical device to protect against outages. Copies work independently and are never created automatically.</small>
-              {locations.map(other => <CopyLocation key={other.id} source={selected} location={other} available={stats[other.id]?.availableBytes}
-                vault={vault} entry={entry} storeFor={storeFor} owner={owner} cloudKey={key} busy={busy} run={run} refresh={refresh} />)}
-              {locations.length === 1 && <small>Pair a computer under Apps → Aggregate to add another location.</small>}
+              {devices.map(device => <div key={device.id} className="ac-copy-device">
+                {device.locations.length > 1 && <strong>{device.name} · This computer</strong>}
+                {device.locations.map(other => <CopyLocation key={other.id} source={selected} location={other} available={stats[other.id]?.availableBytes}
+                  vault={vault} entry={entry} storeFor={storeFor} owner={owner} cloudKey={key} busy={busy} run={run} refresh={refresh} />)}
+              </div>)}
+              {devices.length === 1 && <small>Pair another computer under Computers for a separate backup.</small>}
             </div>}
           </div>)}
           {(offset > 0 || page.more) && <div className="ac-row">
@@ -354,8 +346,8 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
 }
 
 function CopyLocation({ source, location, available, vault, entry, storeFor, owner, cloudKey, busy, run, refresh }: {
-  source: Location
-  location: Location
+  source: CloudLocation
+  location: CloudLocation
   available?: number
   vault: PersonalVault
   entry: CloudEntry

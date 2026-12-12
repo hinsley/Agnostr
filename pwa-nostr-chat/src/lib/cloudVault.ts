@@ -1,3 +1,4 @@
+import type { SigningKeyMaterial } from './identity.ts'
 import type { CloudHostClient } from '../types/aggregate.ts'
 
 export interface UploadJournal {
@@ -34,22 +35,24 @@ export async function cloudDigest(bytes: Uint8Array): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.slice())))
 }
 
-export async function generateCloudKey(): Promise<string> {
-  const secret = hex(random(32))
-  return `agcloud1-${secret}-${(await cloudDigest(enc.encode(secret))).slice(0, 8)}`
-}
+const profileContext = 'agnostr/cloud/profile/1'
 
-export async function importCloudKey(owner: string, text: string): Promise<CryptoKey> {
-  const match = /^agcloud1-([a-f0-9]{64})-([a-f0-9]{8})$/.exec(text.trim())
-  if (!match || (await cloudDigest(enc.encode(match[1]))).slice(0, 8) !== match[2]) {
-    throw new Error('Check the private key. Paste the full key, including agcloud1-.')
+export async function deriveProfileCloudKey(owner: string, material: SigningKeyMaterial): Promise<CryptoKey> {
+  if (!/^[a-f0-9]{64}$/.test(owner) || material.pubkey !== owner) {
+    throw new Error('The active Agnostr profile changed. Reopen Personal Cloud.')
   }
-  const bytes = Uint8Array.from(match[1].match(/../g)!, pair => parseInt(pair, 16))
-  const seed = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey'])
-  bytes.fill(0)
-  return crypto.subtle.deriveKey({
-    name: 'HKDF', hash: 'SHA-256', salt: enc.encode(owner), info: enc.encode('agnostr/cloud/1'),
-  }, seed, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+  if (material.mode === 'extension' || material.secretKey?.length !== 32) {
+    throw new Error('Personal Cloud needs this profile’s private key on the device. Extension signers cannot unlock it.')
+  }
+  const bytes = new Uint8Array(material.secretKey)
+  try {
+    const seed = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey'])
+    return crypto.subtle.deriveKey({
+      name: 'HKDF', hash: 'SHA-256', salt: enc.encode(owner), info: enc.encode(profileContext),
+    }, seed, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+  } finally {
+    bytes.fill(0)
+  }
 }
 
 export interface CloudEntry {
@@ -87,7 +90,7 @@ export class PersonalVault {
   constructor(store: CloudStore, owner: string, key: CryptoKey) {
     this.store = store
     this.key = key
-    this.root = cloudDigest(enc.encode(`agnostr/cloud/1/root/${owner}`))
+    this.root = cloudDigest(enc.encode(`${profileContext}/root/${owner}`))
   }
 
   private async seal(type: string, bytes: Uint8Array) {

@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Cloud,
   Copy,
   CornerDownLeft,
   Download,
@@ -58,6 +59,8 @@ import { useBackHandler } from '../hooks/useBackNavigation.ts'
 import { shortPubkey } from '../utils/identicon.ts'
 import type { SoundCue } from '../utils/sound.ts'
 import '../styles/aggregate.css'
+
+const PersonalCloud = React.lazy(() => import('./PersonalCloud.tsx'))
 
 export interface AggregateViewProps {
   engine: AgnostrEngine
@@ -3553,6 +3556,8 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   onPlaySound,
 }) => {
   const { aggregate } = engine
+  const [cloudOpen, setCloudOpen] = useState(false)
+  const [cloudBusy, setCloudBusy] = useState(false)
   const [setupOpen, setSetupOpen] = useState(false)
   const [manualPairOpen, setManualPairOpen] = useState(false)
   const [manualNpub, setManualNpub] = useState('')
@@ -3601,6 +3606,9 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     return () => window.clearInterval(tick)
   }, [hasLiveInviteTimers])
 
+  useBackHandler(cloudOpen && !aggregate.activeSession, () => {
+    if (!cloudBusy) setCloudOpen(false)
+  })
   useBackHandler(Boolean(manualUpgradeHost), () => setManualUpgradeHost(null))
 
   useEffect(() => {
@@ -3808,80 +3816,60 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     )
   }
 
-  return (
-    <div className="ag-agg-workspace" aria-label="Aggregate Remote Desktop">
-      {/* 1. Header & Status Bar */}
-      <header className="ag-agg-header">
-        <div className="ag-agg-brand">
-          <span className="ag-agg-brand-icon" aria-hidden="true">
-            <Monitor size={19} />
-          </span>
-          <div className="ag-agg-brand-copy">
-            <div className="ag-agg-brand-title-row">
-              <h1 className="ag-agg-brand-title">Aggregate</h1>
-              <span className="ag-agg-security-pill">
-                <Lock size={11} aria-hidden="true" />
-                <span>E2EE · P2P</span>
-              </span>
-            </div>
-            <p className="ag-agg-brand-sub">End-to-end encrypted P2P remote desktop</p>
-          </div>
-        </div>
-
-        <div className="ag-agg-header-actions">
-          <button
-            type="button"
-            className={`ag-agg-btn${joinLinkOpen ? ' active' : ''}`}
-            onClick={() => {
-              onPlaySound?.('click')
-              setJoinLinkOpen((v) => !v)
-              setJoinLinkError(null)
-            }}
-            aria-expanded={joinLinkOpen}
-            title="Connect using a one-time guest link"
-          >
-            <Link2 size={14} aria-hidden="true" />
-            <span>Join Link</span>
-          </button>
-
-          <button
-            type="button"
-            className="ag-agg-btn"
-            disabled={aggregate.refreshing}
-            onClick={() => {
-              onPlaySound?.('click')
-              aggregate.refreshHosts()
-            }}
-            aria-label="Refresh computers"
-            title="Refresh online status"
-          >
-            <RefreshCw
-              size={14}
-              className={aggregate.refreshing ? 'ag-spin' : undefined}
-              aria-hidden="true"
-            />
-            <span className="ag-agg-hide-sm">Refresh</span>
-          </button>
-
-          {!hasLocalHost && (
+  const renderComputers = () => {
+    return (
+      <div key="computers" className="ag-agg-scroll">
+        <div className="ag-agg-container">
+          <div className="ag-agg-header-actions">
             <button
               type="button"
-              className="ag-agg-btn primary"
+              className={`ag-agg-btn${joinLinkOpen ? ' active' : ''}`}
               onClick={() => {
                 onPlaySound?.('click')
-                setSetupOpen(true)
+                setJoinLinkOpen((v) => !v)
+                setJoinLinkError(null)
               }}
+              aria-expanded={joinLinkOpen}
+              title="Connect using a one-time guest link"
             >
-              <Plus size={14} aria-hidden="true" />
-              <span>Set Up This Computer</span>
+              <Link2 size={14} aria-hidden="true" />
+              <span>Join Link</span>
             </button>
-          )}
-        </div>
-      </header>
 
-      {/* 2. Scrollable Devices Dashboard */}
-      <div className="ag-agg-scroll">
-        <div className="ag-agg-container">
+            <button
+              type="button"
+              className="ag-agg-btn"
+              disabled={aggregate.refreshing}
+              onClick={() => {
+                onPlaySound?.('click')
+                aggregate.refreshHosts()
+              }}
+              aria-label="Refresh computers"
+              title="Refresh online status"
+            >
+              <RefreshCw
+                size={14}
+                className={aggregate.refreshing ? 'ag-spin' : undefined}
+                aria-hidden="true"
+              />
+              <span className="ag-agg-hide-sm">Refresh</span>
+            </button>
+
+            {!hasLocalHost && (
+              <button
+                type="button"
+                className="ag-agg-btn primary"
+                onClick={() => {
+                  onPlaySound?.('click')
+                  setSetupOpen(true)
+                }}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Set Up This Computer</span>
+              </button>
+            )}
+          </div>
+
           {/* Paste One-Time Invite Link Card */}
           {joinLinkOpen && (
             <section className="ag-agg-manual-card" aria-label="Join via one-time link">
@@ -4789,6 +4777,54 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
           )}
         </div>
       </div>
+    )
+  }
+
+  return (
+    <div className="ag-agg-workspace" aria-label="Aggregate">
+      {/* 1. Header & Status Bar */}
+      <header className="ag-agg-header">
+        <div className="ag-agg-brand">
+          <span className="ag-agg-brand-icon" aria-hidden="true">
+            <Monitor size={19} />
+          </span>
+          <div className="ag-agg-brand-copy">
+            <div className="ag-agg-brand-title-row">
+              <h1 className="ag-agg-brand-title">Aggregate</h1>
+              <span className="ag-agg-security-pill">
+                <Lock size={11} aria-hidden="true" />
+                <span>E2EE · P2P</span>
+              </span>
+            </div>
+            <p className="ag-agg-brand-sub">Remote desktop and encrypted storage</p>
+          </div>
+        </div>
+
+        <div className="ag-agg-sections" role="group" aria-label="Aggregate sections">
+          <button type="button" aria-pressed={!cloudOpen} disabled={cloudBusy}
+            onClick={() => setCloudOpen(false)}>
+            <Monitor size={15} aria-hidden="true" />Computers
+          </button>
+          <button type="button" aria-pressed={cloudOpen} onClick={() => setCloudOpen(true)}>
+            <Cloud size={15} aria-hidden="true" />Personal Cloud
+          </button>
+        </div>
+      </header>
+
+      {cloudOpen ? (
+        <div key="cloud" className="ag-agg-scroll">
+          <div className="ag-agg-container ag-agg-cloud-container">
+            <React.Suspense fallback={<p>Opening Personal Cloud…</p>}>
+              <PersonalCloud
+                key={`${engine.identity.masterPubkey}:${engine.identity.signMode}`}
+                engine={engine}
+                localOs={hasLocalHost ? null : localOs}
+                onBusyChange={setCloudBusy}
+              />
+            </React.Suspense>
+          </div>
+        </div>
+      ) : renderComputers()}
 
       {/* In-Tab "Set Up This Computer" Installer Modal */}
       <SetupInstallerModal

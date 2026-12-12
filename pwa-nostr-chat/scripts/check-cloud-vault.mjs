@@ -1,13 +1,20 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { PersonalVault, cloudDigest, generateCloudKey, importCloudKey } from '../src/lib/cloudVault.ts'
+import { generateSecretKey, getPublicKey } from 'nostr-tools'
+import { IdentityManager } from '../src/lib/identity.ts'
+import { cloudDevices, deviceCapacity } from '../src/lib/cloudDevices.ts'
+import { PersonalVault, cloudDigest, deriveProfileCloudKey } from '../src/lib/cloudVault.ts'
 import { sanitizeDeviceStorage } from '../src/lib/deviceStorage.ts'
 import { mergeCrdtStates, createEmptyCrdtState, computeCrdtStateHash } from '../src/lib/deviceSync.ts'
 
-const owner = 'a'.repeat(64)
-const secret = await generateCloudKey()
-const key = await importCloudKey(owner, secret)
+const secretKey = generateSecretKey()
+const secret = Buffer.from(secretKey).toString('hex')
+const owner = getPublicKey(secretKey)
+const material = { mode: 'auto', pubkey: owner, secretKey }
+const key = await deriveProfileCloudKey(owner, material)
+const wrongKeyForOwner = () => deriveProfileCloudKey(owner, { ...material, secretKey: generateSecretKey() })
+
 class Store {
   data = new Map()
   reads = 0
@@ -43,7 +50,8 @@ async function receive(vault, entry) {
 test('only opaque encrypted objects reach storage, even for identical plaintext', async () => {
   const store = new Store()
   assert.equal(key.extractable, false)
-  await assert.rejects(importCloudKey(owner, secret.slice(0, -1)), /private key/)
+  assert.equal(key.algorithm.name, 'AES-GCM')
+  assert.equal(key.algorithm.length, 256)
   const name = 'private_Ålice_2026'
   const plain = 'raw secret content'
   for (let i = 0; i < 2; i++) await store.vault().upload(name, new Blob([plain]))
@@ -56,11 +64,57 @@ test('only opaque encrypted objects reach storage, even for identical plaintext'
   assert.equal(list.entries.length, 2)
   assert.notEqual(list.entries[0].manifest, list.entries[1].manifest)
   assert.equal((await receive(store.vault(), list.entries[0])).toString(), plain)
-  const wrong = new PersonalVault(store, owner, await importCloudKey(owner, await generateCloudKey()))
+  const wrong = new PersonalVault(store, owner, await wrongKeyForOwner())
   await assert.rejects(wrong.upload(name, new Blob([plain])), /verification/)
-  const other = new PersonalVault(store, owner, await importCloudKey('b'.repeat(64), secret))
+  const other = new PersonalVault(store, owner, await deriveProfileCloudKey('b'.repeat(64), { ...material, pubkey: 'b'.repeat(64) }))
   await assert.rejects(other.browse(), /verification/)
   assert.equal((await store.vault().browse()).count, 2)
+})
+
+test('a restored Agnostr private key opens files and backups across devices without storing a cloud key', async () => {
+  const store = new Store()
+  const auto = new IdentityManager({ signMode: 'auto', deviceSeedHex: secret, localSecretRaw: '', nickname: 'First' })
+  const imported = new IdentityManager({ signMode: 'local', deviceSeedHex: null, localSecretRaw: auto.getState().exportableNsec, nickname: 'Second' })
+  const original = new PersonalVault(store, owner, await deriveProfileCloudKey(owner, auto.getMasterKeyMaterial()))
+  const restored = new PersonalVault(store, owner, await deriveProfileCloudKey(owner, imported.getMasterKeyMaterial()))
+  for (const kind of ['history', 'file']) {
+    const entry = await original.upload(kind, new Blob([kind]), kind)
+    assert.equal((await receive(restored, entry)).toString(), kind)
+  }
+  assert.equal((await restored.browse()).count, 2)
+  assert.equal(auto.getDeviceSeedHex(), secret)
+  assert.equal(imported.getMasterKeyMaterial().pubkey, owner)
+  await assert.rejects(deriveProfileCloudKey(owner, { mode: 'extension', pubkey: owner, secretKey: null }), /Extension/)
+  await assert.rejects(deriveProfileCloudKey(owner, { ...material, secretKey: null }), /private key/)
+  await assert.rejects(deriveProfileCloudKey('a'.repeat(64), material), /profile changed/)
+  await assert.rejects(crypto.subtle.exportKey('raw', key))
+  const another = generateSecretKey()
+  const pk = getPublicKey(another)
+  const separate = new PersonalVault(store, pk, await deriveProfileCloudKey(pk, { mode: 'local', pubkey: pk, secretKey: another }))
+  assert.equal((await separate.browse()).count, 0)
+  await assert.rejects(separate.verify((await restored.browse()).entries[0]), /verification/)
+})
+
+test('local libraries share one device card and capacity, even with a matching remote name', () => {
+  const host = { hostPubkey: 'h', name: 'MacBook', authorized: true, online: true, capabilities: ['cloud-v1'], isLocalMachine: true }
+  const remote = { ...host, hostPubkey: 'r', isLocalMachine: false }
+  const grouped = cloudDevices([host, remote, { ...remote, hostPubkey: 'guest', authorized: false }])
+  assert.deepEqual(grouped.map(d => d.name), ['MacBook', 'MacBook'])
+  assert.deepEqual(grouped.map(d => d.locations.map(l => l.id)), [['local', 'h'], ['r']])
+  const stats = { local: { availableBytes: 10 }, h: { availableBytes: 10 }, r: { availableBytes: 5 } }
+  const total = devices => devices.reduce((sum, d) => sum + (deviceCapacity(d, stats)?.availableBytes ?? 0), 0)
+  assert.equal(total(grouped), 15)
+  stats.h.availableBytes = 14
+  assert.equal(total(grouped), 19)
+  for (const state of [{ online: false }, { capabilities: ['cloud-disabled'] }, { capabilities: [] }]) {
+    const offline = cloudDevices([{ ...host, ...state }])
+    assert.equal(offline.length, 1)
+    assert.ok(offline[0].locations[1].problem)
+    assert.equal(total(offline), 10)
+  }
+  assert.equal(cloudDevices([remote]).length, 2)
+  assert.equal(cloudDevices([])[0].name, 'This device')
+  assert.equal(total(cloudDevices([host, { ...host, hostPubkey: 'r' }])), 14)
 })
 
 test('cold prefix and deep pages skip unrelated branches and manifests, even after splits and deletes', async () => {
@@ -95,7 +149,7 @@ test('cold prefix and deep pages skip unrelated branches and manifests, even aft
 test('concurrent profile writers compare revisions, including on an empty host', async () => {
   const store = new Store()
   const put = store.put.bind(store)
-  const root = await cloudDigest(new TextEncoder().encode('agnostr/cloud/1/root/' + owner))
+  const root = await cloudDigest(new TextEncoder().encode('agnostr/cloud/profile/1/root/' + owner))
   let release
   const simultaneous = new Promise(resolve => { release = resolve })
   let arrived = 0
@@ -233,7 +287,7 @@ test('encrypted cleanup records reclaim a failed upload after reconnect without 
   assert.equal(store.data.size, before + 1)
   store.put = put
   store.remove = remove
-  const wrongKey = new PersonalVault(store, owner, await importCloudKey(owner, await generateCloudKey()))
+  const wrongKey = new PersonalVault(store, owner, await wrongKeyForOwner())
   await assert.rejects(wrongKey.reclaimInterrupted(), /verification/)
   assert.equal(store.data.size, before + 1)
   await store.vault().reclaimInterrupted()

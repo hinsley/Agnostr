@@ -227,6 +227,7 @@ export interface CloudHostClient {
 
 export interface AggregateEngine {
   cloud: CloudHostClient
+  getProfileCloudKey: () => Promise<CryptoKey>
   active: boolean
   activate: () => void
   myPubkey: string
