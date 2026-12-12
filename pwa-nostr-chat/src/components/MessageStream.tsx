@@ -912,6 +912,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     if (isBitchat) return roomWindow(displayMessages)
     return hiddenEarlierCount > 0 ? displayMessages.slice(hiddenEarlierCount) : displayMessages
   }, [displayMessages, hiddenEarlierCount, isBitchat, isHistoryVisible, publicPage])
+  const { retrieval, historyStatus, retryRetrieval, loadOlderMessages } = engine.servers
+  const groupPage = isServer && hiddenEarlierCount === 0 && historyStatus !== 'exhausted' &&
+    retrieval !== 'keys' && visibleMessages.some(archivedCursor)
   const firstArchivable = isBitchat ? visibleMessages.find(archivedCursor) : undefined
   const canLoadOlder = !!firstArchivable && firstArchivable.id !== oldestBoundary
 
@@ -1055,8 +1058,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     ensureProfilePictures(visibleAvatarPubkeysKey.split(','))
   }, [visibleAvatarPubkeysKey, ensureProfilePictures])
 
-  const loadEarlierMessages = useCallback(() => {
-    if (hiddenEarlierCount <= 0) return
+  const expandHistory = useCallback((count: number) => {
     const el = scrollRef.current
     if (el) {
       pendingScrollAnchorRef.current = {
@@ -1064,8 +1066,12 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
         prevScrollTop: el.scrollTop,
       }
     }
-    setRenderLimit((curr) => curr + LOAD_EARLIER_STEP)
-  }, [hiddenEarlierCount])
+    setRenderLimit(curr => curr + count)
+  }, [])
+
+  const loadEarlierMessages = useCallback(() => {
+    if (hiddenEarlierCount > 0) expandHistory(LOAD_EARLIER_STEP)
+  }, [hiddenEarlierCount, expandHistory])
 
   // Preserve visual scroll anchor when prepending older windowed messages
   useLayoutEffect(() => {
@@ -1081,7 +1087,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     lastScrollTopRef.current = el.scrollTop
     lastScrollHeightRef.current = el.scrollHeight
     lastClientHeightRef.current = el.clientHeight
-  }, [visibleMessages.length])
+  }, [visibleMessages.length, historyStatus])
 
   // Reset the bounded DOM window and snap to latest on an actual stream switch.
   useLayoutEffect(() => {
@@ -2181,6 +2187,14 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
 
   return (
     <div className="ag-stream-wrap">
+      {isServer && (retrieval === 'waiting' || retrieval === 'keys') && (
+        <div className="ag-trusted-filter-bar" role="status">
+          <span className="ag-trusted-filter-copy">
+            {retrieval === 'keys' ? 'Waiting for group keys.' : 'Couldn’t refresh this group.'}
+          </span>
+          <button type="button" className="ag-trusted-filter-btn" onClick={retryRetrieval}>Retry</button>
+        </div>
+      )}
       {showTrustedFilterBar && (
         <div className="ag-trusted-filter-bar" role="status" aria-live="polite">
           <div className="ag-trusted-filter-copy">
@@ -2420,22 +2434,24 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                 <div className="ag-empty-copy">
                   <h2 className="ag-empty-title">#{activeChannel.name}</h2>
                   <p className="ag-empty-sub">
-                    {activeChannel.topic ||
-                      activeServer.description ||
-                      `Start the conversation in ${activeServer.name}.`}
+                    {retrieval === 'loading' ? 'Checking for messages…'
+                      : retrieval !== 'ready' ? 'Messages will appear when the group syncs.'
+                      : activeChannel.topic || activeServer.description || `Start the conversation in ${activeServer.name}.`}
                   </p>
                 </div>
 
-                <div className="ag-empty-actions">
-                  <button
-                    type="button"
-                    className="ag-cta-btn primary"
-                    onClick={() => onOpenServerSettings?.(activeServer.id, 'overview')}
-                  >
-                    <UserPlus size={15} />
-                    <span>Invite People</span>
-                  </button>
-                </div>
+                {retrieval === 'ready' && (
+                  <div className="ag-empty-actions">
+                    <button
+                      type="button"
+                      className="ag-cta-btn primary"
+                      onClick={() => onOpenServerSettings?.(activeServer.id, 'overview')}
+                    >
+                      <UserPlus size={15} />
+                      <span>Invite People</span>
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               /* Serene Geohash or Named Topic Bitchat Empty State */
@@ -2508,7 +2524,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
             )
           ) : (
             <div>
-              {(hiddenEarlierCount > 0 || canLoadOlder) && (
+              {(hiddenEarlierCount > 0 || canLoadOlder || groupPage) && (
                 <div
                   className="ag-load-earlier-wrap"
                   style={{
@@ -2520,8 +2536,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   <button
                     type="button"
                     className="ag-load-earlier-btn"
-                    disabled={loadingPage}
-                    onClick={isBitchat ? () => void loadPublicPage('older') : loadEarlierMessages}
+                    disabled={loadingPage || (groupPage && (historyStatus === 'loading' || historyStatus === 'limit'))}
+                    onClick={isBitchat ? () => void loadPublicPage('older')
+                      : groupPage ? () => void loadOlderMessages(expandHistory) : loadEarlierMessages}
                     style={{
                       appearance: 'none',
                       border: '1px solid var(--border-subtle)',
@@ -2537,7 +2554,11 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                   >
                     {isBitchat
                       ? loadingPage ? 'Loading…' : 'Load earlier messages'
-                      : `Load earlier messages (${hiddenEarlierCount})`}
+                      : !groupPage ? `Load earlier messages (${hiddenEarlierCount})`
+                      : historyStatus === 'loading' ? 'Loading…'
+                      : historyStatus === 'retry' ? 'Retry earlier messages'
+                      : historyStatus === 'limit' ? 'Showing up to 1,000 messages'
+                      : 'Load earlier messages'}
                   </button>
                 </div>
               )}

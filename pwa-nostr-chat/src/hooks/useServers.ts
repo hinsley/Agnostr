@@ -26,6 +26,7 @@ import type {
   GroupAuditEntry,
   GroupEpochSecretEntry,
   GroupInviteRecord,
+  GroupHistoryStatus,
   GroupMemberRecord,
   GroupPermissionSet,
   GroupRoleDefinition,
@@ -63,7 +64,7 @@ import {
   verifyEventCached,
 } from '../lib/bitchatProtocol.ts'
 import { CORE_DM_RELAYS, isBlockedRelayUrl, normalizeRelayUrl } from '../lib/geoRelays.ts'
-import { isAutoAnonNickname, mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
+import { isAutoAnonNickname, mergeSyncedServerMessageRecord, mergeSyncedServerSummaries } from '../lib/deviceSync.ts'
 import {
   decodePubkeyInput,
   encodeNpubSafe,
@@ -72,6 +73,8 @@ import {
 } from '../lib/identity.ts'
 import type { PresenceTracker } from '../lib/presenceService.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
+import { earlierGroupFilters, groupChatFilters, groupHistoryCursor, groupPageLimit } from '../lib/groupRetrieval.ts'
+import { watchRelayRead, type RelayReadStatus } from '../lib/relayRead.ts'
 import {
   KeyedFifoQueue,
   sortChannelMessagesWithPending,
@@ -135,10 +138,8 @@ import {
   getV2ShardTag,
   getV2StateTag,
   isMemberMuted,
-  KIND_GROUP_V2_CHAT,
   KIND_GROUP_V2_EPOCH,
   KIND_GROUP_V2_JOIN,
-  KIND_GROUP_V2_REACTION,
   KIND_GROUP_V2_SHARD,
   MAX_V2_AUDIT_LOG,
   MAX_V2_DELETED_IDS,
@@ -148,7 +149,7 @@ import {
   parseV2EpochBundleEvent,
   parseV2JoinEnrollmentEvent,
   parseV2LeaveNoticeEvent,
-  parseV2MessageMutationEvent,
+  parseV2ChannelEvent,
   parseV2ReactionEvent,
   resolveEpochBundlePayload,
   shouldAutoRotateEpoch,
@@ -210,6 +211,8 @@ async function collectFromRelays(
     maxWaitMs: number
     graceAfterEventMs?: number
     resetGraceOnEvent?: boolean
+    signal?: AbortSignal
+    onComplete?: (responded: number) => void
     acceptEvent?: (ev: NostrEvent) => boolean
   }
 ): Promise<NostrEvent[]> {
@@ -217,10 +220,8 @@ async function collectFromRelays(
     new Set(relays.map((r) => normalizeRelayUrl(r)).filter((r): r is string => Boolean(r)))
   )
   if (uniqueRelays.length === 0) return []
-  await pool.waitForChatRelay(uniqueRelays, {
-    forceWake: true,
-    timeoutMs: Math.min(opts.maxWaitMs, 4500),
-  })
+  if (opts.signal?.aborted) return []
+  pool.ensureRelaysAlive(uniqueRelays, { staleMs: 30_000 })
   return await new Promise<NostrEvent[]>((resolve) => {
     const collected = new Map<string, NostrEvent>()
     const eoseRelays = new Set<string>()
@@ -234,7 +235,9 @@ async function collectFromRelays(
       done = true
       window.clearTimeout(maxTimer)
       if (graceTimer !== null) window.clearTimeout(graceTimer)
+      opts.signal?.removeEventListener('abort', finish)
       unsubFn?.()
+      opts.onComplete?.(eoseRelays.size)
       resolve(Array.from(collected.values()))
     }
 
@@ -248,11 +251,13 @@ async function collectFromRelays(
     }
 
     const maxTimer = window.setTimeout(finish, opts.maxWaitMs)
+    opts.signal?.addEventListener('abort', finish, { once: true })
     unsubFn = pool.subscribe(subId, uniqueRelays, filters, {
+      onRelayReset: relay => eoseRelays.delete(relay),
       onEvent: (ev) => {
         if (done) return
         if (!verifyEventCached(ev)) return
-        if (opts.acceptEvent && !opts.acceptEvent(ev)) return
+        if (collected.has(ev.id) || (opts.acceptEvent && !opts.acceptEvent(ev))) return
         collected.set(ev.id, ev)
         scheduleGrace()
       },
@@ -262,8 +267,6 @@ async function collectFromRelays(
         eoseRelays.add(norm)
         if (eoseRelays.size >= uniqueRelays.length) {
           finish()
-        } else if (collected.size > 0) {
-          scheduleGrace()
         }
       },
     })
@@ -683,7 +686,7 @@ export interface UseServersOptions {
   onIngestEventTags?: (pubkey: string, tags: string[][]) => void
   onNotifyPushPoke?: (payload: PushPokePayload) => void
   getProfileName?: (pubkey: string) => string | undefined
-  ensureProfilePictures?: (pubkeys: readonly string[]) => void
+  ensureProfilePictures?: (pubkeys: readonly string[], force?: boolean) => void
   sendDirectMessage: (peerPubkey: string, content: string) => Promise<boolean>
   pushToast: (level: ToastLevel, title: string, detail?: string, retryMessageId?: string) => void
 }
@@ -737,6 +740,19 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     key: string
     items: ServerMessage[]
   }>({ key: '', items: [] })
+  const groupChatRef = useRef<ReturnType<typeof watchRelayRead> | null>(null)
+  const groupStateRef = useRef<ReturnType<typeof watchRelayRead> | null>(null)
+  const joinReadRef = useRef<ReturnType<typeof watchRelayRead> | null>(null)
+  const retryMembersRef = useRef<(() => void) | null>(null)
+  const epochHandlerRef = useRef<((ev: NostrEvent) => void) | null>(null)
+  const [chatRead, setChatRead] = useState<{ key: string; status: RelayReadStatus } | null>(null)
+  const [stateRead, setStateRead] = useState<{ key: string; status: RelayReadStatus } | null>(null)
+  const earlierRequestRef = useRef<ServersEngine['loadOlderMessages'] | null>(null)
+  const [historyStatus, setHistoryStatus] = useState<GroupHistoryStatus>('available')
+  const loadOlderMessages = useCallback<ServersEngine['loadOlderMessages']>(async beforeInsert => {
+    await earlierRequestRef.current?.(beforeInsert)
+  }, [])
+  const [, setHistoryVersion] = useState(0)
   const [sending, setSending] = useState(false)
   const [creating, setCreating] = useState(false)
   const [replyingTo, setReplyingTo] = useState<ServerMessage | null>(null)
@@ -837,6 +853,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const existing = extraEpochSecretsRef.current.get(serverId) ?? []
     if (existing.some((e) => e.secretB64 === entry.secretB64 && e.epoch === entry.epoch)) return
     extraEpochSecretsRef.current.set(serverId, [...existing, entry].slice(-64))
+    if (activeViewRef.current.type === 'server' && activeViewRef.current.serverId === serverId) {
+      setHistoryVersion(v => v + 1)
+    }
   }, [])
 
   const syncActiveChannelMessagesWithV2State = useCallback(
@@ -923,7 +942,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         ],
         {
           maxWaitMs: timeoutMs,
-          graceAfterEventMs: 650,
+          graceAfterEventMs: 1500,
           acceptEvent: (ev) =>
             ev.kind === KIND_GROUP_V2_EPOCH &&
             parseV2EpochBundleEvent(ev, target.id, { skipVerify: true }) !== null,
@@ -963,7 +982,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           [{ kinds: [KIND_GROUP_V2_SHARD], '#t': shardTags, limit: 80 }],
           {
             maxWaitMs: 4500,
-            graceAfterEventMs: 650,
+            graceAfterEventMs: 1500,
             resetGraceOnEvent: true,
             acceptEvent: (ev) => ev.kind === KIND_GROUP_V2_SHARD,
           }
@@ -1010,6 +1029,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
         if (identityManager.getWipeGeneration() !== wipeGen) return null
 
+        const latestLive = joinedServersRef.current.find(s => s.id === target.id)
+        if (!latestLive || latestLive.founderPubkey.toLowerCase() !== founderPk) return null
+        if (isV2Server(latestLive)) return latestLive
+        if (nextState.epoch < (latestLive.v2Epoch ?? 1) ||
+            (nextState.epoch === latestLive.v2Epoch && nextState.rev < latestLive.rev)) continue
         const secretB64 = base64UrlEncodeV2(epochSecretBytes)
         recordExtraEpochSecret(target.id, {
           epoch: nextState.epoch,
@@ -1020,13 +1044,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           recordExtraEpochSecret(target.id, ep)
         }
 
-        const latestLive = joinedServersRef.current.find((s) => s.id === target.id) ?? target
-        const mergedState: SecureGroupStateV2 = isV2Server(latestLive)
-          ? {
-              ...nextState,
-              epochHistory: mergeEpochHistories(nextState.epochHistory, latestLive.v2State.epochHistory),
-            }
-          : nextState
+        const mergedState = nextState
         const healedSummary = summaryFromV2State(latestLive, mergedState, parsed.event.id, masterPk)
         v2CanonicalMetaRef.current.set(target.id, {
           eventId: parsed.event.id,
@@ -1090,6 +1108,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       const master = identityManager.getMasterKeyMaterial()
       const actorPk = master.pubkey.toLowerCase()
+      const wipeGen = identityManager.getWipeGeneration()
+      const currentBase = () => {
+        const live = joinedServersRef.current.find(s => s.id === serverId)
+        return identityManager.getWipeGeneration() === wipeGen && isV2Server(live) &&
+          live.founderPubkey === target.founderPubkey && live.v2ActiveEpochEventId === target.v2ActiveEpochEventId &&
+          live.v2State.epoch === target.v2State.epoch && live.v2State.rev === target.v2State.rev ? live : null
+      }
       const prevCreatedAt = Math.max(
         v2LastIssuedSecRef.current.get(serverId) ?? 0,
         v2CanonicalMetaRef.current.get(serverId)?.createdAt ?? 0,
@@ -1193,8 +1218,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         try {
           await pool.waitForChatRelay(targetRelays, { forceWake: true, timeoutMs: 4500 })
           for (const signedShard of signedShards) {
+            if (!currentBase()) break
             await pool.publish(targetRelays, signedShard, 6500)
           }
+          if (!currentBase()) throw new Error('Group changed while signing')
           const pubRes = await pool.publish(targetRelays, signedEpoch, 6500)
           publishedToRelay = pubRes.acceptedRelays.length > 0
         } catch {
@@ -1204,7 +1231,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           v2ReseededRef.current.add(`${serverId}:${nextState.epoch}:${nextState.rev}`)
         }
 
-        const updatedSummary = summaryFromV2State(target, nextState, signedEpoch.id, actorPk)
+        // A relay echo or another admin's update can arrive while the publish is pending.
+        const live = currentBase()
+        if (!live) {
+          if (identityManager.getWipeGeneration() !== wipeGen) return { ok: false }
+          const latest = joinedServersRef.current.find(s => s.id === serverId)
+          if (latest?.v2ActiveEpochEventId === signedEpoch.id) {
+            return { ok: true, publishedToRelay: true, state: nextState, eventId: signedEpoch.id }
+          }
+          if (!opts?.silent) pushToast('warning', 'Group changed. Please retry your update.')
+          return { ok: false }
+        }
+        const updatedSummary = summaryFromV2State(live, nextState, signedEpoch.id, actorPk)
         v2CanonicalMetaRef.current.set(serverId, {
           eventId: signedEpoch.id,
           createdAt: signedEpoch.created_at,
@@ -1293,12 +1331,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       v2ReseededRef.current.add(reseedKey)
       const wipeGen = identityManager.getWipeGeneration()
       try {
-        const prevCreatedAt = Math.max(
-          v2LastIssuedSecRef.current.get(serverId) ?? 0,
-          v2CanonicalMetaRef.current.get(serverId)?.createdAt ?? 0,
-          srv.v2State.updatedAt ?? 0
-        )
-        const nowSec = Math.max(Math.floor(Date.now() / 1000), prevCreatedAt + 1)
+        // A reissued bundle has new lockboxes. Prefer the original event and its matching shards on relays that still have them.
+        const nowSec = Math.max(1, srv.v2State.updatedAt - 1)
         const uploadServers =
           blossomServers.length > 0 ? blossomServers : [...DEFAULT_BLOSSOM_SERVERS]
         const pkg = await buildV2EpochBundlePackage({
@@ -1329,11 +1363,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           forceWake: Boolean(opts?.force),
           timeoutMs: 4500,
         })
+        const stillCurrent = () => {
+          const live = joinedServersRef.current.find(s => s.id === serverId)
+          return identityManager.getWipeGeneration() === wipeGen && live?.v2State === srv.v2State
+        }
         for (const signedShard of signedShards) {
+          if (!stillCurrent()) return false
           await pool.publish(targetRelays, signedShard, 6500)
         }
+        if (!stillCurrent()) return false
         const pubRes = await pool.publish(targetRelays, signedEpoch, 6500)
-        if (pubRes.acceptedRelays.length === 0) {
+        if (!stillCurrent() || pubRes.acceptedRelays.length === 0) {
           v2ReseededRef.current.delete(reseedKey)
           return false
         }
@@ -1692,6 +1732,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     }
   }, [])
 
+  const profileNameRef = useRef(getProfileName)
+  useLayoutEffect(() => { profileNameRef.current = getProfileName }, [getProfileName])
   const resolveGroupMemberHandle = useCallback(
     (pk: string, v2State?: SecureGroupStateV2 | null, nicknameHint?: string): string => {
       const cleanPk = pk.trim().toLowerCase()
@@ -1708,12 +1750,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           nicknameHint,
           presenceTracker.getNickname(cleanPk),
           crossChanNick,
-          getProfileName?.(cleanPk),
+          profileNameRef.current?.(cleanPk),
           stateNick
         ) ?? ''
       return formatDisplayHandle(nick, cleanPk)
     },
-    [getProfileName, identityManager, presenceTracker]
+    [identityManager, presenceTracker]
   )
 
   const emitGroupMembershipNotice = useCallback(
@@ -1860,7 +1902,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           ) {
             return null
           }
-          return sortChannelMessagesWithPending([...prev, sysMsg], 'pending-srv-').slice(-250)
+          return sortChannelMessagesWithPending([...prev, sysMsg], 'pending-srv-').slice(-Math.max(350, prev.length))
         },
         { allowBackgroundPersist: true }
       )
@@ -2325,7 +2367,22 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const relays = Array.from(relaySet).slice(0, 12)
     if (relays.length === 0 || stateTags.length === 0) return
 
+    const blobReads = new AbortController()
     const shardsByGroup = new Map<string, NostrEvent[]>()
+    const shardRequests = new Map<string, () => void>()
+    const requestShards = (server: ServerSummary, epoch: number) => {
+      const tag = getV2ShardTag(server.id, server.founderPubkey, epoch)
+      if (shardRequests.has(tag) || shardRequests.size >= 8) return
+      // A device returning after several rotations needs shards beyond the next epoch.
+      const sub = watchRelayRead(pool, `agnostr-v2-shards-${++serverSubSeqRef.current}`,
+        resolveGroupRelays(server.relays), [{ kinds: [KIND_GROUP_V2_SHARD], '#t': [tag], limit: 200 }],
+        { onEvent: ev => { if (getTagValue(ev.tags, 'd')?.startsWith('ag2:sh:')) onEpochEvent(ev) } })
+      const timer = window.setTimeout(() => {
+        sub.stop()
+        shardRequests.delete(tag)
+      }, 30000)
+      shardRequests.set(tag, () => { window.clearTimeout(timer); sub.stop() })
+    }
     const pendingShardBundles = new Map<string, NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>[]>()
     const seenEpochEventIds = new Set<string>()
 
@@ -2346,18 +2403,21 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         if (parsed.authorPubkey.toLowerCase() !== expectedFounder) return
       }
 
+      if (parsed.envelope.shardCount) {
+        const list = pendingShardBundles.get(parsed.groupId) ?? []
+        if (!list.some(b => b.event.id === parsed.event.id)) {
+          pendingShardBundles.set(parsed.groupId, [...list.slice(-10), parsed])
+        }
+      }
       const resolved = await resolveEpochBundlePayload({
+        signal: blobReads.signal,
         parsedBundle: parsed,
         shardEvents: shardsByGroup.get(parsed.groupId),
       })
       if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
       if (!resolved) {
-        if (parsed.envelope.shardCount && parsed.envelope.shardCount > 0) {
-          const list = pendingShardBundles.get(parsed.groupId) ?? []
-          if (!list.some((b) => b.event.id === parsed.event.id)) {
-            pendingShardBundles.set(parsed.groupId, [...list.slice(-10), parsed])
-          }
-        }
+        if (parsed.envelope.shardCount) requestShards(liveSrv, parsed.envelope.epoch)
+        seenEpochEventIds.delete(parsed.event.id)
         return
       }
 
@@ -2385,8 +2445,20 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
 
+      if (!epochSecretBytes && resolved.incomplete) {
+        requestShards(liveSrv, parsed.envelope.epoch)
+        seenEpochEventIds.delete(parsed.event.id)
+        return
+      }
+      if (parsed.envelope.shardCount) {
+        const list = pendingShardBundles.get(parsed.groupId) ?? []
+        pendingShardBundles.set(parsed.groupId, list.filter(b => b.event.id !== parsed.event.id))
+      }
       if (!epochSecretBytes) {
-        if (!existingV2Srv) return
+        if (!existingV2Srv) {
+          seenEpochEventIds.delete(parsed.event.id)
+          return
+        }
         // Only warn if a strictly newer epoch was signed by the founder or a known authorized actor
         const curEpoch = existingV2Srv.v2Epoch ?? existingV2Srv.v2State.epoch
         if (parsed.envelope.epoch > curEpoch) {
@@ -2415,17 +2487,15 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       )
       if (!nextState || cancelled || identityManager.getWipeGeneration() !== wipeGen) return
 
-      // Always cache valid concurrent fork secrets so zero messages are lost during simultaneous rotations
-      const secretB64 = base64UrlEncodeV2(epochSecretBytes)
-      recordExtraEpochSecret(liveSrv.id, {
-        epoch: nextState.epoch,
-        secretB64,
-        startedAt: nextState.epochStartedAt,
-      })
-
       // Re-fetch latest live state before validation & merge
       const latestSrv = joinedServersRef.current.find((s) => s.id === parsed.groupId)
-      if (!latestSrv) return
+      if (!latestSrv || nextState.founderPubkey !== latestSrv.founderPubkey.toLowerCase()) return
+      if (isV2Server(latestSrv) && nextState.epoch <= latestSrv.v2State.epoch &&
+          (parsed.authorPubkey === latestSrv.founderPubkey || getMemberEffectiveRole(latestSrv.v2State, parsed.authorPubkey))) {
+        recordExtraEpochSecret(latestSrv.id, {
+          epoch: nextState.epoch, secretB64: base64UrlEncodeV2(epochSecretBytes), startedAt: nextState.epochStartedAt,
+        })
+      }
 
       // Self-heal a synced/compacted v2 group that temporarily lacked full v2State
       if (!isV2Server(latestSrv) && isV2GroupSummary(latestSrv)) {
@@ -2434,7 +2504,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         if (
           nextState.id !== latestSrv.id ||
           (expectedFounder && nextState.founderPubkey.toLowerCase() !== expectedFounder) ||
-          nextState.epoch < minEpoch
+          nextState.epoch < minEpoch ||
+          (nextState.epoch === latestSrv.v2Epoch && nextState.rev < latestSrv.rev)
         ) {
           return
         }
@@ -2528,7 +2599,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
       let transitionOk = false
       if (nextState.epoch < prevState.epoch) {
-        // Older epoch bundle: secret is already cached in extraEpochSecretsRef above
         return
       } else if (nextState.epoch === prevState.epoch && nextState.rev === prevState.rev) {
         // Concurrent fork at identical (epoch, rev): resolve deterministically via compareEpochCandidates
@@ -2606,6 +2676,29 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       emitAuditMembershipNotices(nextSummary, prevState, mergedState, true)
     }
 
+    const processingBundles = new Set<string>()
+    const newShards = new Set<string>()
+    const processBundle = async (bundle: NonNullable<ReturnType<typeof parseV2EpochBundleEvent>>) => {
+      const id = bundle.event.id
+      if (processingBundles.has(id)) {
+        newShards.add(id)
+        return
+      }
+      processingBundles.add(id)
+      try {
+        do {
+          newShards.delete(id)
+          await processParsedBundle(bundle)
+        } while (!cancelled && newShards.has(id) &&
+          pendingShardBundles.get(bundle.groupId)?.some(b => b.event.id === id))
+      } catch {
+        seenEpochEventIds.delete(id)
+      } finally {
+        processingBundles.delete(id)
+        newShards.delete(id)
+      }
+    }
+
     const epochFilters: Filter[] = [
       { kinds: [KIND_GROUP_V2_EPOCH], '#t': Array.from(new Set(stateTags)), limit: 80 },
     ]
@@ -2617,61 +2710,64 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       })
     }
 
-    const unsubEpoch = pool.subscribe(
-      `agnostr-v2-epoch-${++serverSubSeqRef.current}`,
-      relays,
-      epochFilters,
-      {
-        onEvent: (ev) => {
-          if (cancelled || ev.kind !== KIND_GROUP_V2_EPOCH) return
-          if (!verifyEventCached(ev)) return
-          const dTag = getTagValue(ev.tags, 'd') ?? ''
-          if (dTag.startsWith('ag2:sh:')) {
-            const parts = dTag.split(':')
-            const gid = parts[2]
-            if (!gid) return
-            const existing = shardsByGroup.get(gid) ?? []
-            if (existing.some((e) => e.id === ev.id)) return
-            shardsByGroup.set(gid, [...existing.slice(-200), ev])
-            const queued = pendingShardBundles.get(gid)
-            if (queued && queued.length > 0) {
-              for (const b of queued) {
-                void processParsedBundle(b)
-              }
-            }
-            return
+    const onEpochEvent = (ev: NostrEvent) => {
+      if (cancelled || ev.kind !== KIND_GROUP_V2_EPOCH) return
+      if (!verifyEventCached(ev)) return
+      const dTag = getTagValue(ev.tags, 'd') ?? ''
+      if (dTag.startsWith('ag2:sh:')) {
+        const parts = dTag.split(':')
+        const gid = parts[2]
+        if (!gid || !joinedServersRef.current.some(s => s.id === gid)) return
+        const existing = shardsByGroup.get(gid) ?? []
+        if (existing.some((e) => e.id === ev.id)) return
+        shardsByGroup.set(gid, [...existing.slice(-200), ev])
+        const queued = pendingShardBundles.get(gid)
+        if (queued && queued.length > 0) {
+          for (const b of queued) {
+            if (b.authorPubkey === ev.pubkey && b.event.created_at === ev.created_at) void processBundle(b)
           }
-          if (!dTag.startsWith('ag2:ep:')) return
-          if (seenEpochEventIds.has(ev.id)) return
-          seenEpochEventIds.add(ev.id)
-          const matchedTag = ev.tags.find((t) => t[0] === 't' && stateTagToServerId.has(t[1]))?.[1]
-          const expectedGid = matchedTag ? stateTagToServerId.get(matchedTag) : undefined
-          const parsed = parseV2EpochBundleEvent(ev, expectedGid, { skipVerify: true })
-          if (!parsed) return
-          void processParsedBundle(parsed)
-        },
+        }
+        return
       }
+      if (!dTag.startsWith('ag2:ep:')) return
+      if (seenEpochEventIds.has(ev.id)) return
+      if (seenEpochEventIds.size >= 2048) seenEpochEventIds.delete(seenEpochEventIds.values().next().value!)
+      seenEpochEventIds.add(ev.id)
+      const matchedTag = ev.tags.find((t) => t[0] === 't' && stateTagToServerId.has(t[1]))?.[1]
+      const expectedGid = matchedTag ? stateTagToServerId.get(matchedTag) : undefined
+      if (!expectedGid) return
+      const parsed = parseV2EpochBundleEvent(ev, expectedGid, { skipVerify: true })
+      if (!parsed) return
+      void processBundle(parsed)
+    }
+    epochHandlerRef.current = onEpochEvent
+    const epochRead = watchRelayRead(pool,
+      `agnostr-v2-epoch-${++serverSubSeqRef.current}`, relays, epochFilters, { onEvent: onEpochEvent }
     )
-    unsubs.push(unsubEpoch)
+    unsubs.push(epochRead.stop)
 
     if (joinTags.length > 0) {
-      const unsubJoins = pool.subscribe(
+      const processing = new Set<string>()
+      const remember = (id: string) => {
+        if (seenV2JoinEventIdsRef.current.size >= MAX_SEEN_V2_JOIN_EVENT_IDS) {
+          const oldest = seenV2JoinEventIdsRef.current.values().next().value
+          if (oldest !== undefined) seenV2JoinEventIdsRef.current.delete(oldest)
+        }
+        seenV2JoinEventIdsRef.current.add(id)
+      }
+      const joins = watchRelayRead(pool,
         `agnostr-v2-join-${++serverSubSeqRef.current}`,
         relays,
         [{ kinds: [KIND_GROUP_V2_JOIN], '#t': joinTags, limit: 60 }],
         {
           onEvent: (ev) => {
             if (cancelled || ev.kind !== KIND_GROUP_V2_JOIN) return
-            if (seenV2JoinEventIdsRef.current.has(ev.id)) return
-            if (seenV2JoinEventIdsRef.current.size >= MAX_SEEN_V2_JOIN_EVENT_IDS) {
-              const oldest = seenV2JoinEventIdsRef.current.values().next().value
-              if (oldest !== undefined) seenV2JoinEventIdsRef.current.delete(oldest)
-            }
-            seenV2JoinEventIdsRef.current.add(ev.id)
             if (!verifyEventCached(ev)) return
             const matchedTag = ev.tags.find((t) => t[0] === 't' && joinTagToServerId.has(t[1]))?.[1]
             const targetServerId = matchedTag ? joinTagToServerId.get(matchedTag) : undefined
             if (!targetServerId) return
+            if (processing.has(ev.id) || seenV2JoinEventIdsRef.current.has(ev.id)) return
+            processing.add(ev.id)
             const dTag = getTagValue(ev.tags, 'd') ?? ''
 
             void v2JoinEnrollQueueRef.current.enqueue(
@@ -2714,7 +2810,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                   ) {
                     return
                   }
-                  await publishV2StateUpdate(
+                  const result = await publishV2StateUpdate(
                     liveSrv.id,
                     (prev, actorPk, ts) => {
                       if (leaverPk === prev.founderPubkey.toLowerCase()) return null
@@ -2741,6 +2837,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                     },
                     { silent: true }
                   )
+                  if (result.ok) remember(ev.id)
                   return
                 }
 
@@ -2754,7 +2851,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                 const joinerPk = parsedJoin.joinerPubkey.toLowerCase()
                 if (state.bannedPubkeys.some((b) => b.toLowerCase() === joinerPk)) return
                 const inv = state.invites.find((i) => i.id === parsedJoin.inviteId)
-                if (isStaleV2JoinEnrollment(state, parsedJoin, inv)) return
+                if (!inv || inv.revokedAt || isStaleV2JoinEnrollment(state, parsedJoin, inv)) return
+                if (state.members.some(m => m.pubkey.toLowerCase() === joinerPk)) {
+                  remember(ev.id)
+                  return
+                }
+                if (inv.expiresAt && inv.expiresAt <= nowSec) return
+                if (inv.maxUses && inv.usedBy.length >= inv.maxUses) return
 
                 emitGroupMembershipNotice({
                   server: liveSrv,
@@ -2767,18 +2870,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                   allowToast: true,
                 })
 
-                if (state.members.some((m) => m.pubkey.toLowerCase() === joinerPk)) return
-                if (!inv || inv.revokedAt) return
-                if (inv.expiresAt && inv.expiresAt <= nowSec) return
-                if (inv.maxUses && inv.usedBy.length >= inv.maxUses) return
-
                 const myPerms = getMemberPermissions(state, myNowPk, nowSec)
                 if (!myPerms.invite && !myPerms.manageRoles) return
                 const myRank = getMemberEffectiveRole(state, myNowPk)?.rank ?? 0
                 const invRole = getRoleById(state, inv.roleId)
                 if (!invRole || invRole.rank >= myRank) return
 
-                await publishV2StateUpdate(
+                const result = await publishV2StateUpdate(
                   liveSrv.id,
                   (prev, actorPk, ts) => {
                     if (prev.bannedPubkeys.some((b) => b.toLowerCase() === joinerPk)) return null
@@ -2830,17 +2928,23 @@ export function useServers(opts: UseServersOptions): UseServersResult {
                   },
                   { silent: true }
                 )
+                if (result.ok) remember(ev.id)
               },
               () => undefined
-            )
+            ).catch(() => undefined).finally(() => processing.delete(ev.id))
           },
         }
       )
-      unsubs.push(unsubJoins)
+      joinReadRef.current = joins
+      unsubs.push(joins.stop)
     }
 
     return () => {
       cancelled = true
+      blobReads.abort()
+      epochHandlerRef.current = null
+      joinReadRef.current = null
+      for (const stop of shardRequests.values()) stop()
       for (const u of unsubs) u()
     }
   }, [
@@ -2856,23 +2960,56 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     pushToast,
   ])
 
+  const activeRelaysKey = activeServer?.relays.join(',') ?? ''
+  const activeStateKey = activeServer && isV2GroupSummary(activeServer)
+    ? getV2StateTag(activeServer.id, activeServer.founderPubkey) : ''
+  const needsGroupState = !!activeStateKey && !isV2Server(activeServer)
+  useEffect(() => {
+    if (!pool || !activeStateKey) return
+    const relays = resolveGroupRelays(activeRelaysKey.split(','))
+    const update = (status: RelayReadStatus) => setStateRead({ key: activeStateKey, status })
+    update('loading')
+    // Give the open group its own result limit even when other groups are much busier.
+    const watch = watchRelayRead(pool, `agnostr-v2-current-${++serverSubSeqRef.current}`, relays,
+      [{ kinds: [KIND_GROUP_V2_EPOCH], '#t': [activeStateKey], limit: 32 }],
+      { onEvent: ev => epochHandlerRef.current?.(ev) }, update)
+    groupStateRef.current = watch
+    return () => {
+      groupStateRef.current = null
+      watch.stop()
+    }
+  }, [pool, activeStateKey, activeRelaysKey])
+
+  // A synced group can arrive before any relay has received the encrypted state.
+  useEffect(() => {
+    if (!needsGroupState || !pool) return
+    const timers = [4000, 15000, 45000].map(delay => window.setTimeout(() => {
+      if (!document.hidden && navigator.onLine !== false) groupStateRef.current?.refresh()
+    }, delay))
+    return () => timers.forEach(timer => window.clearTimeout(timer))
+  }, [pool, needsGroupState, activeStateKey])
+
   // Proactive auto-rotation check when focusing an E2EE v2 group
   const activeV2Id = isV2Server(activeServer) ? activeServer.id : ''
   const activeV2EpochNum = isV2Server(activeServer) ? activeServer.v2State.epoch : 0
   useEffect(() => {
-    if (!activeV2Id) return
-    maybeAutoRotateV2(activeV2Id)
-  }, [activeV2Id, activeV2EpochNum, maybeAutoRotateV2])
+    if (!activeV2Id || stateRead?.key !== activeStateKey || stateRead.status !== 'ready') return
+    const timer = window.setTimeout(() => maybeAutoRotateV2(activeV2Id), 2000)
+    return () => window.clearTimeout(timer)
+  }, [activeV2Id, activeV2EpochNum, activeStateKey, stateRead, maybeAutoRotateV2])
 
   // Live channel messages & reactions subscription for active server + channel
   const activeChannelId = activeChannel?.id ?? ''
   const activeEncKey = activeServer?.encryptionKeyB64 ?? ''
+  const activeBlockedKey = [...blockedSet].sort().join(',')
   const activeBannedKey = (activeServer?.bannedPubkeys ?? []).join(',')
   const activeV2HistoryKey = isV2Server(activeServer)
-    ? `${activeServer.v2State.epoch}:${activeServer.v2State.epochHistory.map((e) => e.epoch).join(',')}`
+    ? getEffectiveEpochHistory(activeServer).map(e => `${e.epoch}:${e.secretB64}`).join(',')
     : activeServer && isV2GroupSummary(activeServer)
       ? `partial:${activeServer.v2Epoch ?? 0}:${activeServer.v2EpochSecretB64 ? '1' : '0'}`
       : ''
+
+  useEffect(() => { setReplyingTo(null) }, [activeServerChanKey])
 
   useEffect(() => {
     let cancelled = false
@@ -2880,7 +3017,6 @@ export function useServers(opts: UseServersOptions): UseServersResult {
 
     if (!activeServer || !activeChannelId) {
       setServerMessagesState({ key: '', items: [] })
-      setReplyingTo(null)
       return
     }
 
@@ -2910,14 +3046,18 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
       return { key: targetKey, items: cached }
     })
-    setReplyingTo(null)
 
+    setHistoryStatus('available')
     if (!pool) return
+    const updateStatus = (status: RelayReadStatus) => setChatRead({ key: targetKey, status })
+    updateStatus('loading')
 
-    const seenIds = new Set<string>(cached.map((m) => m.id))
+    const local = rawMessagesKeyRef.current === targetKey ? rawMessagesRef.current : cached
+    const cachedIds = new Set(local.filter(m => !m.decryptFailed && !m.isBlockedPlaceholder && !isUnconfirmed(m)).map(m => m.id))
+    const seenIds = new Set(cachedIds)
+    const cursor = groupHistoryCursor()
     const pendingReactions = new Map<string, PendingServerReaction[]>()
     const pendingMutations = new Map<string, ParsedV2MessageMutation[]>()
-    const since = Math.floor(Date.now() / 1000) - 7 * 24 * 60 * 60
 
     const isVirtual = serverSnapshot.kind === 'virtual'
     if (!isVirtual) return
@@ -2943,42 +3083,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     const chanTag = !isV2 ? getVirtualChannelTag(serverSnapshot, chanId) : ''
     const targetRelays = resolveGroupRelays(serverSnapshot.relays)
 
-    if (targetRelays.length === 0) return
-    if (isV2 && v2ChanTags.length === 0) return
+    if (!targetRelays.length || (isV2 && !v2ChanTags.length)) {
+      updateStatus('waiting')
+      return
+    }
 
-    const filters: Filter[] = isV2
-      ? (() => {
-          const out: Filter[] = []
-          for (let i = 0; i < v2ChanTags.length; i += 32) {
-            out.push({
-              kinds: [KIND_GROUP_V2_CHAT, KIND_GROUP_V2_REACTION],
-              '#t': v2ChanTags.slice(i, i + 32),
-              since,
-              limit: 250,
-            })
-          }
-          return out
-        })()
-      : [
-          {
-            kinds: [KIND_VIRTUAL_CHAT, KIND_EPHEMERAL_REACTION],
-            '#t': [chanTag],
-            since,
-            limit: 250,
-          },
-        ]
-
+    const filters = groupChatFilters(isV2 ? v2ChanTags : [chanTag], KIND_VIRTUAL_CHAT, KIND_EPHEMERAL_REACTION)
     const wipeGen = identityManager.getWipeGeneration()
     const subId = `agnostr-srv-chat-${++serverSubSeqRef.current}`
-    const subStartSec = Math.floor(Date.now() / 1000)
-    let backfillDone = false
-    const eoseFallback = window.setTimeout(() => {
-      if (cancelled) return
-      backfillDone = true
-    }, 2500)
-
+    const controller = new AbortController()
     const isStale = () =>
-      cancelled ||
+      cancelled || identityManager.getWipeGeneration() !== wipeGen ||
       serverSubGenRef.current !== myGen ||
       activeServerChanKeyRef.current !== targetKey
 
@@ -2995,351 +3110,252 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           epochHistory: getEffectiveEpochHistory(live),
         }
       }
-      return isV2 ? { ...serverSnapshot.v2State, epochHistory: getEffectiveEpochHistory(serverSnapshot) } : null
+      return null
     }
 
-    const applyV2MutationToList = (
-      prev: ServerMessage[],
-      mutation: ParsedV2MessageMutation,
-      v2State: SecureGroupStateV2
-    ): { next: ServerMessage[] | null; found: boolean } => {
-      const idx = prev.findIndex((m) => m.id === mutation.targetId)
-      if (idx === -1) return { next: null, found: false }
-      const target = prev[idx]
-      if (!canActorMutateMessage(v2State, mutation.actorPubkey, target.pubkey, mutation.op, mutation.at)) {
-        return { next: null, found: true }
-      }
-      if (mutation.op === 'delete') {
-        return { next: prev.filter((m) => m.id !== mutation.targetId), found: true }
-      }
-      if (mutation.actorPubkey.toLowerCase() !== target.pubkey.toLowerCase()) {
-        return { next: null, found: true }
-      }
-      if (mutation.text === undefined) return { next: null, found: true }
-      if (target.editedAt && mutation.at < target.editedAt) {
-        return { next: null, found: true }
-      }
-      const next = [...prev]
-      next[idx] = {
-        ...target,
-        content: mutation.text,
-        isEmote: isEmoteContent(mutation.text),
-        mentions: extractMentions(mutation.text),
-        editedAt: mutation.at,
-        editedBy: mutation.actorPubkey,
-        editedByModerator: false,
-      }
-      return { next, found: true }
-    }
+    let historyLimit = local.length
+    const pendingRows = new Map<string, ServerMessage>()
+    const touched = new Set<string>()
+    let flushTimer: number | undefined
 
-    const unsub = pool.subscribe(subId, targetRelays, filters, {
-      onEose: () => {
-        if (isStale()) return
-        backfillDone = true
-        window.clearTimeout(eoseFallback)
-      },
-      onEvent: (ev) => {
-        if (isStale()) return
-        if (seenIds.has(ev.id)) return
-        if (!verifyEventCached(ev)) return
-        if (isStale()) return
-        seenIds.add(ev.id)
-        const alreadyCountedUnread = bgSeenIdsRef.current.has(ev.id)
-        bgSeenIdsRef.current.add(ev.id)
-        if (bgSeenIdsRef.current.size > 1200) {
-          const first = bgSeenIdsRef.current.values().next().value
-          if (first) bgSeenIdsRef.current.delete(first)
+    const flush = () => {
+      window.clearTimeout(flushTimer)
+      flushTimer = undefined
+      if (!touched.size || isStale()) return
+      const changedIds = [...touched]
+      touched.clear()
+      const incoming = [...pendingRows.values()]
+      pendingRows.clear()
+      const live = getLiveV2State()
+      if (isV2 && !live) return
+      const actions = changedIds.map(id => ({
+        id, edits: pendingMutations.get(id) ?? [], reactions: pendingReactions.get(id) ?? [],
+      }))
+      const limit = Math.min(1000, Math.max(350, historyLimit))
+
+      // Apply a burst of relay events in one state change and one storage write.
+      updateServerChannelMessages(serverSnapshot.id, chanId, prev => {
+        if (isStale()) return null
+        const byId = new Map(prev.map(m => [m.id, m]))
+        let changed = false
+        for (const row of incoming) {
+          if (blockedSetRef.current.has(row.pubkey) !== !!row.isBlockedPlaceholder ||
+              live?.deletedMessageIds.includes(row.id) || live?.bannedPubkeys.includes(row.pubkey)) continue
+          const existing = byId.get(row.id)
+          if (!existing || existing.decryptFailed || !!existing.isBlockedPlaceholder !== !!row.isBlockedPlaceholder) {
+            byId.set(row.id, row)
+            changed = true
+          } else if (isUnconfirmed(existing)) {
+            const echoed = acceptChatEcho([existing], row)
+            if (echoed) {
+              byId.set(row.id, echoed[0])
+              changed = true
+            }
+          }
         }
-        const isHistoryReplay = !backfillDone || ev.created_at < subStartSec - 2
+        for (const { id, edits, reactions } of actions) {
+          const target = byId.get(id)
+          if (!target || target.isSystem || target.isBlockedPlaceholder) continue
+          let next = target
+          if (live) {
+            for (const mut of edits) {
+              if (blockedSetRef.current.has(mut.actorPubkey) ||
+                  !canActorMutateMessage(live, mut.actorPubkey, target.pubkey, mut.op, mut.at)) continue
+              if (mut.op === 'delete') {
+                byId.delete(id)
+                changed = true
+                break
+              }
+              if (mut.text !== undefined && mut.at >= (next.editedAt ?? 0)) {
+                next = { ...next, content: mut.text, isEmote: isEmoteContent(mut.text),
+                  mentions: extractMentions(mut.text), editedAt: mut.at, editedBy: mut.actorPubkey, editedByModerator: false }
+              }
+            }
+          }
+          if (!byId.has(id)) continue
+          for (const reaction of reactions) {
+            if (!blockedSetRef.current.has(reaction.pubkey)) next = applyReaction(next, reaction, ownPubkeysRef.current)
+          }
+          if (next !== target) {
+            byId.set(id, next)
+            changed = true
+          }
+        }
+        if (!changed) return null
+        return backfillServerReplies(sortChannelMessagesWithPending([...byId.values()], 'pending-srv-').slice(-limit))
+      })
+    }
+    let collectingPage = false
+    const schedule = (id: string) => {
+      touched.add(id)
+      if (!collectingPage && flushTimer === undefined) flushTimer = window.setTimeout(flush, 16)
+    }
 
-        const pk = ev.pubkey.toLowerCase()
-
-        if (bannedSet.has(pk)) return
-
-        // Blocked sender: discard content (never decrypt!), never store, never notify —
-        // append minimal in-memory-only placeholder for chat messages only.
+    const inFlight = new Set<string>()
+    const awaitingMembership = new Map<string, NostrEvent>()
+    const receive = async (ev: NostrEvent, relay?: string) => {
+      const older = relay === undefined
+      if (isStale() || (ev.kind !== KIND_VIRTUAL_CHAT && ev.kind !== KIND_EPHEMERAL_REACTION) ||
+          !verifyEventCached(ev) || !matchesChannelTag(ev.tags)) return
+      if (relay && ev.kind === KIND_VIRTUAL_CHAT) cursor.observe(relay, ev, cachedIds.has(ev.id))
+      if (inFlight.has(ev.id) || (!older && seenIds.has(ev.id))) return
+      const pk = ev.pubkey.toLowerCase()
+      if (bannedSet.has(pk)) return
+      inFlight.add(ev.id)
+      try {
+        const state = getLiveV2State()
+        if (isV2 && !state) return
         if (blockedSetRef.current.has(pk)) {
-          if (ev.kind === KIND_VIRTUAL_CHAT && !ownPubkeysRef.current.has(pk)) {
-            if (!matchesChannelTag(ev.tags)) return
-            const rawNick = getTagValue(ev.tags, 'n') || presenceTracker.getNickname(pk) || ''
-            const cleanNick = rawNick.trim().slice(0, 32) || `anon${pk.slice(-4)}`
-            const placeholder: ServerMessage = {
-              id: ev.id,
-              serverId: serverSnapshot.id,
-              channelId: chanId,
-              pubkey: pk,
-              nickname: cleanNick,
-              displayHandle: formatDisplayHandle(cleanNick, pk),
-              content: '',
-              createdAt: ev.created_at,
-              tags: [],
-              isOwn: false,
-              isBlockedPlaceholder: true,
-              encrypted: Boolean(serverSnapshot.encrypted),
-              powBits: 0,
-              reactions: [],
-              mentions: [],
-            }
-            updateServerChannelMessages(
-              serverSnapshot.id,
-              chanId,
-              (prev) => {
-                if (prev.some((m) => m.id === placeholder.id)) return null
-                return sortChannelMessagesWithPending([...prev, placeholder], 'pending-srv-').slice(
-                  -350
-                )
-              },
-              { persist: false }
-            )
-          }
+          if (ev.kind !== KIND_VIRTUAL_CHAT || ownPubkeysRef.current.has(pk)) return
+          const nick = (getTagValue(ev.tags, 'n') || presenceTracker.getNickname(pk) || '').trim().slice(0, 32) || `anon${pk.slice(-4)}`
+          pendingRows.set(ev.id, {
+            id: ev.id, serverId: serverSnapshot.id, channelId: chanId, pubkey: pk, nickname: nick,
+            displayHandle: formatDisplayHandle(nick, pk), content: '', createdAt: ev.created_at, tags: [],
+            isOwn: false, isBlockedPlaceholder: true, encrypted: serverSnapshot.encrypted, powBits: 0, reactions: [], mentions: [],
+          })
+          schedule(ev.id)
           return
         }
 
-        // Ephemeral reaction (kind 20007) — verify channel tag ownership
         if (ev.kind === KIND_EPHEMERAL_REACTION) {
-          if (!matchesChannelTag(ev.tags)) return
-          const applyReactionEvent = (targetEventId: string, emoji: string) => {
-            if (!targetEventId || !emoji || emoji.length > 32) return
-            const parsedReaction: PendingServerReaction = { id: ev.id, targetEventId, pubkey: pk, emoji }
-            updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
-              let found = false
-              let changed = false
-              const next = prev.map((m) => {
-                if (m.id !== targetEventId) return m
-                found = true
-                const updated = applyReaction(m, parsedReaction, ownPubkeysRef.current)
-                if (updated !== m) changed = true
-                return updated
-              })
-              if (!found) {
-                const queue = pendingReactions.get(targetEventId) ?? []
-                if (!queue.some((q) => q.id === ev.id)) {
-                  queue.push(parsedReaction)
-                  pendingReactions.set(targetEventId, queue)
-                }
-                return null
+          const reaction = state
+            ? await parseV2ReactionEvent(ev, { state, channelId: chanId })
+            : { targetId: getTagValue(ev.tags, 'e'), emoji: (ev.content ?? '').trim(), at: ev.created_at }
+          if (!reaction?.targetId || !reaction.emoji || reaction.emoji.length > (state ? 32 : 16) || isStale()) return
+          if (state && !getMemberPermissions(state, pk, reaction.at).react) return
+          const id = reaction.targetId
+          const list = pendingReactions.get(id) ?? []
+          if (list.some(r => r.pubkey === pk && r.emoji === reaction.emoji)) return
+          list.push({ id: ev.id, targetEventId: id, pubkey: pk, emoji: reaction.emoji })
+          pendingReactions.set(id, list)
+          schedule(id)
+        } else {
+          const parsed = state
+            ? await parseV2ChannelEvent(ev, { state, channelId: chanId, ownPubkeys: ownPubkeysRef.current })
+            : await parseVirtualChatEvent(ev, serverSnapshot, chanId, ownPubkeysRef.current)
+          if (!parsed || isStale() || blockedSetRef.current.has(pk)) return
+          if ('op' in parsed) {
+            const list = pendingMutations.get(parsed.targetId) ?? []
+            if (list.some(edit => edit.eventId === parsed.eventId)) return
+            list.push(parsed)
+            list.sort((a, b) => a.at - b.at || a.eventId.localeCompare(b.eventId))
+            pendingMutations.set(parsed.targetId, list)
+            schedule(parsed.targetId)
+          } else {
+            if (parsed.serverId !== serverSnapshot.id || parsed.channelId !== chanId) return
+            const latest = getLiveV2State()
+            if (latest?.deletedMessageIds.includes(parsed.id)) return
+            if (latest && isIncomingV2SenderMuted(latest, pk, ev.created_at)) {
+              // A new member's message can arrive before the revision that enrolls them.
+              if (!latest.members.some(m => m.pubkey === pk)) {
+                if (awaitingMembership.size >= 100) awaitingMembership.delete(awaitingMembership.keys().next().value!)
+                awaitingMembership.set(ev.id, ev)
               }
-              return changed ? next : null
-            })
+              return
+            }
+            onIngestEventTagsRef.current?.(pk, ev.tags)
+            recordServerNickname(serverSnapshot.id, pk, parsed.nickname, parsed.createdAt)
+            if (!older && latest && parsed.epoch === latest.epoch) {
+              const countKey = `${serverSnapshot.id}:${latest.epoch}`
+              v2EpochMsgCountRef.current.set(countKey, (v2EpochMsgCountRef.current.get(countKey) ?? 0) + 1)
+            }
+            pendingRows.set(ev.id, parsed)
+            schedule(ev.id)
+            if (!older) groupChatRef.current?.received()
           }
-          if (isV2) {
-            const v2State = getLiveV2State()
-            if (!v2State) return
-            void parseV2ReactionEvent(ev, { state: v2State, channelId: chanId }).then((parsed) => {
-              if (!parsed || isStale()) return
-              const perms = getMemberPermissions(v2State, parsed.actorPubkey, parsed.at)
-              if (!perms.react) return
-              applyReactionEvent(parsed.targetId, parsed.emoji)
-            })
-            return
-          }
-          const targetEventId = getTagValue(ev.tags, 'e')
-          const emoji = (ev.content ?? '').trim()
-          if (!targetEventId || !emoji || emoji.length > 16) return
-          applyReactionEvent(targetEventId, emoji)
+        }
+        if (seenIds.size >= 3000) seenIds.delete(seenIds.values().next().value!)
+        seenIds.add(ev.id)
+        if (pendingReactions.size > 1000) pendingReactions.delete(pendingReactions.keys().next().value!)
+        if (pendingMutations.size > 1000) pendingMutations.delete(pendingMutations.keys().next().value!)
+      } finally {
+        inFlight.delete(ev.id)
+      }
+    }
+
+    const watch = watchRelayRead(pool, subId, targetRelays, filters, {
+      onEvent: (ev, relay) => { void receive(ev, relay).catch(() => undefined) },
+      onEose: cursor.finish,
+      onRelayReset: cursor.reset,
+    }, updateStatus)
+    groupChatRef.current = watch
+    retryMembersRef.current = () => {
+      if (!awaitingMembership.size) return
+      const state = getLiveV2State()
+      if (!state) return
+      for (const [id, ev] of awaitingMembership) {
+        if (isIncomingV2SenderMuted(state, ev.pubkey, ev.created_at)) continue
+        awaitingMembership.delete(id)
+        void receive(ev).catch(() => undefined)
+      }
+    }
+    let paging = false
+    earlierRequestRef.current = async beforeInsert => {
+      if (paging || isStale()) return
+      const rows = rawMessagesRef.current
+      const first = rows.find(m => !m.isSystem && !m.isBlockedPlaceholder && !isUnconfirmed(m))
+      if (!first) return
+      paging = true
+      setHistoryStatus('loading')
+      try {
+        const until = cursor.until(first.createdAt)
+        const loaded = new Set(rows.filter(m => !m.decryptFailed).map(m => m.id))
+        let responded = 0
+        const events = await collectFromRelays(pool, `agnostr-srv-older-${++serverSubSeqRef.current}`,
+          targetRelays, earlierGroupFilters(filters, KIND_VIRTUAL_CHAT, until), {
+            maxWaitMs: 5000, graceAfterEventMs: 1300, resetGraceOnEvent: true, signal: controller.signal,
+            onComplete: count => { responded = count },
+            acceptEvent: ev => ev.kind === KIND_VIRTUAL_CHAT && ev.created_at <= until && matchesChannelTag(ev.tags),
+          })
+        if (isStale()) return
+        const sorted = events.sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id))
+        const unseen = sorted.filter(ev => !loaded.has(ev.id)).slice(0, groupPageLimit)
+        if (!unseen.length) {
+          if (responded < Math.min(2, targetRelays.length)) {
+            setHistoryStatus('retry')
+          } else if (sorted.length >= groupPageLimit) {
+            cursor.advance(until, sorted[sorted.length - 1].created_at)
+            setHistoryStatus('available')
+          } else setHistoryStatus('exhausted')
           return
         }
-
-        // Chat message (kind 9)
-        if (ev.kind === KIND_VIRTUAL_CHAT) {
-          if (!matchesChannelTag(ev.tags)) return
-          const ingest = (parsed: ServerMessage | null) => {
-            if (!parsed || isStale()) return
-            if (identityManager.getWipeGeneration() !== wipeGen) return
-            if (parsed.serverId !== serverSnapshot.id || parsed.channelId !== chanId) return
-            if (blockedSetRef.current.has(pk) || bannedSet.has(pk)) return
-            onIngestEventTagsRef.current?.(pk, ev.tags)
-            if (!parsed.isSystem && !parsed.isBlockedPlaceholder) {
-              recordServerNickname(serverSnapshot.id, pk, parsed.nickname, parsed.createdAt)
-            }
-
-            updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
-              if (prev.some((m) => m.id === parsed.id)) {
-                const echoed = acceptChatEcho(prev, parsed)
-                return echoed ? sortChannelMessagesWithPending(echoed, 'pending-srv-') : null
-              }
-
-              let hydrated: ServerMessage = parsed
-              const liveV2 = isV2 ? getLiveV2State() : null
-              if (liveV2) {
-                if (liveV2.deletedMessageIds.includes(hydrated.id)) return null
-                const queuedMuts = pendingMutations.get(hydrated.id)
-                if (queuedMuts && queuedMuts.length > 0) {
-                  pendingMutations.delete(hydrated.id)
-                  queuedMuts.sort((a, b) => a.at - b.at)
-                  for (const mut of queuedMuts) {
-                    if (!canActorMutateMessage(liveV2, mut.actorPubkey, hydrated.pubkey, mut.op, mut.at)) {
-                      continue
-                    }
-                    if (mut.op === 'delete') return null
-                    if (
-                      mut.op === 'edit' &&
-                      mut.actorPubkey.toLowerCase() === hydrated.pubkey.toLowerCase() &&
-                      mut.text !== undefined &&
-                      mut.at >= (hydrated.editedAt ?? 0)
-                    ) {
-                      hydrated = {
-                        ...hydrated,
-                        content: mut.text,
-                        isEmote: isEmoteContent(mut.text),
-                        mentions: extractMentions(mut.text),
-                        editedAt: mut.at,
-                        editedBy: mut.actorPubkey,
-                        editedByModerator: false,
-                      }
-                    }
-                  }
-                }
-              }
-
-              if (hydrated.replyTo && (!hydrated.replyTo.preview || !hydrated.replyTo.nickname)) {
-                const parent = prev.find((m) => m.id === hydrated.replyTo!.id)
-                if (parent) {
-                  hydrated = {
-                    ...hydrated,
-                    replyTo: {
-                      ...hydrated.replyTo,
-                      pubkey: parent.pubkey,
-                      nickname: parent.nickname,
-                      preview: parent.content.slice(0, 120),
-                    },
-                  }
-                }
-              }
-
-              const queued = pendingReactions.get(hydrated.id)
-              if (queued && queued.length > 0) {
-                pendingReactions.delete(hydrated.id)
-                for (const qr of queued) {
-                  hydrated = applyReaction(hydrated, qr, ownPubkeysRef.current)
-                }
-              }
-
-              const backfilledPrev = prev.map((m) => {
-                if (m.replyTo?.id === hydrated.id && (!m.replyTo.preview || !m.replyTo.nickname)) {
-                  return {
-                    ...m,
-                    replyTo: {
-                      ...m.replyTo,
-                      pubkey: hydrated.pubkey,
-                      nickname: hydrated.nickname,
-                      preview: hydrated.content.slice(0, 120),
-                    },
-                  }
-                }
-                return m
-              })
-
-              return sortChannelMessagesWithPending(
-                [...backfilledPrev, hydrated],
-                'pending-srv-'
-              ).slice(-350)
-            })
-
-            if (!isHistoryReplay && !alreadyCountedUnread && !parsed.isOwn && !parsed.isSystem) {
-              const view = activeViewRef.current
-              const isViewingThisChan =
-                view.type === 'server' &&
-                view.serverId === serverSnapshot.id &&
-                view.channelId === chanId
-              if (
-                !isViewingThisChan &&
-                !blockedSetRef.current.has(pk) &&
-                (!strictWhitelistRef.current || trustedSetRef.current.has(pk))
-              ) {
-                const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
-                const mentionedMe = doesContentMentionUser(
-                  parsed.content,
-                  parsed.mentions,
-                  identityManager.getNickname(),
-                  masterPk
-                )
-                const repliedToMe = Boolean(
-                  parsed.replyTo &&
-                    ((parsed.replyTo.pubkey &&
-                      ownPubkeysRef.current.has(parsed.replyTo.pubkey.toLowerCase())) ||
-                      (rawMessagesKeyRef.current === targetKey &&
-                        rawMessagesRef.current.some(
-                          (m) =>
-                            m.id === parsed.replyTo?.id &&
-                            (m.isOwn || ownPubkeysRef.current.has(m.pubkey.toLowerCase()))
-                        )))
-                )
-                incrementServerChannelUnread(
-                  serverSnapshot.id,
-                  chanId,
-                  mentionedMe || repliedToMe,
-                  { id: parsed.id, pubkey: pk }
-                )
-              }
-            }
-          }
-
-          const findParent = (id: string) =>
-            rawMessagesKeyRef.current === targetKey
-              ? rawMessagesRef.current.find((m) => m.id === id)
-              : undefined
-
-          if (isV2) {
-            const v2State = getLiveV2State()
-            if (!v2State) return
-            void (async () => {
-              const mutation = await parseV2MessageMutationEvent(ev, {
-                state: v2State,
-                channelId: chanId,
-                skipVerify: true,
-              })
-              if (mutation) {
-                if (isStale()) return
-                const latestV2 = getLiveV2State() ?? v2State
-                updateServerChannelMessages(serverSnapshot.id, chanId, (prev) => {
-                  const res = applyV2MutationToList(prev, mutation, latestV2)
-                  if (!res.found) {
-                    const list = pendingMutations.get(mutation.targetId) ?? []
-                    if (!list.some((q) => q.eventId === mutation.eventId)) {
-                      pendingMutations.set(mutation.targetId, [...list, mutation])
-                    }
-                    return null
-                  }
-                  return res.next
-                })
-                return
-              }
-
-              const latestV2 = getLiveV2State() ?? v2State
-              if (isIncomingV2SenderMuted(latestV2, pk, ev.created_at)) return
-              const parsed = await parseV2ChatEvent(ev, {
-                state: latestV2,
-                channelId: chanId,
-                ownPubkeys: ownPubkeysRef.current,
-                findMessageById: findParent,
-              })
-              if (!parsed || isStale()) return
-              const roleBadge = getV2RoleBadge(latestV2, pk)
-              const withBadge: ServerMessage = { ...parsed, roleBadge }
-              if (withBadge.epoch === latestV2.epoch) {
-                const countKey = `${serverSnapshot.id}:${latestV2.epoch}`
-                v2EpochMsgCountRef.current.set(
-                  countKey,
-                  (v2EpochMsgCountRef.current.get(countKey) ?? 0) + 1
-                )
-              }
-              ingest(withBadge)
-            })()
-          } else {
-            void parseVirtualChatEvent(ev, serverSnapshot, chanId, ownPubkeysRef.current, findParent).then(ingest)
-          }
+        flush()
+        collectingPage = true
+        for (let i = 0; i < unseen.length; i += 16) {
+          if (isStale()) return
+          await Promise.allSettled(unseen.slice(i, i + 16).map(ev => receive(ev)))
         }
-      },
-    })
+        if (isStale()) return
+        const count = pendingRows.size
+        if (count) {
+          historyLimit = Math.max(historyLimit, rows.length) + count
+          beforeInsert(count)
+        }
+        flush()
+        cursor.advance(until, unseen[unseen.length - 1].created_at)
+        setHistoryStatus(historyLimit >= 1000 ? 'limit' : 'available')
+      } catch {
+        if (!isStale()) setHistoryStatus('retry')
+      } finally {
+        collectingPage = false
+        paging = false
+      }
+    }
 
     return () => {
       cancelled = true
-      window.clearTimeout(eoseFallback)
-      unsub()
+      controller.abort()
+      window.clearTimeout(flushTimer)
+      earlierRequestRef.current = null
+      groupChatRef.current = null
+      retryMembersRef.current = null
+      watch.stop()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pool, activeServerKey, activeChannelId, activeEncKey, activeBannedKey, activeV2HistoryKey, identityManager, presenceTracker, updateServerChannelMessages, incrementServerChannelUnread, getEffectiveEpochHistory])
+  }, [pool, activeServerKey, activeChannelId, activeEncKey, activeBannedKey, activeBlockedKey, activeV2HistoryKey, activeRelaysKey,
+    identityManager, presenceTracker, updateServerChannelMessages, getEffectiveEpochHistory, recordServerNickname])
+
+  useEffect(() => { retryMembersRef.current?.() }, [activeServer?.v2State])
 
   // Clear active server channel unread & mention badges whenever user focuses that channel
   useEffect(() => {
@@ -3347,13 +3363,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     clearServerChannelUnread(activeView.serverId, activeView.channelId)
   }, [activeView, clearServerChannelUnread])
 
-  // Background live post-EOSE unread & direct-ping watcher across ALL joined servers & channels
+  // Save messages for inactive channels before counting them as unread.
   const bgWatchKey = useMemo(
     () =>
       joinedServers
         .map((s) => {
           const chans = s.channels.map((c) => c.id).sort().join(',')
-          return `${s.id}:${s.kind}:${s.protocolVersion ?? 1}:${s.v2Epoch ?? 0}:${s.encrypted ? '1' : '0'}:${s.groupId ?? ''}:${s.relayUrl ?? ''}:${chans}`
+          return `${s.id}:${s.kind}:${s.protocolVersion ?? 1}:${s.v2Epoch ?? 0}:${s.encrypted ? '1' : '0'}:${s.relays.join(',')}:${s.v2State ? 'full' : 'partial'}:${s.v2EpochSecretB64 ?? s.encryptionKeyB64 ?? ''}:${s.groupId ?? ''}:${s.relayUrl ?? ''}:${chans}`
         })
         .sort()
         .join('|'),
@@ -3366,36 +3382,16 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     if (currentServers.length === 0) return
 
     let cancelled = false
-    const unsubs: Array<() => void> = []
-    const timers: number[] = []
     const wipeGen = identityManager.getWipeGeneration()
-    const since = Math.floor(Date.now() / 1000)
+    const since = Math.floor(Date.now() / 1000) - 30
+    const inFlight = new Set<string>()
+    const pending = new Map<string, Map<string, ServerMessage>>()
+    let timer: number | undefined
 
-    const handleBackgroundServerMessage = (
-      srv: ServerSummary,
-      chanId: string,
-      parsed: ServerMessage | null
-    ) => {
-      if (cancelled || !parsed || parsed.isOwn || parsed.isSystem) return
-      if (identityManager.getWipeGeneration() !== wipeGen) return
-
-      const pk = parsed.pubkey.toLowerCase()
-      if (ownPubkeysRef.current.has(pk) || blockedSetRef.current.has(pk)) return
-      if (srv.bannedPubkeys.some((b) => b.toLowerCase() === pk)) return
-      if (!parsed.isBlockedPlaceholder) {
-        recordServerNickname(srv.id, pk, parsed.nickname, parsed.createdAt)
-      }
+    const markUnread = (parsed: ServerMessage, cached: ServerMessage[]) => {
+      const pk = parsed.pubkey
+      if (parsed.isOwn || ownPubkeysRef.current.has(pk)) return
       if (strictWhitelistRef.current && !trustedSetRef.current.has(pk)) return
-
-      const view = activeViewRef.current
-      if (
-        view.type === 'server' &&
-        view.serverId === srv.id &&
-        view.channelId === chanId
-      ) {
-        return
-      }
-
       const masterPk = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       const mentionedMe = doesContentMentionUser(
         parsed.content,
@@ -3408,26 +3404,73 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           ownPubkeysRef.current.has(parsed.replyTo.pubkey.toLowerCase())
       )
       if (!repliedToMe && parsed.replyTo?.id) {
-        const cachedMsgs = loadServerChannelMessages(srv.id, chanId)
-        repliedToMe = cachedMsgs.some(
+        repliedToMe = cached.some(
           (m) =>
             m.id === parsed.replyTo?.id &&
             (m.isOwn || ownPubkeysRef.current.has(m.pubkey.toLowerCase()))
         )
       }
 
-      incrementServerChannelUnread(srv.id, chanId, mentionedMe || repliedToMe, {
+      incrementServerChannelUnread(parsed.serverId, parsed.channelId, mentionedMe || repliedToMe, {
         id: parsed.id,
         pubkey: pk,
       })
     }
 
-    // 1. Virtual servers (public + E2EE v1 + E2EE v2)
+    const flush = () => {
+      timer = undefined
+      if (cancelled || identityManager.getWipeGeneration() !== wipeGen) return
+      for (const [key, batch] of pending) {
+        const first = batch.values().next().value
+        if (!first) continue
+        const { serverId, channelId } = first
+        const srv = joinedServersRef.current.find(s => s.id === serverId)
+        if (!srv?.channels.some(c => c.id === channelId)) continue
+        const rows = [...batch.values()].filter(m => !blockedSetRef.current.has(m.pubkey) &&
+          !srv.bannedPubkeys.includes(m.pubkey) && !srv.v2State?.deletedMessageIds.includes(m.id) &&
+          !(srv.v2State && isIncomingV2SenderMuted(srv.v2State, m.pubkey, m.createdAt)))
+        if (!rows.length) continue
+        const merge = (prev: ServerMessage[]) => {
+          const ids = new Set(prev.map(m => m.id))
+          const fresh = rows.filter(m => !ids.has(m.id))
+          if (!fresh.length) return null
+          return backfillServerReplies(sortChannelMessagesWithPending([...prev, ...fresh], 'pending-srv-').slice(-Math.max(350, prev.length)))
+        }
+        if (activeServerChanKeyRef.current === key) {
+          updateServerChannelMessages(serverId, channelId, merge)
+          continue
+        }
+        const cached = loadServerChannelMessages(serverId, channelId)
+        const updated = merge(cached)
+        if (!updated) continue
+        saveServerChannelMessages(serverId, channelId, updated)
+        const ids = new Set(cached.map(m => m.id))
+        for (const row of rows) {
+          if (ids.has(row.id)) continue
+          recordServerNickname(serverId, row.pubkey, row.nickname, row.createdAt)
+          markUnread(row, updated)
+        }
+      }
+      pending.clear()
+    }
+
+    const enqueue = (parsed: ServerMessage | null) => {
+      if (cancelled || !parsed || parsed.isSystem || parsed.decryptFailed ||
+          identityManager.getWipeGeneration() !== wipeGen) return
+      const key = makeServerChanKey(parsed.serverId, parsed.channelId)
+      const rows = pending.get(key) ?? new Map<string, ServerMessage>()
+      rows.set(parsed.id, parsed)
+      pending.set(key, rows)
+      bgSeenIdsRef.current.add(parsed.id)
+      if (bgSeenIdsRef.current.size > 1200) bgSeenIdsRef.current.delete(bgSeenIdsRef.current.values().next().value!)
+      if (timer === undefined) timer = window.setTimeout(flush, 50)
+    }
+
     const tagToTarget = new Map<string, { server: ServerSummary; channelId: string }>()
     const virtualTags: string[] = []
     const virtualRelaySet = new Set<string>()
     for (const srv of currentServers) {
-      if (srv.kind !== 'virtual') continue
+      if (srv.kind !== 'virtual' || (isV2GroupSummary(srv) && !isV2Server(srv))) continue
       const srvRelays = resolveGroupRelays(srv.relays)
       for (const r of srvRelays) virtualRelaySet.add(r)
       for (const ch of srv.channels) {
@@ -3449,93 +3492,43 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
     }
 
-    if (virtualTags.length > 0 && virtualRelaySet.size > 0) {
-      let virtualBackfillDone = false
-      const virtualEoseTimer = window.setTimeout(() => {
-        if (cancelled) return
-        virtualBackfillDone = true
-      }, 2500)
-      timers.push(virtualEoseTimer)
-
-      const unsubVirtual = pool.subscribe(
-        `agnostr-srv-bg-v-${++serverSubSeqRef.current}`,
-        Array.from(virtualRelaySet).slice(0, 12),
-        [{ kinds: [KIND_VIRTUAL_CHAT], '#t': virtualTags, since }],
-        {
-          onEose: () => {
-            if (cancelled) return
-            virtualBackfillDone = true
-            window.clearTimeout(virtualEoseTimer)
-          },
-          onEvent: (ev) => {
-            if (cancelled) return
-            if (ev.kind !== KIND_VIRTUAL_CHAT) return
-            if (!virtualBackfillDone && ev.created_at < since - 2) return
-            if (bgSeenIdsRef.current.has(ev.id)) return
-            const pk = ev.pubkey.toLowerCase()
-            if (blockedSetRef.current.has(pk) || ownPubkeysRef.current.has(pk)) return
-            if (!verifyEventCached(ev)) return
-            if (cancelled) return
-
-            let matched: { server: ServerSummary; channelId: string } | null = null
-            for (const tag of ev.tags) {
-              if (tag[0] === 't' && tag[1]) {
-                const found = tagToTarget.get(tag[1])
-                if (found) {
-                  matched = found
-                  break
-                }
-              }
-            }
-            if (!matched) return
-
-            // Skip active channel (handled by active subscription above)
-            const view = activeViewRef.current
-            if (
-              view.type === 'server' &&
-              view.serverId === matched.server.id &&
-              view.channelId === matched.channelId
-            ) {
-              return
-            }
-
-            bgSeenIdsRef.current.add(ev.id)
-            if (bgSeenIdsRef.current.size > 1200) {
-              const first = bgSeenIdsRef.current.values().next().value
-              if (first) bgSeenIdsRef.current.delete(first)
-            }
-
-            const latestSrv =
-              joinedServersRef.current.find((s) => s.id === matched.server.id) ?? matched.server
-            const targetChanId = matched.channelId
-            if (isV2Server(latestSrv)) {
-              const liveState: SecureGroupStateV2 = {
-                ...latestSrv.v2State,
-                epochHistory: getEffectiveEpochHistory(latestSrv),
-              }
-              if (isIncomingV2SenderMuted(liveState, pk, ev.created_at)) return
-              void parseV2ChatEvent(ev, {
-                state: liveState,
-                channelId: targetChanId,
-                ownPubkeys: ownPubkeysRef.current,
-              }).then((parsed) => handleBackgroundServerMessage(latestSrv, targetChanId, parsed))
-            } else {
-              void parseVirtualChatEvent(ev, latestSrv, targetChanId, ownPubkeysRef.current).then(
-                (parsed) => handleBackgroundServerMessage(latestSrv, targetChanId, parsed)
-              )
-            }
-          },
-        }
-      )
-      unsubs.push(unsubVirtual)
-    }
-
+    if (!virtualTags.length || !virtualRelaySet.size) return
+    const watch = watchRelayRead(pool,
+      `agnostr-srv-bg-v-${++serverSubSeqRef.current}`,
+      Array.from(virtualRelaySet).slice(0, 12),
+      [{ kinds: [KIND_VIRTUAL_CHAT], '#t': virtualTags, since, limit: 250 }],
+      {
+        onEvent: ev => {
+          if (cancelled || ev.kind !== KIND_VIRTUAL_CHAT || ev.created_at < since ||
+              bgSeenIdsRef.current.has(ev.id) || inFlight.has(ev.id)) return
+          if (!verifyEventCached(ev)) return
+          const pk = ev.pubkey.toLowerCase()
+          if (blockedSetRef.current.has(pk)) return
+          const targetTag = ev.tags.find(t => t[0] === 't' && tagToTarget.has(t[1]))
+          const matched = targetTag && tagToTarget.get(targetTag[1])
+          if (!matched) return
+          const { server, channelId } = matched
+          if (activeServerChanKeyRef.current === makeServerChanKey(server.id, channelId)) return
+          const latest = joinedServersRef.current.find(s => s.id === server.id)
+          if (!latest || latest.bannedPubkeys.includes(pk)) return
+          inFlight.add(ev.id)
+          const result = isV2Server(latest)
+            ? parseV2ChatEvent(ev, {
+                state: { ...latest.v2State, epochHistory: getEffectiveEpochHistory(latest) },
+                channelId, ownPubkeys: ownPubkeysRef.current,
+              })
+            : parseVirtualChatEvent(ev, latest, channelId, ownPubkeysRef.current)
+          void result.then(enqueue).catch(() => undefined).finally(() => inFlight.delete(ev.id))
+        },
+      }
+    )
     return () => {
+      window.clearTimeout(timer)
+      flush()
       cancelled = true
-      for (const t of timers) window.clearTimeout(t)
-      for (const u of unsubs) u()
+      watch.stop()
     }
-  }, [pool, bgWatchKey, identityManager, presenceTracker, incrementServerChannelUnread, getEffectiveEpochHistory, recordServerNickname])
+  }, [pool, bgWatchKey, identityManager, incrementServerChannelUnread, getEffectiveEpochHistory, recordServerNickname, updateServerChannelMessages])
 
   // Apply ban list + tombstones + blocked list + Trusted Peers Only mode + live v2 role badges
   const { visibleMessages, hiddenByTrustCount } = useMemo(() => {
@@ -3553,6 +3546,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       })
       .map((m) => {
         if (!v2State || m.isSystem || m.isBlockedPlaceholder) return m
+        const edit = v2State.messageEdits?.[m.id]
+        if (edit && edit.editedBy === m.pubkey && edit.editedAt > (m.editedAt ?? 0)) {
+          m = { ...m, content: edit.text, editedAt: edit.editedAt, editedBy: edit.editedBy,
+            mentions: extractMentions(edit.text), isEmote: isEmoteContent(edit.text) }
+        }
         const freshBadge = getV2RoleBadge(v2State, m.pubkey)
         if (
           freshBadge?.id === m.roleBadge?.id &&
@@ -3632,10 +3630,11 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       }
 
       const roster: Nip29Member[] = []
+      const banned = new Set(state.bannedPubkeys.map(pk => pk.toLowerCase()))
       const seenPks = new Set<string>()
       for (const rec of state.members) {
         const pk = rec.pubkey.toLowerCase()
-        if (seenPks.has(pk)) continue
+        if (seenPks.has(pk) || banned.has(pk)) continue
         seenPks.add(pk)
         const roleDef = getMemberEffectiveRole(state, pk)
         const roleRank = roleDef?.rank ?? 0
@@ -3843,10 +3842,17 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     [activeServer, members]
   )
 
+  const refreshMemberProfiles = useCallback(() => {
+    const missing = activeServerMemberPkSig.split('|').filter(pk => pk && !profileNameRef.current?.(pk))
+    if (missing.length) ensureProfilePictures?.(missing, true)
+  }, [activeServerMemberPkSig, ensureProfilePictures])
+
   useEffect(() => {
     if (!activeServer?.id || !activeServerMemberPkSig || !ensureProfilePictures) return
     ensureProfilePictures(activeServerMemberPkSig.split('|').filter(Boolean))
-  }, [activeServer?.id, activeServerMemberPkSig, ensureProfilePictures])
+    window.addEventListener('online', refreshMemberProfiles)
+    return () => window.removeEventListener('online', refreshMemberProfiles)
+  }, [activeServer?.id, activeServerMemberPkSig, ensureProfilePictures, refreshMemberProfiles])
 
   useLayoutEffect(() => {
     membersRef.current = {
@@ -4198,6 +4204,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           return null
         }
 
+        const inviteGeneration = identityManager.getWipeGeneration()
         const relays = resolveGroupRelays(invite.v2Relays ?? invite.relays).slice(0, 10)
         const stateTag = getV2StateTag(invite.id, founderPk)
 
@@ -4211,13 +4218,14 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           ],
           {
             maxWaitMs: 6000,
-            graceAfterEventMs: 650,
+            graceAfterEventMs: 1500,
             acceptEvent: (ev) =>
               ev.kind === KIND_GROUP_V2_EPOCH &&
               parseV2EpochBundleEvent(ev, invite.id, { skipVerify: true }) !== null,
           }
         )
 
+        if (identityManager.getWipeGeneration() !== inviteGeneration) return null
         const parsedBundles = fetchedEvents
           .map((ev) => parseV2EpochBundleEvent(ev, invite.id, { skipVerify: true }))
           .filter((b): b is NonNullable<typeof b> => b !== null)
@@ -4249,7 +4257,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             [{ kinds: [KIND_GROUP_V2_SHARD], '#t': sTags, limit: 120 }],
             {
               maxWaitMs: 4500,
-              graceAfterEventMs: 650,
+              graceAfterEventMs: 1500,
               resetGraceOnEvent: true,
               acceptEvent: (ev) => ev.kind === KIND_GROUP_V2_SHARD,
             }
@@ -4266,11 +4274,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           epochSecretB64: string
         }> = []
 
+        let incomplete = false
         for (const bundle of parsedBundles) {
           const payload = await resolveEpochBundlePayload({
             parsedBundle: bundle,
             shardEvents,
           })
+          if (!payload || payload.incomplete) incomplete = true
           if (!payload) continue
 
           let secretBytes: Uint8Array | null = null
@@ -4317,7 +4327,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           })
         }
 
+        if (identityManager.getWipeGeneration() !== inviteGeneration) return null
         if (unlockedCandidates.length === 0) {
+          if (incomplete) {
+            pushToast('warning', 'Group data is incomplete', 'Try the invite again when more relays are reachable.')
+            return null
+          }
           pushToast(
             'error',
             'Invite link expired or revoked',
@@ -4355,6 +4370,13 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         }
 
         const existing = joinedServersRef.current.find((s) => s.id === state.id)
+        if (isV2Server(existing) && existing.founderPubkey === founderPk &&
+            (existing.v2State.epoch > state.epoch ||
+             (existing.v2State.epoch === state.epoch && existing.v2State.rev > state.rev))) {
+          setActiveView({ type: 'server', serverId: existing.id, channelId: existing.lastActiveChannelId })
+          clearPendingInvite()
+          return existing
+        }
         const baseSummary: ServerSummary = existing ?? {
           id: state.id,
           kind: 'virtual',
@@ -4823,7 +4845,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             return sortChannelMessagesWithPending(
               [...prev, signedMsg],
               'pending-srv-'
-            ).slice(-350)
+            ).slice(-Math.max(350, prev.length))
           },
           { allowBackgroundPersist: true }
         )
@@ -7479,33 +7501,41 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     (serverId: string, channelId: string, incoming: ServerMessage[]): number => {
       if (!serverId || !channelId || incoming.length === 0) return 0
       const targetServer = joinedServersRef.current.find((s) => s.id === serverId)
-      if (!targetServer) return 0
+      if (!targetServer?.channels.some(c => c.id === channelId)) return 0
       const bannedSet = new Set(targetServer.bannedPubkeys.map((p) => p.toLowerCase()))
 
       const validIncoming: ServerMessage[] = []
       for (const raw of incoming) {
         if (
           !raw ||
-          raw.isSystem ||
+          raw.isSystem || raw.isBlockedPlaceholder || raw.decryptFailed ||
           typeof raw.id !== 'string' ||
           !raw.id ||
           raw.serverId !== serverId ||
           raw.channelId !== channelId ||
-          typeof raw.createdAt !== 'number'
+          typeof raw.pubkey !== 'string' || typeof raw.content !== 'string' ||
+          targetServer.v2State?.deletedMessageIds.includes(raw.id) ||
+          !Number.isSafeInteger(raw.createdAt)
         ) {
           continue
         }
         if (isStuckMediaPlaceholder(raw) || isEphemeralPendingMessage(raw)) continue
-        const pk = (raw.pubkey || '').toLowerCase()
-        if (!/^[0-9a-f]{64}$/.test(pk)) continue
-        if (blockedSetRef.current.has(pk) || bannedSet.has(pk)) continue
-        if (!raw.isSystem && !raw.isBlockedPlaceholder) {
-          recordServerNickname(serverId, pk, raw.nickname, raw.createdAt)
-        }
+        const pk = raw.pubkey.toLowerCase()
+        if (!/^[0-9a-f]{64}$/.test(pk) || blockedSetRef.current.has(pk) || bannedSet.has(pk)) continue
+        if (raw.editedBy && (typeof raw.editedBy !== 'string' || raw.editedBy.toLowerCase() !== pk)) continue
+        const nickname = typeof raw.nickname === 'string' ? raw.nickname : ''
+        recordServerNickname(serverId, pk, nickname, raw.createdAt)
+        const reactions = (Array.isArray(raw.reactions) ? raw.reactions : []).flatMap(r => {
+          if (!r || typeof r.emoji !== 'string' || !Array.isArray(r.pubkeys)) return []
+          const pubkeys = [...new Set(r.pubkeys.filter(k => typeof k === 'string' && /^[a-f0-9]{64}$/i.test(k))
+            .map(k => k.toLowerCase()).filter(k => !blockedSetRef.current.has(k) && !bannedSet.has(k)))]
+          return pubkeys.length ? [{ ...r, pubkeys, count: pubkeys.length, reactedByMe: pubkeys.some(k => ownPubkeysRef.current.has(k)) }] : []
+        })
         validIncoming.push({
-          ...raw,
-          pubkey: pk,
+          ...raw, nickname, pubkey: pk, reactions, editedByModerator: false,
           isOwn: ownPubkeysRef.current.has(pk),
+          mentions: extractMentions(raw.content),
+          tags: Array.isArray(raw.tags) ? raw.tags.filter(Array.isArray) : [],
         })
       }
       if (validIncoming.length === 0) return 0
@@ -7516,38 +7546,27 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         channelId,
         (prev) => {
           const prevById = new Map(prev.map((m) => [m.id, m]))
-          const toAdd: ServerMessage[] = []
-          const editedUpdates = new Map<string, ServerMessage>()
+          const changed = new Set<string>()
           for (const inc of validIncoming) {
             const existing = prevById.get(inc.id)
             if (!existing) {
-              toAdd.push(inc)
-            } else if (
-              inc.editedAt &&
-              inc.editedAt > (existing.editedAt ?? 0) &&
-              (!inc.editedBy || inc.editedBy.toLowerCase() === existing.pubkey.toLowerCase())
-            ) {
-              editedUpdates.set(inc.id, {
-                ...existing,
-                content: inc.content,
-                isEmote: isEmoteContent(inc.content),
-                mentions: extractMentions(inc.content),
-                editedAt: inc.editedAt,
-                editedBy: inc.editedBy ?? existing.pubkey,
-                editedByModerator: false,
-                ...(inc.roleBadge ? { roleBadge: inc.roleBadge } : {}),
-                ...(inc.epoch !== undefined ? { epoch: inc.epoch } : {}),
+              changed.add(inc.id)
+              prevById.set(inc.id, inc)
+            } else if (inc.pubkey === existing.pubkey.toLowerCase() && !existing.isSystem) {
+              const merged = mergeSyncedServerMessageRecord(existing, inc)
+              if (!merged) continue
+              changed.add(inc.id)
+              prevById.set(inc.id, {
+                ...merged,
+                isEmote: isEmoteContent(merged.content),
+                mentions: extractMentions(merged.content),
               })
             }
           }
-          if (toAdd.length === 0 && editedUpdates.size === 0) return null
-          addedCount = toAdd.length + editedUpdates.size
-          const mergedPrev =
-            editedUpdates.size > 0
-              ? prev.map((m) => editedUpdates.get(m.id) ?? m)
-              : prev
+          if (changed.size === 0) return null
+          addedCount = changed.size
           return backfillServerReplies(
-            sortChannelMessagesWithPending([...mergedPrev, ...toAdd], 'pending-srv-')
+            sortChannelMessagesWithPending([...prevById.values()], 'pending-srv-').slice(-1000)
           )
         },
         { persist: true, allowBackgroundPersist: true }
@@ -7609,12 +7628,34 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     [joinedServers]
   )
 
+  const retrieval: ServersEngine['retrieval'] = !pool
+    ? 'waiting'
+    : needsGroupState
+      ? stateRead?.key === activeStateKey && stateRead.status !== 'loading' ? 'keys' : 'loading'
+      : activeStateKey && stateRead?.key === activeStateKey && stateRead.status === 'waiting'
+        ? 'waiting'
+        : chatRead?.key === activeServerChanKey ? chatRead.status : 'loading'
+
+  const retryRetrieval = useCallback(() => {
+    if (!activeServer) return
+    pool?.ensureRelaysAlive(resolveGroupRelays(activeServer.relays), { staleMs: 10000 })
+    groupStateRef.current?.refresh()
+    groupChatRef.current?.refresh()
+    joinReadRef.current?.refresh()
+    setHistoryStatus(status => status === 'retry' || status === 'exhausted' ? 'available' : status)
+    refreshMemberProfiles()
+  }, [activeServer, pool, refreshMemberProfiles])
+
   const engine: ServersEngine = useMemo(
     () => ({
       joinedServers,
       activeServer,
       activeChannel,
       messages: visibleMessages,
+      retrieval,
+      retryRetrieval,
+      historyStatus,
+      loadOlderMessages,
       hiddenByTrustCount,
       members,
       myRole,
@@ -7688,6 +7729,10 @@ export function useServers(opts: UseServersOptions): UseServersResult {
       activeServer,
       activeChannel,
       visibleMessages,
+      retrieval,
+      retryRetrieval,
+      historyStatus,
+      loadOlderMessages,
       hiddenByTrustCount,
       members,
       myRole,

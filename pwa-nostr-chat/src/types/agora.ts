@@ -334,7 +334,7 @@ export interface AgoraEngine {
   getProfile: (pubkey: string) => AgoraProfile | null
   getNote: (noteId: string) => AgoraNote | null
   getNoteStats: (noteId: string) => AgoraNoteStats
-  ensureProfiles: (pubkeys: readonly string[]) => void
+  ensureProfiles: (pubkeys: readonly string[], force?: boolean) => void
   ensureNotes: (ids: readonly string[]) => void
 
   // Social graph, bookmarks, mutes & custom lists (NIP-51)

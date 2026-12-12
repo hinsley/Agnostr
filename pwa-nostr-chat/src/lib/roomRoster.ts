@@ -110,7 +110,7 @@ export function captureRoomRoster(engine: AgnostrEngine): RoomRoster | null {
   if (engine.activeView.type === 'channel') {
     return { type: 'channel', sampledAt, peers: captureChannelPeers(engine, engine.readRoomPeers()) }
   }
-  return { type: 'server', sampledAt, members: captureGroupMembers(engine, engine.servers.members, sampledAt) }
+  return { type: 'server', sampledAt, members: captureGroupMembers(engine, engine.servers.members.filter(m => !m.isBanned), sampledAt) }
 }
 
 function extractJoins<T extends { pubkey: string }>(
@@ -126,8 +126,7 @@ function extractJoins<T extends { pubkey: string }>(
   })
 }
 
-/** Add only newly detected keys. Keep all sampled rows (even if departed) and
- * the original sample time until the regular refresh. */
+/** Public channel presence expires at the next sample. Group membership comes from signed state. */
 export function appendRoomRosterJoins(roster: RoomRoster, engine: AgnostrEngine): RoomRoster {
   if (roster.type === 'channel' && engine.activeView.type === 'channel') {
     const joins = extractJoins(roster.peers, engine.peers)
@@ -139,19 +138,48 @@ export function appendRoomRosterJoins(roster: RoomRoster, engine: AgnostrEngine)
       pendingJoins: new Set([...(roster.pendingJoins ?? []), ...peers.map((p) => p.pubkey)]),
     }
   }
-  if (roster.type === 'server' && engine.activeView.type === 'server') {
-    // Banned-only entries aren't new members. Keep them available to the
-    // moderation surface at the next full sample, as before.
-    const joins = extractJoins(roster.members.map((m) => m.member), engine.servers.members.filter((m) => !m.isBanned))
-    if (joins.length === 0) return roster
-    const members = captureGroupMembers(engine, joins, Math.floor(Date.now() / 1000))
-    return {
-      ...roster,
-      members: [...roster.members, ...members],
-      pendingJoins: new Set([...(roster.pendingJoins ?? []), ...members.map((m) => m.member.pubkey)]),
+  return reconcileGroupRoster(roster, engine)
+}
+
+// Membership and moderation changes take effect immediately. Preserve sampled
+// presence and the order of recently joined members until the next clock tick.
+function reconcileGroupRoster(roster: RoomRoster, engine: AgnostrEngine): RoomRoster {
+  if (roster.type !== 'server' || engine.activeView.type !== 'server') return roster
+  const live = new Map(engine.servers.members.map(m => [m.pubkey.toLowerCase(), m]))
+  const members: GroupRosterMember[] = []
+  const pendingJoins = new Set<string>()
+  let changed = false
+  for (const row of roster.members) {
+    const prev = row.member
+    const pk = prev.pubkey
+    const next = live.get(pk)
+    if (!next || next.isBanned) {
+      changed = true
+      continue
+    }
+    live.delete(pk)
+    if (roster.pendingJoins?.has(pk)) pendingJoins.add(pk)
+    const isBlocked = !next.isSelf && engine.isPeerBlocked(pk)
+    const isTrusted = !next.isSelf && engine.isExplicitlyTrusted(pk)
+    if (prev.nickname !== next.nickname || prev.displayHandle !== next.displayHandle ||
+        prev.roleId !== next.roleId || prev.roleName !== next.roleName || prev.roleRank !== next.roleRank ||
+        prev.roleColor !== next.roleColor || prev.isAdmin !== next.isAdmin || prev.isFounder !== next.isFounder ||
+        prev.isMuted !== next.isMuted || prev.mutedUntil !== next.mutedUntil || prev.joinedAt !== next.joinedAt ||
+        prev.isSelf !== next.isSelf || prev.roles.join(',') !== next.roles.join(',') ||
+        row.isBlocked !== isBlocked || row.isTrusted !== isTrusted) {
+      changed = true
+      members.push({ ...row, isBlocked, isTrusted, member: { ...next, pubkey: pk, roles: [...next.roles] } })
+    } else members.push(row)
+  }
+  const joins = Array.from(live.values()).filter(m => !m.isBanned)
+  if (!changed && !joins.length) return roster
+  if (joins.length) {
+    for (const entry of captureGroupMembers(engine, joins, Math.floor(Date.now() / 1000))) {
+      members.push(entry)
+      pendingJoins.add(entry.member.pubkey)
     }
   }
-  return roster
+  return { ...roster, members, pendingJoins }
 }
 
 /** Sort newly appended rows after sampled rows. Two joins keep arrival order. */

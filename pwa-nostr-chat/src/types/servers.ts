@@ -335,12 +335,18 @@ export interface CreateNip29GroupInput {
   isClosed?: boolean
 }
 
+export type GroupHistoryStatus = 'available' | 'loading' | 'exhausted' | 'retry' | 'limit'
+
 export interface ServersEngine {
   // Joined & active server state
   joinedServers: ServerSummary[]
   activeServer: ServerSummary | null
   activeChannel: ServerChannel | null
   messages: ServerMessage[]
+  retrieval: 'loading' | 'ready' | 'waiting' | 'keys'
+  retryRetrieval: () => void
+  historyStatus: GroupHistoryStatus
+  loadOlderMessages: (beforeInsert: (count: number) => void) => Promise<void>
   hiddenByTrustCount: number
   members: Nip29Member[]
   myRole: ServerRole

@@ -4,6 +4,7 @@ import {
   Ban,
   Mail,
   MessageCircle,
+  RefreshCw,
   Search,
   Shield,
   ShieldCheck,
@@ -476,7 +477,7 @@ export function UserListPane({
   )
 
   const filteredGroups = useMemo<UserListGroup[]>(() => {
-    const q = filterQuery.trim().toLowerCase()
+    const q = totalCount >= 6 ? filterQuery.trim().toLowerCase() : ''
     if (!q) return rawGroups
     const out: UserListGroup[] = []
     for (const group of rawGroups) {
@@ -494,7 +495,7 @@ export function UserListPane({
       }
     }
     return out
-  }, [rawGroups, filterQuery, peerNotes])
+  }, [rawGroups, filterQuery, peerNotes, totalCount])
 
   const handleRowContextMenu = (e: ReactMouseEvent, item: NormalizedUserItem) => {
     const savedNote = peerNotes[item.pubkey] ?? ''
@@ -713,6 +714,17 @@ export function UserListPane({
           <Users size={15} className="ag-users-header-icon" aria-hidden="true" />
           <span className="ag-users-title">{headerTitle}</span>
           <span className="ag-users-count tabular">{totalCount}</span>
+          {activeServer && (
+            <button
+              type="button"
+              className="ag-circle-btn"
+              aria-label="Refresh group"
+              title="Refresh group"
+              onClick={servers.retryRetrieval}
+            >
+              <RefreshCw size={15} />
+            </button>
+          )}
         </div>
 
         <button
@@ -755,7 +767,8 @@ export function UserListPane({
       <div className="ag-users-scroll">
         {filteredGroups.length === 0 ? (
           <p className="ag-users-empty">
-            {filterQuery.trim() ? 'No matching people' : 'No one here yet'}
+            {totalCount >= 6 && filterQuery.trim() ? 'No matching people'
+              : activeServer && servers.retrieval !== 'ready' ? 'Waiting for group members…' : 'No one here yet'}
           </p>
         ) : (
           filteredGroups.map((group) => (

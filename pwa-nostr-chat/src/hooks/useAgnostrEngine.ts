@@ -3329,7 +3329,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   const ensureAgoraProfiles = agoraEngine.ensureProfiles
   const ensureProfilePictures = useCallback(
-    (pubkeys: readonly string[]) => {
+    (pubkeys: readonly string[], force = false) => {
       const valid: string[] = []
       for (const raw of pubkeys) {
         if (typeof raw !== 'string') continue
@@ -3337,7 +3337,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         if (/^[0-9a-f]{64}$/.test(pk)) valid.push(pk)
       }
       if (valid.length > 0) {
-        ensureAgoraProfiles(valid)
+        ensureAgoraProfiles(valid, force)
       }
     },
     [ensureAgoraProfiles]

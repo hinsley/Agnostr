@@ -127,7 +127,7 @@ test('joins publish immediately without pushing existing rows around or restarti
   stop()
 })
 
-test('group joins use normalized keys, while roles and banned-only entries wait for sampling', () => {
+test('group joins use normalized keys and role changes, bans and departures apply immediately', () => {
   const member = (pk, roles = ['member'], isBanned = false) => ({
     ...peer(pk), roles, isAdmin: false, isFounder: false, isBanned,
   })
@@ -141,12 +141,16 @@ test('group joins use normalized keys, while roles and banned-only entries wait 
   const withJoin = appendRoomRosterJoins(initial, engine)
   assert.deepEqual([...withJoin.pendingJoins], ['b'])
   assert.deepEqual(withJoin.members.map((m) => m.member.pubkey), ['a', 'b'])
-  assert.equal(withJoin.members[0], initial.members[0])
-  assert.equal(withJoin.members[0].member.roles[0], 'member')
+  assert.notEqual(withJoin.members[0], initial.members[0])
+  assert.equal(withJoin.members[0].member.roles[0], 'moderator')
   assert.equal(withJoin.members[1].lastSeenAt, 20)
   assert.equal(appendRoomRosterJoins(withJoin, engine), withJoin)
-  engine.servers.members.pop()
-  engine.servers.members.splice(1)
+  engine.servers.members = [member('a'), member('b', [], true)]
+  const banned = appendRoomRosterJoins(withJoin, engine)
+  assert.deepEqual(banned.members.map(m => m.member.pubkey), ['a'])
+  assert.equal(banned.pendingJoins.size, 0)
+  engine.servers.members = [member('a', ['moderator'])]
+  assert.equal(appendRoomRosterJoins(withJoin, engine).members.length, 1)
   const refreshed = captureRoomRoster(engine)
   assert.deepEqual(refreshed.members.map((m) => m.member.pubkey), ['a'])
   assert.equal(refreshed.members[0].member.roles[0], 'moderator')

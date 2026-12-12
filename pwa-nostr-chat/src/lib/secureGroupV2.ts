@@ -1980,11 +1980,44 @@ export function parseV2KeyboxShardEvent(
   }
 }
 
+async function fetchEpochBlob(url: string, signal?: AbortSignal): Promise<Uint8Array> {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  const timer = setTimeout(abort, 7000)
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    const res = await fetch(url, { signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer' })
+    if (!res.ok || !res.body) throw new Error('Group data unavailable')
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let size = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > MAX_V2_LOCKBOX_BLOB_BYTES) throw new Error('Group data exceeds the size limit')
+      chunks.push(value)
+    }
+    const bytes = new Uint8Array(size)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.length
+    }
+    return bytes
+  } finally {
+    abort()
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
 export async function resolveEpochBundlePayload(opts: {
+  signal?: AbortSignal
   parsedBundle: ParsedEpochBundleEvent
   shardEvents?: readonly NostrEvent[]
   fetchBytes?: (url: string) => Promise<Uint8Array>
-}): Promise<{ slots: Record<string, string>; stateCiphertext: string } | null> {
+}): Promise<{ slots: Record<string, string>; stateCiphertext: string; incomplete?: boolean } | null> {
   const { parsedBundle } = opts
   const { envelope, groupId, authorPubkey } = parsedBundle
 
@@ -1995,19 +2028,9 @@ export async function resolveEpochBundlePayload(opts: {
 
   // 2. Blossom offloaded payload (strictly SHA-256 verified)
   if (envelope.blobUrls && envelope.blobUrls.length > 0 && envelope.blobSha256) {
-    const fetcher =
-      opts.fetchBytes ??
-      (async (url: string) => {
-        const res = await fetch(url)
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const buf = await res.arrayBuffer()
-        if (buf.byteLength > MAX_V2_LOCKBOX_BLOB_BYTES) {
-          throw new Error('Epoch bundle blob exceeds max size limit.')
-        }
-        return new Uint8Array(buf)
-      })
-
-    for (const rawUrl of envelope.blobUrls) {
+    const fetcher = opts.fetchBytes ?? ((url: string) => fetchEpochBlob(url, opts.signal))
+    for (const rawUrl of new Set(envelope.blobUrls.slice(0, 4))) {
+      if (opts.signal?.aborted) return null
       const safeUrl = normalizeBlossomServerUrl(rawUrl)
       if (!safeUrl) continue
       try {
@@ -2041,17 +2064,20 @@ export async function resolveEpochBundlePayload(opts: {
   // 3. Chunked Nostr kind:30078 keybox shard fallback
   if (envelope.shardCount && envelope.stateCiphertext && opts.shardEvents?.length) {
     const mergedSlots: Record<string, string> = {}
-    let matchedShards = 0
+    const matchedShards = new Set<number>()
     for (const ev of opts.shardEvents) {
+      // Reissued bundles use different encryption keys even when the revision is unchanged.
+      if (ev.created_at !== parsedBundle.event.created_at) continue
       const parsedShard = parseV2KeyboxShardEvent(ev, groupId, envelope.epoch)
       if (!parsedShard) continue
       if (parsedShard.authorPubkey !== authorPubkey) continue
       if (parsedShard.shard.rev !== envelope.rev) continue
-      matchedShards += 1
+      if (parsedShard.shard.shardCount !== envelope.shardCount || parsedShard.shard.shardIndex >= envelope.shardCount) continue
+      matchedShards.add(parsedShard.shard.shardIndex)
       Object.assign(mergedSlots, parsedShard.shard.slots)
     }
-    if (matchedShards > 0) {
-      return { slots: mergedSlots, stateCiphertext: envelope.stateCiphertext }
+    if (matchedShards.size > 0) {
+      return { slots: mergedSlots, stateCiphertext: envelope.stateCiphertext, incomplete: matchedShards.size < envelope.shardCount }
     }
   }
 
@@ -2568,7 +2594,7 @@ export async function buildV2ChatTemplate(opts: {
   }
 }
 
-export async function parseV2ChatEvent(
+export async function parseV2ChannelEvent(
   event: NostrEvent,
   opts: {
     state: SecureGroupStateV2
@@ -2576,7 +2602,7 @@ export async function parseV2ChatEvent(
     ownPubkeys: Set<string>
     findMessageById?: (id: string) => ServerMessage | undefined
   }
-): Promise<ServerMessage | null> {
+): Promise<ServerMessage | ParsedV2MessageMutation | null> {
   if (!event || event.kind !== KIND_GROUP_V2_CHAT) return null
   if (!event.content.startsWith(E2EE_V2_MSG_PREFIX)) return null
   const { state, channelId } = opts
@@ -2597,6 +2623,8 @@ export async function parseV2ChatEvent(
     event.content
   )
   if (!decoded || typeof decoded !== 'object') return null
+  const mutation = parseDecodedMutation(decoded, event, pubkey, matchedEpoch)
+  if (mutation) return mutation
   const p = decoded as Partial<V2EncryptedChatPayload> & { op?: string }
   if (p.v !== 2 || (p.op !== undefined && p.op !== 'msg')) return null
   if (p.epoch !== matchedEpoch.epoch || typeof p.text !== 'string') return null
@@ -2653,6 +2681,14 @@ export async function parseV2ChatEvent(
     roleBadge,
     ...(editedAt ? { editedAt, editedBy, editedByModerator } : {}),
   }
+}
+
+export async function parseV2ChatEvent(
+  event: NostrEvent,
+  opts: Parameters<typeof parseV2ChannelEvent>[1]
+): Promise<ServerMessage | null> {
+  const parsed = await parseV2ChannelEvent(event, opts)
+  return parsed && 'id' in parsed ? parsed : null
 }
 
 export async function buildV2ReactionTemplate(opts: {
@@ -2827,6 +2863,12 @@ export async function parseV2MessageMutationEvent(
     event.content
   )
   if (!decoded || typeof decoded !== 'object') return null
+  return parseDecodedMutation(decoded, event, actorPubkey, matchedEpoch)
+}
+
+function parseDecodedMutation(
+  decoded: object, event: NostrEvent, actorPubkey: string, matchedEpoch: GroupEpochSecretEntry
+): ParsedV2MessageMutation | null {
   const p = decoded as Partial<V2MessageMutationPayload>
   if (
     p.v !== 2 ||

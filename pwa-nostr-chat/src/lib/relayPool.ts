@@ -16,6 +16,7 @@ export interface SubscriptionHandlers {
   onEvent: (event: NostrEvent, relayUrl: string) => void
   onEose?: (relayUrl: string) => void
   onRelayReset?: (relayUrl: string) => void
+  onClosed?: (relayUrl: string) => void
 }
 
 export interface PublishResult {
@@ -102,7 +103,7 @@ type PendingDispatchItem =
       event: NostrEvent
     }
   | {
-      kind: 'eose'
+      kind: 'eose' | 'closed'
       conn: RelayConnection
       ws: WebSocket
       wireSubId: string
@@ -276,6 +277,18 @@ export class RelayPool {
 
     this.scheduleTelemetryEmit()
     return () => this.unsubscribeByWireId(wireId)
+  }
+
+  retrySubscription(subId: string, relays: ReadonlySet<string>): void {
+    const wireId = this.logicalToWire.get(subId)
+    const sub = wireId && this.subscriptions.get(wireId)
+    if (!sub || sub.closed || this.disposed) return
+    for (const url of relays) {
+      const conn = this.connections.get(url)
+      if (!conn || !sub.relays.has(url) || conn.ws?.readyState !== WebSocket.OPEN) continue
+      sub.eoseReceived.delete(url)
+      this.sendReq(conn, sub)
+    }
   }
 
   unsubscribe(subId: string): void {
@@ -886,7 +899,7 @@ export class RelayPool {
         const ev = parsed[2] as NostrEvent | null
         if (!wireSubId || !ev || typeof ev !== 'object') continue
         const sub = this.subscriptions.get(wireSubId)
-        if (!sub || sub.closed) continue
+        if (!sub || sub.closed || !sub.relays.has(frame.conn.url)) continue
 
         this.pendingDispatchQueue.push({
           kind: 'event',
@@ -908,12 +921,12 @@ export class RelayPool {
         continue
       }
 
-      if (frameType === 'EOSE' && typeof parsed[1] === 'string') {
+      if ((frameType === 'EOSE' || frameType === 'CLOSED') && typeof parsed[1] === 'string') {
         const wireSubId = parsed[1]
         const sub = this.subscriptions.get(wireSubId)
-        if (!sub || sub.closed) continue
+        if (!sub || sub.closed || !sub.relays.has(frame.conn.url)) continue
         this.pendingDispatchQueue.push({
-          kind: 'eose',
+          kind: frameType === 'EOSE' ? 'eose' : 'closed',
           conn: frame.conn,
           ws: frame.ws,
           wireSubId,
@@ -999,6 +1012,9 @@ export class RelayPool {
       if (item.kind === 'event') {
         sub.handlers.onEvent(item.event, item.conn.url)
         dispatched += 1
+      } else if (item.kind === 'closed') {
+        sub.eoseReceived.delete(item.conn.url)
+        sub.handlers.onClosed?.(item.conn.url)
       } else if (!sub.eoseReceived.has(item.conn.url)) {
         sub.eoseReceived.add(item.conn.url)
         sub.handlers.onEose?.(item.conn.url)

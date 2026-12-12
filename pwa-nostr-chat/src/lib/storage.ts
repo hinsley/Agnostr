@@ -1,3 +1,4 @@
+import { sortChannelMessagesWithPending } from './sendQueue.ts'
 import { sanitizeSyncedPinnedState } from './syncedPins.ts'
 import type { RecordingQualityPreset, TurnServerConfig } from '../types/calls.ts'
 import {
@@ -125,11 +126,12 @@ function safeGet(key: string): string | null {
   }
 }
 
-function safeSet(key: string, value: string): void {
+function safeSet(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value)
+    return true
   } catch {
-    // Ignore storage quota errors
+    return false
   }
 }
 
@@ -749,10 +751,12 @@ function sanitizeStoredServerSummary(
     ...base
   } = s
 
-  const rawChannels =
-    Array.isArray(base.channels) && base.channels.length > 0
-      ? base.channels
-      : [{ id: base.groupId || 'general', name: base.groupId || 'general' }]
+  const validChannels = Array.isArray(base.channels)
+    ? base.channels.filter(c => c && typeof c.id === 'string' && c.id && typeof c.name === 'string')
+    : []
+  const rawChannels = validChannels.length
+    ? validChannels
+    : [{ id: base.groupId || 'general', name: base.groupId || 'general' }]
 
   const channels = rawChannels.map((c) =>
     includeChannelZeroCounts
@@ -764,7 +768,10 @@ function sanitizeStoredServerSummary(
         }
   )
 
-  const cleanV2State = rawV2State !== undefined ? sanitizeSecureGroupStateV2(rawV2State) : null
+  const candidate = rawV2State !== undefined ? sanitizeSecureGroupStateV2(rawV2State) : null
+  const founderPubkey = typeof base.founderPubkey === 'string' ? base.founderPubkey.trim().toLowerCase() : ''
+  const cleanV2State = candidate && candidate.id === base.id &&
+    (!founderPubkey || founderPubkey === candidate.founderPubkey) ? candidate : null
   const hasValidTopLevelV2Secret = isValidB64Key32(rawV2EpochSecretB64)
   const protocolVersion: 1 | 2 | undefined =
     cleanV2State !== null || rawProtocolVersion === 2 || hasValidTopLevelV2Secret
@@ -811,7 +818,6 @@ function sanitizeStoredServerSummary(
     v2Fields = {
       encrypted: true,
       protocolVersion: 2,
-      ...(cleanV2State && !base.founderPubkey ? { founderPubkey: cleanV2State.founderPubkey } : {}),
       ...(v2Epoch !== undefined ? { v2Epoch } : {}),
       ...(v2EpochStartedAt !== undefined ? { v2EpochStartedAt } : {}),
       ...(v2EpochSecretB64 !== undefined ? { v2EpochSecretB64 } : {}),
@@ -829,10 +835,12 @@ function sanitizeStoredServerSummary(
 
   return {
     ...base,
-    channels,
-    moderators: Array.isArray(base.moderators) ? base.moderators : [],
-    bannedPubkeys: Array.isArray(base.bannedPubkeys) ? base.bannedPubkeys : [],
-    relays,
+    founderPubkey: founderPubkey || cleanV2State?.founderPubkey || '',
+    channels: !validChannels.length && cleanV2State?.channels.length ? cleanV2State.channels : channels,
+    moderators: Array.isArray(base.moderators) ? base.moderators.filter(pk => typeof pk === 'string') : [],
+    bannedPubkeys: cleanV2State?.bannedPubkeys ??
+      (Array.isArray(base.bannedPubkeys) ? base.bannedPubkeys.filter(pk => typeof pk === 'string') : []),
+    relays: relays.filter(url => typeof url === 'string'),
     unreadCount: 0,
     mentionCount: 0,
     ...v2Fields,
@@ -994,20 +1002,32 @@ function formatDmPreviewForStorage(msg: DmMessage): string {
 export function loadServerChannelMessages(serverId: string, channelId: string): ServerMessage[] {
   const parsed = safeJsonParse<ServerMessage[]>(safeGet(KEYS.serverMsgChannel(serverId, channelId)), [])
   if (!Array.isArray(parsed)) return []
-  const clean: ServerMessage[] = []
+  const byId = new Map<string, ServerMessage>()
   let needsRewrite = false
   for (const m of parsed) {
-    if (!m || typeof m.id !== 'string' || typeof m.content !== 'string') continue
-    if (m.isBlockedPlaceholder || isStuckMediaPlaceholder(m) || isEphemeralPendingMessage(m)) {
+    if (!m || typeof m.id !== 'string' || !m.id || typeof m.content !== 'string' ||
+        m.serverId !== serverId || m.channelId !== channelId || !Number.isSafeInteger(m.createdAt) ||
+        typeof m.pubkey !== 'string' || (!m.isSystem && !/^[0-9a-f]{64}$/i.test(m.pubkey)) ||
+        m.isBlockedPlaceholder || isStuckMediaPlaceholder(m) || isEphemeralPendingMessage(m)) {
       needsRewrite = true
       continue
     }
-    if (!m.isSystem && (m.serverId !== serverId || m.channelId !== channelId)) {
+    const existing = byId.get(m.id)
+    if (existing) {
       needsRewrite = true
-      continue
+      if ((existing.editedAt ?? 0) >= (m.editedAt ?? 0) && !existing.decryptFailed) continue
     }
-    clean.push(sanitizeStoredServerMessage(m))
+    byId.set(m.id, sanitizeStoredServerMessage({
+      ...m,
+      pubkey: m.pubkey.toLowerCase(),
+      nickname: typeof m.nickname === 'string' ? m.nickname : '',
+      tags: Array.isArray(m.tags) ? m.tags.filter(Array.isArray) : [],
+      mentions: Array.isArray(m.mentions) ? m.mentions.filter(x => typeof x === 'string') : [],
+      reactions: Array.isArray(m.reactions) ? m.reactions.filter(r => r && typeof r.emoji === 'string' &&
+        Array.isArray(r.pubkeys) && r.pubkeys.every(pk => typeof pk === 'string')) : [],
+    }))
   }
+  const clean = sortChannelMessagesWithPending([...byId.values()], 'pending-srv-')
   if (needsRewrite && !isProfileVaultSwapPending()) {
     safeSet(KEYS.serverMsgChannel(serverId, channelId), JSON.stringify(clean.slice(-MAX_MESSAGES_PER_CHANNEL)))
   }
@@ -1048,7 +1068,12 @@ export function saveServerChannelMessages(
     )
     .slice(-MAX_MESSAGES_PER_CHANNEL)
     .map((m) => sanitizeStoredServerMessage(m))
-  safeSet(KEYS.serverMsgChannel(serverId, channelId), JSON.stringify(trimmed))
+  const key = KEYS.serverMsgChannel(serverId, channelId)
+  // If storage is full, keep the most recent messages that still fit.
+  let recent = trimmed
+  while (!safeSet(key, JSON.stringify(recent)) && recent.length > 1) {
+    recent = recent.slice(Math.ceil(recent.length / 2))
+  }
 }
 
 export function clearServerChannelMessagesStorage(serverId: string, channelId: string): void {

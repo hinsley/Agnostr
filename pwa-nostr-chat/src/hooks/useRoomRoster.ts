@@ -56,6 +56,12 @@ function hasRosterChanged(prev: RoomRoster, next: RoomRoster): boolean {
         a.member.isMuted !== b.member.isMuted ||
         a.member.roleId !== b.member.roleId ||
         a.member.roleRank !== b.member.roleRank ||
+        a.member.roleColor !== b.member.roleColor ||
+        a.member.roleName !== b.member.roleName ||
+        a.member.mutedUntil !== b.member.mutedUntil ||
+        a.member.isSelf !== b.member.isSelf ||
+        a.member.joinedAt !== b.member.joinedAt ||
+        a.member.roles.join(',') !== b.member.roles.join(',') ||
         a.member.isAdmin !== b.member.isAdmin ||
         a.member.isFounder !== b.member.isFounder
       ) {
@@ -136,7 +142,7 @@ export function useRoomRoster(engine: AgnostrEngine, enabled: boolean): RoomRost
     const next = { key, roster }
     lastPublished.current = next
     setSnapshot(next)
-  }, [key, channelPeers, groupMembers])
+  }, [key, channelPeers, groupMembers, engine.isExplicitlyTrusted, engine.isPeerBlocked])
 
   useEffect(() => {
     if (key === null) return

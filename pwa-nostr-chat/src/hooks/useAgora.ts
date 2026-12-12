@@ -944,6 +944,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         onEvent: (event: NostrEvent, relayUrl: string) => void
         timeoutMs?: number
         targetEose?: number
+        onComplete?: (responseCount: number) => void
       }
     ): { promise: Promise<void>; cancel: () => void } => {
       const uniqueRelays = Array.from(new Set(relays)).filter((r) => r.startsWith('ws'))
@@ -956,7 +957,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       const targetEose = opts.targetEose ?? Math.max(1, Math.min(3, uniqueRelays.length))
 
       let settled = false
-      let eoseCount = 0
+      const answered = new Set<string>()
       let eventCount = 0
       let unsub: (() => void) | null = null
       let timer: number | null = null
@@ -979,6 +980,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
           unsub = null
         }
         activeCancelsRef.current.delete(finish)
+        opts.onComplete?.(answered.size)
         resolveFn?.()
       }
 
@@ -993,12 +995,19 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
             eventCount += 1
             opts.onEvent(ev, relayUrl)
           },
-          onEose: () => {
+          onRelayReset: relay => {
+            answered.delete(relay)
+            if (answered.size < targetEose && graceTimer !== null) {
+              window.clearTimeout(graceTimer)
+              graceTimer = null
+            }
+          },
+          onEose: relay => {
             if (settled) return
-            eoseCount += 1
-            if (eoseCount >= uniqueRelays.length) {
+            answered.add(relay)
+            if (answered.size >= uniqueRelays.length) {
               finish()
-            } else if (eoseCount >= targetEose && graceTimer === null) {
+            } else if (answered.size >= targetEose && graceTimer === null) {
               // Give slower relays extra grace when fast relays returned zero events
               const graceMs = eventCount > 0 ? 240 : Math.min(1500, timeoutMs)
               graceTimer = window.setTimeout(finish, graceMs)
@@ -1189,13 +1198,15 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         }
       }
 
+      let answered = 0
       const { promise } = queryOneShot(
         'prof',
         relays,
         [{ kinds: [KIND_AGORA_PROFILE], authors: chunk, limit: chunk.length * 2 }],
         {
-          timeoutMs: 2600,
-          targetEose: Math.min(2, relays.length),
+          timeoutMs: 5000,
+          targetEose: relays.length,
+          onComplete: count => { answered = count },
           onEvent: (ev) => {
             const parsed = parseVerifiedProfileEvent(ev)
             if (!parsed) return
@@ -1223,7 +1234,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         flushFoundProfiles()
         for (const pk of chunk) {
           profileInFlightRef.current.delete(pk)
-          if (pk !== myPubkeyRef.current && !foundByPk.has(pk) && !profilesRef.current[pk]) {
+          if (answered > 0 && navigator.onLine !== false && pk !== myPubkeyRef.current && !foundByPk.has(pk) && !profilesRef.current[pk]) {
             profileNegativeRef.current.set(pk, nowMs)
           }
         }
