@@ -125,6 +125,7 @@ export interface AmailViewProps {
   engine: AgnostrEngine
   initialSection?: AmailInitialSection
   initialComposeTo?: AmailComposeTarget | null
+  notification?: { id: string; sender: string; receivedAt: number }
   onOpenScanner?: () => void
   onOpenLightbox?: (payload: LightboxImagePayload) => void
   onPlaySound?: (cue: SoundCue) => void
@@ -600,6 +601,7 @@ export function AmailView({
   engine,
   initialSection = 'inbox',
   initialComposeTo = null,
+  notification,
   onOpenScanner,
   onOpenLightbox,
   onPlaySound,
@@ -1161,6 +1163,7 @@ export function AmailView({
 
   openFreshComposerRef.current = openFreshComposer
 
+  const [pendingNotification, setPendingNotification] = useState<AmailViewProps['notification']>()
   const initialComposePubkey = initialComposeTo?.pubkey ?? null
   const initialComposeNickname = initialComposeTo?.nickname
 
@@ -1169,6 +1172,7 @@ export function AmailView({
     if (!open) return
     setSearchQuery('')
     setSelectedMessageId(null)
+    setPendingNotification(notification)
     setConfirmPurgeVault(false)
     setMeshFeedback(null)
     setCreatingFolder(false)
@@ -1197,7 +1201,24 @@ export function AmailView({
       setComposing(false)
       setSection('inbox')
     }
-  }, [open, initialSection, initialComposePubkey, initialComposeNickname])
+  }, [open, initialSection, initialComposePubkey, initialComposeNickname, notification])
+
+  // Mail may reach this device after its push. Stop waiting if the user leaves the inbox.
+  useEffect(() => {
+    if (!open || !notification || pendingNotification !== notification) return
+    if (section !== 'inbox' || composing || selectedMessageId || searchQuery ||
+        Date.now() - notification.receivedAt > 30_000) {
+      setPendingNotification(undefined)
+      return
+    }
+    const message = amail.messages.find(m =>
+      m.direction === 'in' && m.folder === 'inbox' && m.id === notification.id &&
+      m.fromPubkey.toLowerCase() === notification.sender)
+    if (!message) return
+    setPendingNotification(undefined)
+    setSelectedMessageId(message.id)
+    if (!message.isRead) void amail.markRead(message.id, true)
+  }, [open, notification, pendingNotification, amail, section, composing, selectedMessageId, searchQuery])
 
   // Android / PWA Back button LIFO: Popover -> Composer -> Reader -> Non-Inbox Section -> Close (modal only)
   useBackHandler(open && !embedded, onClose)

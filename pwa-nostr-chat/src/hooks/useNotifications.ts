@@ -15,7 +15,6 @@ import type { ActiveView, DmThread, ToastLevel } from '../types/protocol.ts'
 import type { ServerMessage, ServerSummary } from '../types/servers.ts'
 import { doesContentMentionUser } from '../lib/bitchatProtocol.ts'
 import {
-  formatBitchatChannelHash,
   formatBitchatChannelLabel,
   isTopicChannel,
 } from '../lib/bitchatChannel.ts'
@@ -35,8 +34,12 @@ import {
   showOsNotification,
   unregisterFromPushBridge,
 } from '../lib/notifications.ts'
-import { soundEngine } from '../lib/soundEngine.ts'
-import { getLiveDmPush, normalizePushIdentifier } from '../lib/pushDisplay.ts'
+import { soundEngine, type NotificationChimeKind } from '../lib/soundEngine.ts'
+import { getActiveProfileId } from '../lib/profileVault.ts'
+import { displaySettings, saveDisplaySettings, takePrivateAction } from '../lib/notificationState.ts'
+import { notificationAction, notificationRoute, takeProfileNotification } from '../lib/notificationRoute.ts'
+import { formatTorrentFallbackText } from '../lib/torrentProtocol.ts'
+import { getLiveDmPush, normalizePokeId, normalizePushIdentifier } from '../lib/pushDisplay.ts'
 import {
   DEFAULT_NOTIFICATION_SETTINGS,
   DEFAULT_PUSH_BRIDGE_URL,
@@ -108,7 +111,6 @@ export interface NotifyAgoraInput {
 
 export interface UseNotificationsParams {
   activeView: ActiveView
-  activeGeohash: string
   ownPubkeys: Set<string>
   blockedSet: Set<string>
   trustedSet: Set<string>
@@ -138,6 +140,7 @@ export interface UseNotificationsParams {
 
 export interface UseNotificationsResult {
   notifications: NotificationEngine
+  notifyServerMessage: (message: ServerMessage, mentionedMe: boolean, repliedToMe: boolean) => void
   notifyGeoMessage: (input: NotifyGeoMessageInput) => void
   notifyLocationNote: (input: NotifyLocationNoteInput) => void
   notifyAmail: (input: NotifyAmailInput) => boolean
@@ -154,6 +157,14 @@ function isDocumentFocusedAndVisible(): boolean {
   }
 }
 
+function notificationChime(cfg: NotificationSettings, kind: NotificationChimeKind) {
+  return () => {
+    if (cfg.enabled && cfg.soundEnabled) {
+      soundEngine.playNotificationChime(kind, { vibrate: cfg.vibrationEnabled })
+    }
+  }
+}
+
 function truncatePreview(raw: string, maxLen = 110): string {
   const clean = raw.replace(/\s+/g, ' ').trim()
   if (clean.length <= maxLen) return clean
@@ -165,7 +176,6 @@ export function useNotifications(
 ): UseNotificationsResult {
   const {
     activeView,
-    activeGeohash,
     ownPubkeys,
     blockedSet,
     trustedSet,
@@ -219,28 +229,17 @@ export function useNotifications(
 
   const [isRinging, setIsRinging] = useState(false)
   const [isRingMuted, setIsRingMuted] = useState(false)
-  const [pendingAction, setPendingAction] =
-    useState<PendingNotificationAction | null>(() => {
-      if (typeof window === 'undefined') return null
-      const parsed = parseNotifyHash(window.location.hash || '')
-      if (parsed) {
-        try {
-          const cleanUrl = bitchatEnabled
-            ? formatBitchatChannelHash(activeGeohash)
-            : `${window.location.pathname}${window.location.search}`
-          window.history.replaceState(window.history.state, '', cleanUrl)
-        } catch {
-          // Ignore
-        }
-        if (
-          !bitchatEnabled &&
-          (parsed.payload.category === 'geo-message' || parsed.payload.category === 'geo-call')
-        ) {
-          return null
-        }
-      }
-      return parsed
-    })
+  const [pendingAction, setPendingAction] = useState<PendingNotificationAction | null>(null)
+  const lastLaunchRef = useRef({ hash: '', at: 0 })
+  const lastDisplaySettings = useRef('')
+  useEffect(() => {
+    if (!masterPubkey || permission !== 'granted') return
+    const prefs = displaySettings(settings, joinedServers, blockedSet, trustedSet, strictWhitelistMode)
+    const key = masterPubkey + JSON.stringify(prefs)
+    if (lastDisplaySettings.current === key) return
+    lastDisplaySettings.current = key
+    void saveDisplaySettings(masterPubkey, prefs)
+  }, [joinedServers, masterPubkey, permission, settings, blockedSet, trustedSet, strictWhitelistMode])
 
   const [pushStatus, setPushStatus] = useState<PushSubscriptionStatus>(() =>
     isWebPushSupported() ? 'disconnected' : 'unsupported'
@@ -360,7 +359,9 @@ export function useNotifications(
 
   const isDmPreviewEnabledInSession = useCallback(() => {
     const cfg = settingsRef.current
-    return cfg.enabled && cfg.dms && cfg.showPreviews && cfg.showDmPreviews
+    const active = getActiveProfileId()
+    return (!active || active === masterPubkeyRef.current.toLowerCase()) &&
+      cfg.enabled && cfg.dms && cfg.showPreviews && cfg.showDmPreviews
   }, [])
 
   const updateSettings = useCallback((patch: Partial<NotificationSettings>) => {
@@ -378,18 +379,20 @@ export function useNotifications(
     saveNotificationSettings(next)
     setSettings(next)
     if (patch.showDmPreviews === false || patch.showPreviews === false || patch.dms === false || patch.enabled === false) {
-      void closeDmPreviews(isDmPreviewEnabledInSession)
+      void closeDmPreviews(isDmPreviewEnabledInSession, masterPubkeyRef.current)
     }
   }, [isDmPreviewEnabledInSession])
 
   useEffect(() => {
     const syncDmPreview = (event: StorageEvent) => {
       if (event.key !== null && event.key !== NOTIFICATIONS_STORAGE_KEY) return
+      const active = getActiveProfileId()
+      if (active && active !== masterPubkeyRef.current.toLowerCase()) return
       const stored = loadNotificationSettings()
-      setSettings((prev) => ({ ...prev, showDmPreviews: stored.showDmPreviews, showPreviews: stored.showPreviews }))
-      if (!stored.showDmPreviews || !stored.showPreviews || !stored.dms || !stored.enabled) void closeDmPreviews()
+      setSettings(stored)
+      if (!stored.showDmPreviews || !stored.showPreviews || !stored.dms || !stored.enabled) void closeDmPreviews(undefined, masterPubkeyRef.current)
     }
-    if (!isDmPreviewEnabledInSession()) void closeDmPreviews()
+    if (!isDmPreviewEnabledInSession()) void closeDmPreviews(undefined, masterPubkeyRef.current)
     window.addEventListener('storage', syncDmPreview)
     return () => window.removeEventListener('storage', syncDmPreview)
   }, [isDmPreviewEnabledInSession])
@@ -423,13 +426,14 @@ export function useNotifications(
     }
 
     document.addEventListener('visibilitychange', syncPermission)
+    window.addEventListener('pageshow', syncPermission)
 
     if (isWebPushSupported()) {
       void getPwaSwRegistration().then(async (reg) => {
         if (!reg?.pushManager) return
         try {
           const existing = await reg.pushManager.getSubscription()
-          if (existing) {
+          if (existing && (existing.expirationTime == null || existing.expirationTime > Date.now())) {
             setPushEndpoint(existing.endpoint)
             pushEndpointRef.current = existing.endpoint
           }
@@ -441,6 +445,7 @@ export function useNotifications(
 
     return () => {
       document.removeEventListener('visibilitychange', syncPermission)
+      window.removeEventListener('pageshow', syncPermission)
     }
   }, [updateSettings])
 
@@ -457,6 +462,7 @@ export function useNotifications(
       const data = event.data as {
         type?: string
         action?: unknown
+        receivedAt?: number
         payload?: NotificationPayloadData
         callId?: string
         peerPubkey?: string
@@ -466,7 +472,8 @@ export function useNotifications(
 
       if (data.type === 'agnostr-incoming-call-cancel') {
         const cancelId = typeof data.callId === 'string' ? data.callId : null
-        if (!cancelId || activeRingingCallIdRef.current === cancelId) {
+        if (data.recipientPubkey && data.recipientPubkey !== masterPubkeyRef.current.toLowerCase()) return
+        if (cancelId && activeRingingCallIdRef.current === cancelId) {
           clearSwRingTimer()
           activeRingingCallIdRef.current = null
           soundEngine.stopIncomingRing()
@@ -478,7 +485,7 @@ export function useNotifications(
 
       if (data.type === 'agnostr-incoming-call-ring') {
         const cfg = settingsRef.current
-        if (!cfg.dmCallRinging) return
+        if (!cfg.enabled || !cfg.dmCallRinging || !normalizePushIdentifier(data.peerPubkey) || !data.callId) return
         const targetRecipient =
           typeof data.recipientPubkey === 'string'
             ? data.recipientPubkey.trim().toLowerCase()
@@ -500,10 +507,9 @@ export function useNotifications(
           typeof data.callId === 'string' && data.callId.trim()
             ? data.callId.trim()
             : `sw-ring-${Date.now()}`
-        if (activeRingingCallIdRef.current !== incomingId) {
-          activeRingingCallIdRef.current = incomingId
-          setIsRingMuted(false)
-        }
+        if (activeRingingCallIdRef.current === incomingId) return
+        activeRingingCallIdRef.current = incomingId
+        setIsRingMuted(false)
         soundEngine.startIncomingRing({
           playAudio: cfg.ringtoneEnabled,
           vibrate: cfg.vibrationEnabled,
@@ -522,53 +528,51 @@ export function useNotifications(
         return
       }
 
-      if (data.type !== 'AGNOSTR_NOTIFICATION_ACTION' || !data.payload) {
-        return
-      }
-      if (
-        !bitchatEnabledRef.current &&
-        (data.payload.category === 'geo-message' || data.payload.category === 'geo-call')
-      ) {
-        return
-      }
-      const rawAction = data.action
-      const action: PendingNotificationAction['action'] =
-        rawAction === 'answer' ||
-        rawAction === 'answer-audio' ||
-        rawAction === 'decline'
-          ? rawAction
-          : 'open'
-      setPendingAction({
-        action,
-        payload: data.payload,
-        receivedAt: Date.now(),
-      })
+      if (data.type !== 'AGNOSTR_NOTIFICATION_ACTION') return
+      const route = notificationRoute(data.payload)
+      if (!route) return
+      // The worker can open a new window if a suspended client misses its deadline.
+      if (data.receivedAt && Date.now() - data.receivedAt > 800) return
+      lastLaunchRef.current = { hash: '', at: Date.now() }
+      setPendingAction(notificationAction(route, data.action))
+      event.ports?.[0]?.postMessage('received')
     }
 
-    const onHashChange = () => {
-      const parsed = parseNotifyHash(window.location.hash || '')
-      if (parsed) {
-        if (
-          bitchatEnabledRef.current ||
-          (parsed.payload.category !== 'geo-message' && parsed.payload.category !== 'geo-call')
-        ) {
-          setPendingAction(parsed)
+    const onHashChange = (event?: Event) => {
+      const hash = event instanceof CustomEvent ? event.detail : window.location.hash
+      if (typeof hash !== 'string' || !/^#notify=/i.test(hash)) return
+      // A cold launch can deliver the same URL through location and launchQueue.
+      const previous = lastLaunchRef.current
+      if (event instanceof CustomEvent && previous.hash === hash && Date.now() - previous.at < 5000) return
+      const launch = { hash, at: Date.now() }
+      lastLaunchRef.current = launch
+      const [encoded, token] = hash.split('.')
+      const parsed = parseNotifyHash(encoded)
+      try {
+        if (hash === window.location.hash) {
+          window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
         }
-        try {
-          const cleanUrl = bitchatEnabledRef.current
-            ? formatBitchatChannelHash(activeGeohash)
-            : `${window.location.pathname}${window.location.search}`
-          window.history.replaceState(window.history.state, '', cleanUrl)
-        } catch {
-          // Ignore
-        }
+      } catch {
+        // A restricted browser may not allow editing the current history entry.
+      }
+      if (!parsed) return
+      if (token && (parsed.payload.category === 'dm-call' || parsed.payload.category === 'agmail')) {
+        void takePrivateAction(token).then(saved => {
+          if (lastLaunchRef.current === launch) setPendingAction(saved ?? parsed)
+        })
+      } else {
+        setPendingAction(parsed)
       }
     }
+    const resumed = takeProfileNotification(masterPubkeyRef.current)
+    if (resumed) setPendingAction(resumed)
+    else onHashChange()
 
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', onSwMessage)
     }
     window.addEventListener('hashchange', onHashChange)
+    window.addEventListener('agnostr-notification-launch', onHashChange)
 
     return () => {
       clearSwRingTimer()
@@ -576,8 +580,9 @@ export function useNotifications(
         navigator.serviceWorker.removeEventListener('message', onSwMessage)
       }
       window.removeEventListener('hashchange', onHashChange)
+      window.removeEventListener('agnostr-notification-launch', onHashChange)
     }
-  }, [activeGeohash])
+  }, [])
 
   // 1. Incoming 1-on-1 DM Call Ringing (Trusted peers only — strict Trust gate already enforced in useCallEngine)
   useEffect(() => {
@@ -626,7 +631,7 @@ export function useNotifications(
           ? isVideo
             ? `Incoming encrypted video call (${incomingCall.callerDisplayHandle})`
             : `Incoming encrypted voice call (${incomingCall.callerDisplayHandle})`
-          : 'Tap to answer in Agnostr'
+          : 'Open Agnostr to respond.'
 
         void showOsNotification({
           title,
@@ -642,10 +647,12 @@ export function useNotifications(
           ],
           data: {
             category: 'dm-call',
+            recipientPubkey: masterPubkeyRef.current,
+            expiresAt: Date.now() + 45_000,
             callId: incomingCall.callId,
             mediaType: incomingCall.mediaType,
             peerPubkey: incomingCall.callerPubkey,
-            callerNickname: incomingCall.callerNickname,
+            callerNickname: cfg.showPreviews ? incomingCall.callerNickname : undefined,
           },
           onDirectClick: handleDirectNotificationClick,
         })
@@ -708,22 +715,19 @@ export function useNotifications(
         const docActive = isDocumentFocusedAndVisible()
         if (docActive && isViewingThread) continue
 
-        if (cfg.enabled && cfg.soundEnabled) {
-          soundEngine.playNotificationChime('dm', {
-            vibrate: cfg.vibrationEnabled,
-          })
-        }
-
-        if (canSendOsNotification()) {
+        const chime = notificationChime(cfg, 'dm')
+        if (!canSendOsNotification()) chime()
+        else {
           const previewText = msg.imageAttachment
             ? msg.content.trim()
               ? `Photo · ${truncatePreview(msg.content)}`
               : 'Sent an encrypted photo'
             : msg.voiceMemo
               ? `Voice memo (${Math.max(1, Math.round(msg.voiceMemo.durationSec))}s)`
-              : truncatePreview(msg.content || 'Encrypted message')
+              : truncatePreview(msg.content || (msg.torrentAttachment ? formatTorrentFallbackText(msg.torrentAttachment) : 'Encrypted message'))
 
           void showOsNotification({
+            onForegroundAlert: chime,
             title: 'New Encrypted DM',
             body: 'New encrypted direct message on Agnostr',
             dmPreview: {
@@ -735,9 +739,10 @@ export function useNotifications(
             vibrate: cfg.vibrationEnabled ? [140, 80, 140] : undefined,
             data: {
               category: 'dm',
+              recipientPubkey: masterPubkeyRef.current,
               ...getLiveDmPush(msg),
+              pokeId: normalizePokeId(msg.wireId),
               peerPubkey: thread.peerPubkey,
-              callerNickname: thread.peerNickname,
             },
             onDirectClick: handleDirectNotificationClick,
           })
@@ -745,6 +750,85 @@ export function useNotifications(
       }
     }
   }, [dmThreads, canSendOsNotification, handleDirectNotificationClick, isDmPreviewEnabledInSession, rememberNotified])
+
+  const notifyServerMessage = useCallback(
+    (msg: ServerMessage, mentionedMe: boolean, repliedToMe: boolean) => {
+      const server = joinedServersRef.current.find(s => s.id === msg.serverId)
+      const pk = msg.pubkey.toLowerCase()
+      if (!server || msg.isSystem || msg.isOwn || msg.decryptFailed ||
+          ownPubkeysRef.current.has(pk) || blockedSetRef.current.has(pk) ||
+          (strictWhitelistRef.current && !trustedSetRef.current.has(pk)) ||
+          msg.createdAt < sessionBootSecRef.current - LIVE_RECENCY_WINDOW_SEC) return
+      const cfg = settingsRef.current
+      const view = activeViewRef.current
+      const isDirectPing = mentionedMe || repliedToMe
+      const allowByDirectPing = isDirectPing && cfg.directPings
+      const allowByChannelFilter =
+        cfg.serverMessages === 'all' ||
+        (cfg.serverMessages === 'mentions' && isDirectPing)
+
+      if (!allowByDirectPing && !allowByChannelFilter) return
+      if (!rememberNotified(`srv:${msg.id}`)) return
+
+      const isViewingChannel =
+        view.type === 'server' &&
+        view.serverId === server.id &&
+        view.channelId === msg.channelId
+      const docActive = isDocumentFocusedAndVisible()
+      if (docActive && isViewingChannel) return
+
+      const chime = notificationChime(cfg, isDirectPing ? 'mention' : 'message')
+      if (!canSendOsNotification()) chime()
+      else {
+        const channelObj = server.channels.find(
+          (c) => c.id === msg.channelId
+        )
+        const chanLabel = channelObj ? `#${channelObj.name}` : `#${msg.channelId}`
+        const preview = msg.imageAttachment
+          ? msg.content.trim()
+            ? `Photo · ${truncatePreview(msg.content)}`
+            : 'Shared a photo'
+          : msg.voiceMemo
+            ? `Voice memo (${Math.max(1, Math.round(msg.voiceMemo.durationSec))}s)`
+            : truncatePreview(msg.content || (msg.torrentAttachment ? formatTorrentFallbackText(msg.torrentAttachment) : 'New group message'))
+
+        const title = cfg.showPreviews
+          ? repliedToMe
+            ? `${msg.displayHandle} replied to you in ${server.name} · ${chanLabel}`
+            : mentionedMe
+              ? `${msg.displayHandle} mentioned you in ${server.name} · ${chanLabel}`
+              : `${server.name} · ${chanLabel}`
+          : isDirectPing
+            ? 'New Direct Ping'
+            : 'New Group Message'
+
+        const body = cfg.showPreviews
+          ? isDirectPing
+            ? preview
+            : `${msg.displayHandle}: ${preview}`
+          : 'New activity in one of your groups'
+
+        void showOsNotification({
+          onForegroundAlert: chime,
+          title,
+          body,
+          tag: `agnostr-srv-${server.id.slice(0, 12)}-${msg.channelId}`,
+          vibrate: cfg.vibrationEnabled ? [120, 70, 120] : undefined,
+          data: {
+            category: 'server-message',
+            peerPubkey: msg.pubkey,
+            isMention: isDirectPing,
+            deliveryEventId: normalizePushIdentifier(msg.id),
+            recipientPubkey: normalizePushIdentifier(masterPubkeyRef.current),
+            serverId: server.id,
+            channelId: msg.channelId,
+          },
+          onDirectClick: handleDirectNotificationClick,
+        })
+      }
+    },
+    [canSendOsNotification, handleDirectNotificationClick, rememberNotified]
+  )
 
   // 4. Live Server Messages (Virtual & NIP-29) — never spams EOSE history or own messages
   useEffect(() => {
@@ -760,8 +844,6 @@ export function useNotifications(
     if (!activeServer || !activeChannelId) return
 
     const seen = seenServerMsgIdsRef.current
-    const cfg = settingsRef.current
-    const view = activeViewRef.current
     const ownServerMsgIds = new Set<string>()
     for (const existing of activeServerMessages) {
       if (existing.isOwn || ownPubkeysRef.current.has(existing.pubkey.toLowerCase())) {
@@ -772,22 +854,6 @@ export function useNotifications(
     for (const msg of activeServerMessages) {
       if (seen.has(msg.id)) continue
       seen.add(msg.id)
-
-      const msgPk = msg.pubkey.toLowerCase()
-      if (
-        msg.isSystem ||
-        msg.isOwn ||
-        ownPubkeysRef.current.has(msgPk) ||
-        blockedSetRef.current.has(msgPk)
-      ) {
-        continue
-      }
-      if (strictWhitelistRef.current && !trustedSetRef.current.has(msgPk)) {
-        continue
-      }
-      if (msg.createdAt < sessionBootSecRef.current - LIVE_RECENCY_WINDOW_SEC) {
-        continue
-      }
 
       const mentionedMe = doesContentMentionUser(
         msg.content,
@@ -801,81 +867,9 @@ export function useNotifications(
             ownPubkeysRef.current.has(msg.replyTo.pubkey.toLowerCase())) ||
             ownServerMsgIds.has(msg.replyTo.id))
       )
-      const isDirectPing = mentionedMe || repliedToMe
-      const allowByDirectPing = isDirectPing && cfg.directPings
-      const allowByChannelFilter =
-        cfg.serverMessages === 'all' ||
-        (cfg.serverMessages === 'mentions' && isDirectPing)
-
-      if (!allowByDirectPing && !allowByChannelFilter) continue
-      if (!rememberNotified(`srv:${msg.id}`)) continue
-
-      const isViewingChannel =
-        view.type === 'server' &&
-        view.serverId === activeServer.id &&
-        view.channelId === activeChannelId
-      const docActive = isDocumentFocusedAndVisible()
-      if (docActive && isViewingChannel) continue
-
-      if (cfg.enabled && cfg.soundEnabled) {
-        soundEngine.playNotificationChime(isDirectPing ? 'mention' : 'message', {
-          vibrate: cfg.vibrationEnabled,
-        })
-      }
-
-      if (canSendOsNotification()) {
-        const channelObj = activeServer.channels.find(
-          (c) => c.id === activeChannelId
-        )
-        const chanLabel = channelObj ? `#${channelObj.name}` : `#${activeChannelId}`
-        const preview = msg.imageAttachment
-          ? msg.content.trim()
-            ? `Photo · ${truncatePreview(msg.content)}`
-            : 'Shared a photo'
-          : msg.voiceMemo
-            ? `Voice memo (${Math.max(1, Math.round(msg.voiceMemo.durationSec))}s)`
-            : truncatePreview(msg.content)
-
-        const title = cfg.showPreviews
-          ? repliedToMe
-            ? `${msg.displayHandle} replied to you in ${activeServer.name} · ${chanLabel}`
-            : mentionedMe
-              ? `${msg.displayHandle} mentioned you in ${activeServer.name} · ${chanLabel}`
-              : `${activeServer.name} · ${chanLabel}`
-          : isDirectPing
-            ? 'New Direct Ping'
-            : 'New Group Message'
-
-        const body = cfg.showPreviews
-          ? isDirectPing
-            ? preview
-            : `${msg.displayHandle}: ${preview}`
-          : 'New activity in one of your groups'
-
-        void showOsNotification({
-          title,
-          body,
-          tag: `agnostr-srv-${activeServer.id.slice(0, 12)}-${activeChannelId}`,
-          vibrate: cfg.vibrationEnabled ? [120, 70, 120] : undefined,
-          data: {
-            category: 'server-message',
-            deliveryEventId: normalizePushIdentifier(msg.id),
-            recipientPubkey: normalizePushIdentifier(masterPubkeyRef.current),
-            serverId: activeServer.id,
-            channelId: activeChannelId,
-          },
-          onDirectClick: handleDirectNotificationClick,
-        })
-      }
+      notifyServerMessage(msg, mentionedMe, repliedToMe)
     }
-  }, [
-    activeServer,
-    activeChannelId,
-    activeServerMessages,
-    canSendOsNotification,
-    handleDirectNotificationClick,
-    rememberNotified,
-  ])
+  }, [activeServer, activeChannelId, activeServerMessages, notifyServerMessage])
 
   // 5. Live Server Group Call Joins across all joined servers
   useEffect(() => {
@@ -906,15 +900,12 @@ export function useNotifications(
           continue
         }
 
-        if (cfg.soundEnabled) {
-          soundEngine.playNotificationChime('call', {
-            vibrate: cfg.vibrationEnabled,
-          })
-        }
-
-        if (canSendOsNotification()) {
+        const chime = notificationChime(cfg, 'call')
+        if (!canSendOsNotification()) chime()
+        else {
           const srvName = server?.name || 'Group'
           void showOsNotification({
+            onForegroundAlert: chime,
             title: cfg.showPreviews
               ? `${srvName} · Voice Lounge`
               : 'Group Call Active',
@@ -924,12 +915,10 @@ export function useNotifications(
             tag: `agnostr-srvcall-${serverId.slice(0, 12)}`,
             requireInteraction: true,
             vibrate: cfg.vibrationEnabled ? [180, 90, 180] : undefined,
-            actions: [
-              { action: 'open', title: 'Accept' },
-              { action: 'decline', title: 'Decline' },
-            ],
+            actions: [{ action: 'open', title: 'Open' }],
             data: {
               category: 'server-call',
+              recipientPubkey: masterPubkeyRef.current,
               serverId,
               channelId: server?.lastActiveChannelId || server?.channels[0]?.id,
             },
@@ -984,16 +973,13 @@ export function useNotifications(
         const docActive = isDocumentFocusedAndVisible()
         if (docActive && isViewingGeoRoom) continue
 
-        if (cfg.soundEnabled) {
-          soundEngine.playNotificationChime('call', {
-            vibrate: cfg.vibrationEnabled,
-          })
-        }
-
-        if (canSendOsNotification()) {
+        const chime = notificationChime(cfg, 'call')
+        if (!canSendOsNotification()) chime()
+        else {
           const channelLabel = formatBitchatChannelLabel(gh)
           const isTopic = isTopicChannel(gh)
           void showOsNotification({
+            onForegroundAlert: chime,
             title: cfg.showPreviews
               ? `${channelLabel} · ${isTopic ? 'Topic Bitchat Call' : 'Bitchat Call'}`
               : isTopic
@@ -1005,12 +991,10 @@ export function useNotifications(
             tag: `agnostr-geocall-${gh}`,
             requireInteraction: true,
             vibrate: cfg.vibrationEnabled ? [180, 90, 180] : undefined,
-            actions: [
-              { action: 'open', title: 'Accept' },
-              { action: 'decline', title: 'Decline' },
-            ],
+            actions: [{ action: 'open', title: 'Open' }],
             data: {
               category: 'geo-call',
+              recipientPubkey: masterPubkeyRef.current,
               geohash: gh,
               mediaType: member.hasVideo ? 'video' : 'audio',
             },
@@ -1059,14 +1043,9 @@ export function useNotifications(
       const docActive = isDocumentFocusedAndVisible()
       if (docActive && isViewingRoom) return
 
-      if (cfg.enabled && cfg.soundEnabled) {
-        soundEngine.playNotificationChime(
-          isDirectPing ? 'mention' : 'message',
-          { vibrate: cfg.vibrationEnabled }
-        )
-      }
-
-      if (canSendOsNotification()) {
+      const chime = notificationChime(cfg, isDirectPing ? 'mention' : 'message')
+      if (!canSendOsNotification()) chime()
+      else {
         const preview = input.hasImage
           ? input.content.trim()
             ? `Photo · ${truncatePreview(input.content)}`
@@ -1098,6 +1077,7 @@ export function useNotifications(
             : 'New message in Bitchat'
 
         void showOsNotification({
+          onForegroundAlert: chime,
           title,
           body,
           tag: `agnostr-geo-${input.geohash}`,
@@ -1140,14 +1120,11 @@ export function useNotifications(
       const docActive = isDocumentFocusedAndVisible()
       if (docActive && isViewingRoom) return
 
-      if (cfg.enabled && cfg.soundEnabled) {
-        soundEngine.playNotificationChime('message', {
-          vibrate: cfg.vibrationEnabled,
-        })
-      }
-
-      if (canSendOsNotification()) {
+      const chime = notificationChime(cfg, 'message')
+      if (!canSendOsNotification()) chime()
+      else {
         void showOsNotification({
+          onForegroundAlert: chime,
           title: cfg.showPreviews
             ? `Dead-drop note in #${input.geohash}`
             : 'New Location Note',
@@ -1186,13 +1163,9 @@ export function useNotifications(
       if (!allowed) return false
       if (!rememberNotified(`amail:${input.id}`)) return false
 
-      if (cfg.soundEnabled) {
-        soundEngine.playNotificationChime('dm', {
-          vibrate: cfg.vibrationEnabled,
-        })
-      }
-
-      if (canSendOsNotification()) {
+      const chime = notificationChime(cfg, 'dm')
+      if (!canSendOsNotification()) chime()
+      else {
         const title = cfg.showPreviews
           ? input.recipientRole === 'cc'
             ? `New Agmail (CC) from ${input.senderName}`
@@ -1208,12 +1181,14 @@ export function useNotifications(
           : 'Open Agnostr to read your encrypted message.'
 
         void showOsNotification({
+          onForegroundAlert: chime,
           title,
           body,
           tag: `agnostr-mail-${input.id.slice(0, 12)}`,
           vibrate: cfg.vibrationEnabled ? [140, 80, 140] : undefined,
           data: {
             category: 'agmail',
+            pokeId: normalizePokeId(input.id),
             deliveryEventId: normalizePushIdentifier(input.id),
             recipientPubkey: normalizePushIdentifier(masterPubkeyRef.current),
             peerPubkey: input.senderPubkey,
@@ -1273,20 +1248,9 @@ export function useNotifications(
         document.title.includes('Agora — Agnostr')
       if (inAgoraFocused) return
 
-      if (cfg.soundEnabled) {
-        const chimeKind =
-          input.kind === 'reply' ||
-          input.kind === 'mention' ||
-          input.kind === 'quote' ||
-          input.kind === 'zap'
-            ? 'mention'
-            : 'message'
-        soundEngine.playNotificationChime(chimeKind, {
-          vibrate: cfg.vibrationEnabled,
-        })
-      }
-
-      if (!canSendOsNotification()) return
+      const chime = notificationChime(cfg,
+        ['reply', 'mention', 'quote', 'zap'].includes(input.kind) ? 'mention' : 'message')
+      if (!canSendOsNotification()) return chime()
 
       const actorLabel = input.actorName.trim() || `anon${actor.slice(-4)}`
       const preview = input.preview ? truncatePreview(input.preview) : ''
@@ -1361,6 +1325,7 @@ export function useNotifications(
       const tagSeed = cleanNoteId ? cleanNoteId.slice(0, 12) : actor.slice(0, 12)
 
       void showOsNotification({
+        onForegroundAlert: chime,
         title,
         body,
         tag: `agnostr-${category}-${tagSeed}`,
@@ -1997,14 +1962,18 @@ export function useNotifications(
     if (!isPushSupported) return
     let cancelled = false
     const recover = async (forceBrowserCheck = false) => {
-      if (permissionRef.current !== 'granted' || !settingsRef.current.enabled ||
-          !settingsRef.current.backgroundPushEnabled || !prefsFingerprintRef.current ||
-          pushRegisterInFlightRef.current) return
+      const registering = pushRegisterInFlightRef.current
+      if (registering) await registering.operation
+      if (cancelled || permissionRef.current !== 'granted' || !settingsRef.current.enabled ||
+          !settingsRef.current.backgroundPushEnabled || !prefsFingerprintRef.current) return
       const fingerprint = prefsFingerprintRef.current
       const epoch = pushRegistrationEpochRef.current
       const endpoint = await readCurrentPushEndpoint().catch(() => undefined)
-      if (cancelled || epoch !== pushRegistrationEpochRef.current ||
-          fingerprint !== prefsFingerprintRef.current || pushRegisterInFlightRef.current) return
+      if (cancelled || epoch !== pushRegistrationEpochRef.current || fingerprint !== prefsFingerprintRef.current) return
+      if (pushRegisterInFlightRef.current) {
+        if (forceBrowserCheck) void recover(true)
+        return
+      }
       const changed = endpoint !== undefined && endpoint !== pushEndpointRef.current
       const refreshMs = publicPinnedRoomFallbackRef.current
         ? PUBLIC_ROOM_PUSH_REFRESH_MS : PUSH_REFRESH_MS
@@ -2045,6 +2014,7 @@ export function useNotifications(
       if (event.data?.type === 'agnostr:push-subscription-changed') void recover(true)
     }
     window.addEventListener('online', onOnline)
+    window.addEventListener('pageshow', onVisibility)
     document.addEventListener('visibilitychange', onVisibility)
     navigator.serviceWorker.addEventListener('controllerchange', onController)
     navigator.serviceWorker.addEventListener('message', onWorkerMessage)
@@ -2054,6 +2024,7 @@ export function useNotifications(
       cancelled = true
       window.clearInterval(periodic)
       window.removeEventListener('online', onOnline)
+      window.removeEventListener('pageshow', onVisibility)
       document.removeEventListener('visibilitychange', onVisibility)
       navigator.serviceWorker.removeEventListener('controllerchange', onController)
       navigator.serviceWorker.removeEventListener('message', onWorkerMessage)
@@ -2066,6 +2037,7 @@ export function useNotifications(
 
   const resetAllNotifications = useCallback(() => {
     soundEngine.stopAll()
+    void saveDisplaySettings(masterPubkeyRef.current)
     void closeCallNotificationsViaSw()
     void unregisterFromPushBridge({
       bridgeUrl: settingsRef.current.pushBridgeUrl,
@@ -2097,7 +2069,7 @@ export function useNotifications(
     const nextStatus = isWebPushSupported() ? 'disconnected' : 'unsupported'
     setPushStatus(nextStatus)
     pushStatusRef.current = nextStatus
-    void closeDmPreviews(() => false)
+    void closeDmPreviews(() => false, masterPubkeyRef.current)
     settingsRef.current = DEFAULT_NOTIFICATION_SETTINGS
     setSettings(DEFAULT_NOTIFICATION_SETTINGS)
   }, [])
@@ -2164,6 +2136,7 @@ export function useNotifications(
 
   return {
     notifications,
+    notifyServerMessage,
     notifyGeoMessage,
     notifyLocationNote,
     notifyAmail,

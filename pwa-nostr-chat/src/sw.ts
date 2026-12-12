@@ -10,7 +10,9 @@ import {
 import { NavigationRoute, registerRoute } from 'workbox-routing'
 import { CacheFirst } from 'workbox-strategies'
 import type { NotificationCategory, NotificationPayloadData } from './types/notifications.ts'
-import { findDisplayedPush, normalizePushIdentifier } from './lib/pushDisplay.ts'
+import { notificationAction, notificationRoute, routeId } from './lib/notificationRoute.ts'
+import { readDisplaySettings, savePrivateAction } from './lib/notificationState.ts'
+import { findDisplayedPush, normalizePokeId, normalizePushIdentifier, notificationTag, withNotificationLock } from './lib/pushDisplay.ts'
 
 interface ManifestEntry {
   url: string
@@ -132,9 +134,9 @@ registerRoute(
   })
 )
 
-function encodeNotifyHash(action: string, payload: NotificationPayloadData): string {
+function encodeNotifyHash(payload: NotificationPayloadData, token?: string): string {
   try {
-    const json = JSON.stringify({ action, payload })
+    const json = JSON.stringify({ payload: { ...payload, pokeId: undefined } })
     const bytes = new TextEncoder().encode(json)
     let binary = ''
     for (let i = 0; i < bytes.length; i++) {
@@ -144,7 +146,7 @@ function encodeNotifyHash(action: string, payload: NotificationPayloadData): str
       .replace(/\+/g, '-')
       .replace(/\//g, '_')
       .replace(/=+$/, '')
-    return `${BASE_PATH}#notify=${b64url}`
+    return `${BASE_PATH}#notify=${b64url}${token ? `.${token}` : ''}`
   } catch {
     return BASE_PATH
   }
@@ -252,30 +254,31 @@ async function showSwNotificationSafe(
   title: string,
   options: ExtendedNotificationOptions,
   data: NotificationPayloadData,
-  forceShow: boolean
+  keepPreview: boolean
 ): Promise<{ displayed: true } | { displayed: false; error: DisplayFailure }> {
   // A Web Push event must display a native notification on userVisibleOnly
   // platforms. An exact notification already displayed by the foreground app
   // can be replaced in place without alerting a second time. Neither focus,
   // unread badges nor matching conversation tags prove delivery of this event.
-  const prior = forceShow ? undefined : await findDisplayedPush(swSelf.registration, data)
+  const prior = await findDisplayedPush(swSelf.registration, data)
   const priorData = prior?.data as Partial<NotificationPayloadData> | undefined
+  const usePriorText = keepPreview && (data.category !== 'dm' || priorData?.localDmPreview === true)
   const resolvedData: NotificationPayloadData = {
     ...data,
     tag: prior?.tag || options.tag,
-    // An exact local display may know the decrypted sender or destination
-    // whereas the relay-only bridge can only announce a generic gift wrap.
     peerPubkey: normalizePushIdentifier(priorData?.peerPubkey) || data.peerPubkey,
-    serverId: stringField(priorData?.serverId) || data.serverId,
-    channelId: stringField(priorData?.channelId) || data.channelId,
-    geohash: stringField(priorData?.geohash) || data.geohash,
+    serverId: routeId(priorData?.serverId) || data.serverId,
+    channelId: routeId(priorData?.channelId) || data.channelId,
+    geohash: routeId(priorData?.geohash) || data.geohash,
     noteId: normalizePushIdentifier(priorData?.noteId) || data.noteId,
-    callerNickname: stringField(priorData?.callerNickname) || data.callerNickname,
+    deliveryEventId: normalizePushIdentifier(priorData?.deliveryEventId) || data.deliveryEventId,
+    pokeId: normalizePokeId(priorData?.pokeId) || data.pokeId,
+    ...(usePriorText && data.category === 'dm' ? { localDmPreview: true } : {}),
   }
   const display: ExtendedNotificationOptions = prior
     ? {
         ...options,
-        body: data.category === 'dm' ? options.body : prior.body || options.body,
+        body: usePriorText && prior.body ? prior.body : options.body,
         tag: prior.tag,
         data: resolvedData,
         renotify: false,
@@ -283,7 +286,7 @@ async function showSwNotificationSafe(
         silent: true,
       }
     : options
-  const displayTitle = data.category === 'dm' ? title : prior?.title || title
+  const displayTitle = usePriorText && prior?.title ? prior.title : title
   try {
     await swSelf.registration.showNotification(displayTitle, display)
     return { displayed: true }
@@ -295,7 +298,7 @@ async function showSwNotificationSafe(
         body: display.body,
         tag: display.tag,
         data: display.data,
-        ...(prior ? { silent: true } : {}),
+        ...(display.silent ? { silent: true } : {}),
       })
       return { displayed: true }
     } catch (fallbackError) {
@@ -310,331 +313,206 @@ async function showSwNotificationSafe(
   }
 }
 
-const PUSH_CATEGORIES: ReadonlySet<string> = new Set<NotificationCategory>([
-  'dm', 'dm-call', 'server-message', 'server-call', 'geo-message', 'geo-call',
-  'location-note', 'agmail', 'agora-reply', 'agora-mention', 'agora-like',
-  'agora-repost', 'agora-zap', 'agora-follow', 'test',
-])
-
-function stringField(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
+function cleanText(value: unknown, limit = 160): string {
+  if (typeof value !== 'string') return ''
+  return Array.from(value.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069\s]+/gu, ' ').trim()).slice(0, limit).join('')
 }
 
-// 3. Web Push reception (DM calls, DMs, Group messages/calls, Bitchat, call cancel)
-swSelf.addEventListener('push', (event) => {
-  const handlePush = async () => {
-    let payload: IncomingPushPayload = {}
-    if (event.data) {
-      try {
-        const parsed: unknown = event.data.json()
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          payload = parsed as IncomingPushPayload
-        }
-      } catch {
-        // An unreadable packet gets a generic notification, never an unvalidated preview.
+type Preferences = Awaited<ReturnType<typeof readDisplaySettings>>
+
+function pushText(payload: IncomingPushPayload, data: NotificationPayloadData, prefs: Preferences) {
+  const { category, geohash } = data
+  const title = prefs?.showPreviews ? cleanText(payload.title, 90) : ''
+  const body = prefs?.showPreviews ? cleanText(payload.body) : ''
+  const labels: Partial<Record<NotificationCategory, string>> = {
+    'agora-reply': 'New reply on Agora',
+    'agora-mention': 'New mention on Agora',
+    'agora-repost': 'New repost on Agora',
+    'agora-like': 'New reaction on Agora',
+    'agora-zap': 'New zap on Agora',
+    'agora-follow': 'New follower on Agora',
+  }
+  switch (category) {
+    case 'dm':
+      // Only the receiving client can provide a decrypted preview with consent.
+      return ['New Encrypted DM', 'Open Agnostr to read your private message.']
+    case 'dm-call':
+      return [title || `Incoming ${data.mediaType === 'video' ? 'video' : 'voice'} call`, 'Open Agnostr to respond.']
+    case 'server-message':
+    case 'server-call': {
+      const groups = prefs?.showPreviews ? prefs.groups : []
+      const matching = groups.filter(g => g.id === data.serverId || (g.groupId && g.groupId === data.serverId))
+      const group = matching.length === 1 ? matching[0] : undefined
+      const channel = group?.channels.find(c => c.id === data.channelId)
+      const name = group && cleanText(group.name, 60)
+      if (category === 'server-call') {
+        return [name ? `${name} · Group call` : title || 'Group Call Active', 'Open the group to join the call.']
       }
+      const room = name && channel ? `${name} · #${cleanText(channel.name, 48)}` : name
+      const sender = title && title !== 'New Group Message' ? title : ''
+      const activity = data.isMention ? 'New Direct Ping' : 'New Group Message'
+      const heading = room && data.isMention ? `Direct ping · ${room}` : room
+      const text = body || (data.isMention ? 'You were mentioned or received a reply.' : 'New message in one of your groups.')
+      return [
+        heading || (sender && !data.isMention ? sender : activity),
+        sender && (room || data.isMention) ? `${sender} · ${text}` : text,
+      ]
     }
-
-    const kindAction = stringField(payload.action) || stringField(payload.type)
-    const callId = stringField(payload.callId) || stringField(payload.data?.callId)
-    if (kindAction === 'call-cancel' || kindAction === 'call-end') {
-      if (callId) postToWindows(await getAppWindows(), { type: 'agnostr-incoming-call-cancel', callId })
-      // Replace the call's ring with a quiet, non-answerable notification.
-      // Web Push providers require a visible notification even when the
-      // foreground app already handled a call-ending signal.
-      const tag = callId ? `agnostr-call-${callId}` : 'agnostr-call-ended'
-      const data: NotificationPayloadData = {
-        category: 'dm',
-        tag,
-        peerPubkey: normalizePushIdentifier(payload.data?.peerPubkey),
-        recipientPubkey: normalizePushIdentifier(payload.data?.recipientPubkey),
-      }
-      const result = await showSwNotificationSafe('Call ended', {
-        tag, body: 'This call is no longer ringing.', icon: APP_ICON,
-        silent: true, renotify: false, requireInteraction: false, data,
-      }, data, true)
-      if (!result.displayed) console.warn('[Agnostr Web Push] Call notification could not be updated', {
-        error: result.error,
-      })
-      return
+    case 'geo-call':
+      return [title || 'Bitchat Call Active', 'Open the channel to join the call.']
+    case 'geo-message':
+    case 'location-note': {
+      const label = prefs?.showPreviews && geohash ? `#${cleanText(geohash.replace(/^topic:/, ''))}` : ''
+      return [title.replace('#topic:', '#') || label || (category === 'location-note' ? 'New location note' : 'New Bitchat Message'),
+        body || 'New activity on Bitchat.']
     }
+    case 'agmail':
+      return [title || 'New Agmail', 'Open Agnostr to read your encrypted mail.']
+    case 'test':
+      return ['Agnostr Test Push', 'This device received a Web Push test.']
+    case 'activity':
+      return ['Agnostr', 'Open Agnostr to check for new activity.']
+    default:
+      return [title || labels[category] || 'Agora', body || 'New activity on Agora.']
+  }
+}
 
-    const fields = payload.data
-    const recipientPubkey = normalizePushIdentifier(fields?.recipientPubkey)
-    const rawCategory = fields?.category
-    const category = typeof rawCategory === 'string' && PUSH_CATEGORIES.has(rawCategory)
-      ? rawCategory as NotificationCategory
-      : 'dm'
-    const testId = category === 'test' && typeof fields?.testId === 'string' &&
-      /^[0-9a-f]{32}$/.test(fields.testId) ? fields.testId : undefined
-    const data: NotificationPayloadData = {
-      category,
-      tag: stringField(payload.tag) || stringField(fields?.tag),
-      callId,
-      mediaType: fields?.mediaType === 'video' ? 'video' : fields?.mediaType === 'audio' ? 'audio' : undefined,
-      peerPubkey: normalizePushIdentifier(fields?.peerPubkey),
-      recipientPubkey,
-      serverId: stringField(fields?.serverId),
-      channelId: stringField(fields?.channelId),
-      geohash: stringField(fields?.geohash),
-      noteId: normalizePushIdentifier(fields?.noteId),
-      deliveryEventId: normalizePushIdentifier(fields?.deliveryEventId),
-      callerNickname: stringField(fields?.callerNickname),
-    }
-    // Only the receiving app can decrypt DMs and read local preview consent.
-    // A bridge payload is never a trusted source of private notification text.
-    const title = category === 'dm' ? 'New Encrypted DM' : stringField(payload.title)
-    const body = category === 'dm' ? 'Open Agnostr to read your private message.' : stringField(payload.body)
-    const windowsPromise = getAppWindows()
-
-    const display = async (heading: string, options: ExtendedNotificationOptions) => {
-      const result = await showSwNotificationSafe(heading, options, data, payload.forceShow === true)
-      if (!result.displayed) {
-        // Useful local diagnostics without previews, push endpoints or account data.
-        console.warn('[Agnostr Web Push] Native notification could not be shown', {
-          category, error: result.error,
-        })
-      }
-      if (testId) {
-        postToWindows(await windowsPromise, {
-          type: 'agnostr:push-test-receipt',
-          testId,
-          displayed: result.displayed,
-          ...(!result.displayed ? { error: result.error } : {}),
-        })
-      }
-    }
-
-    if (category === 'test') {
-      const tag = testId ? `agnostr-test-${testId}` : data.tag || 'agnostr-test'
-      await display(title || 'Agnostr Test Push', {
-        body: body || 'This device received a Web Push test.',
-        tag,
-        icon: APP_ICON,
-        badge: APP_ICON,
-        data: { ...data, tag },
-      })
-      return
-    }
-
-    const windowClients = await windowsPromise
-    if (recipientPubkey) {
-      postToWindows(windowClients, {
-        type: 'agnostr-profile-push',
-        recipientPubkey,
-        category,
-        title,
-        deliveryEventId: data.deliveryEventId,
-        ts: Date.now(),
-      })
-    }
-    const hasFocusedClient = windowClients.some(
-      (c) => c.visibilityState === 'visible' && c.focused
-    )
-    if (!hasFocusedClient) {
-      void setBadgeSafe(typeof payload.badgeCount === 'number' && Number.isFinite(payload.badgeCount)
-        ? payload.badgeCount : undefined)
-    }
-
-    if (data.category === 'dm-call') {
-      // Wake any open client windows immediately so loud phone-style ringtone starts without waiting for relay reconnect
-      if (windowClients.length > 0) {
-        for (const client of windowClients) {
-          try {
-            client.postMessage({
-              type: 'agnostr-incoming-call-ring',
-              callId,
-              mediaType: data.mediaType ?? 'audio',
-              peerPubkey: data.peerPubkey,
-              callerNickname: data.callerNickname,
-              recipientPubkey,
-              ts: Date.now(),
-            })
-          } catch {
-            // Ignore detached window postMessage errors
-          }
-        }
-      }
-
-      const tag = callId ? `agnostr-call-${callId}` : 'agnostr-call'
-      const options: ExtendedNotificationOptions = {
-        body:
-          body ||
-          (data.mediaType === 'video'
-            ? 'Incoming video call · Tap to answer'
-            : 'Incoming voice call · Tap to answer'),
-        icon: APP_ICON,
-        badge: APP_ICON,
-        tag,
-        renotify: true,
-        requireInteraction: true,
-        vibrate: [500, 220, 500, 220, 700],
-        actions: [
-          { action: 'answer', title: 'Answer' },
-          { action: 'decline', title: 'Decline' },
-        ],
-        data: { ...data, tag },
-      }
-      await display(title || 'Incoming Call', options)
-      return
-    }
-
-    if (data.category === 'server-call') {
-      const tag =
-        data.tag ||
-        (data.serverId ? `agnostr-srvcall-${data.serverId.slice(0, 12)}` : 'agnostr-srvcall')
-      const options: ExtendedNotificationOptions = {
-        body: body || 'A group call started in one of your groups',
-        icon: APP_ICON,
-        badge: APP_ICON,
-        tag,
-        renotify: true,
-        requireInteraction: true,
-        vibrate: [180, 90, 180],
-        actions: [
-          { action: 'open', title: 'Accept' },
-          { action: 'decline', title: 'Decline' },
-        ],
-        data: { ...data, tag },
-      }
-      await display(title || 'Group Call Active', options)
-      return
-    }
-
-    if (data.category === 'geo-call') {
-      const tag =
-        data.tag ||
-        (data.geohash ? `agnostr-geocall-${data.geohash}` : 'agnostr-geocall')
-      const options: ExtendedNotificationOptions = {
-        body: body || 'A group call started in a Bitchat channel',
-        icon: APP_ICON,
-        badge: APP_ICON,
-        tag,
-        renotify: true,
-        requireInteraction: true,
-        vibrate: [180, 90, 180],
-        actions: [
-          { action: 'open', title: 'Accept' },
-          { action: 'decline', title: 'Decline' },
-        ],
-        data: { ...data, tag },
-      }
-      await display(title || 'Bitchat Call Active', options)
-      return
-    }
-
-    if (data.category === 'agmail') {
-      const tag = data.tag || 'agnostr-agmail'
-      const options: ExtendedNotificationOptions = {
-        body: body || 'You received an encrypted Agmail',
-        icon: APP_ICON,
-        badge: APP_ICON,
-        tag,
-        renotify: true,
-        vibrate: [140, 80, 140],
-        data: { ...data, tag },
-      }
-      await display(title || 'New Agmail', options)
-      return
-    }
-
-    if (data.category.startsWith('agora-')) {
-      const tag =
-        data.tag ||
-        (data.noteId
-          ? `agnostr-agora-${data.noteId.slice(0, 12)}`
-          : data.peerPubkey
-            ? `agnostr-agora-${data.peerPubkey.slice(0, 12)}`
-            : 'agnostr-agora')
-      const options: ExtendedNotificationOptions = {
-        body: body || 'New activity on Agora',
-        icon: APP_ICON,
-        badge: APP_ICON,
-        tag,
-        renotify: true,
-        vibrate: [140, 80, 140],
-        data: { ...data, tag },
-      }
-      await display(title || 'Agora', options)
-      return
-    }
-
-    const tag =
-      data.tag ||
-      (data.peerPubkey
-        ? `agnostr-dm-${data.peerPubkey.slice(0, 12)}`
-        : data.serverId
-          ? `agnostr-srv-${data.serverId.slice(0, 12)}`
-          : data.geohash
-            ? `agnostr-geo-${data.geohash}`
-            : 'agnostr-msg')
-
-    const options: ExtendedNotificationOptions = {
-      body: body || 'New message on Agnostr',
-      icon: APP_ICON,
-      badge: APP_ICON,
-      tag,
-      renotify: true,
-      vibrate: [140, 80, 140],
-      data: { ...data, tag },
-    }
-    await display(title || 'Agnostr', options)
+async function receivePush(event: PushEvent) {
+  let payload: IncomingPushPayload = {}
+  try {
+    const raw: unknown = event.data?.json()
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) payload = raw as IncomingPushPayload
+  } catch {
+    // A malformed packet still needs a visible, content-free notification.
+  }
+  const fields = payload.data
+  const action = payload.action || payload.type
+  const callId = routeId(payload.callId) || routeId(fields?.callId)
+  const cancelled = action === 'call-cancel' || action === 'call-end'
+  const data = notificationRoute({ ...fields, callId }) ?? { category: 'activity' }
+  const { recipientPubkey, category } = data
+  const testId = category === 'test' && typeof fields?.testId === 'string' &&
+    /^[0-9a-f]{32}$/.test(fields.testId) ? fields.testId : undefined
+  const [windows, prefs] = await Promise.all([getAppWindows(), readDisplaySettings(recipientPubkey)])
+  const peer = data.peerPubkey
+  const isUntrusted = peer && prefs?.trusted && !prefs.trusted.includes(peer)
+  const filtered = prefs?.enabled === false || (peer && prefs?.blocked?.includes(peer)) ||
+    (isUntrusted && (prefs?.strict || category === 'dm-call')) ||
+    (category === 'dm-call' && prefs?.calls === false)
+  if (category !== 'test' && !cancelled && filtered) {
+    // A delayed push can arrive after a mute or block. Keep the required visible update quiet.
+    const tag = 'agnostr-filtered'
+    const neutral: NotificationPayloadData = { category: 'activity', tag }
+    await showSwNotificationSafe('Agnostr', {
+      tag, data: neutral, body: 'Activity hidden by your notification settings.', silent: true,
+    }, neutral, false)
+    return
+  }
+  const expired = category === 'dm-call' && typeof fields?.expiresAt === 'number' && fields.expiresAt <= Date.now()
+  if (cancelled || expired) {
+    if (cancelled && callId) postToWindows(windows, { type: 'agnostr-incoming-call-cancel', callId, recipientPubkey })
+    const tag = notificationTag({ ...data, category: 'dm-call', callId }, callId ? `agnostr-call-${callId}` : 'agnostr-call-ended')
+    const ended: NotificationPayloadData = { category: 'dm', peerPubkey: data.peerPubkey, recipientPubkey, tag }
+    const result = await showSwNotificationSafe(expired ? 'Missed call' : 'Call ended', {
+      tag, body: 'This call is no longer ringing.', icon: APP_ICON,
+      silent: true, renotify: false, requireInteraction: false, data: ended,
+    }, ended, false)
+    if (!result.displayed) console.warn('[Agnostr Web Push] Could not update call', result.error)
+    return
   }
 
-  event.waitUntil(handlePush())
-})
-
-// 4. Notification click / Answer / Decline deep-link handoff
-swSelf.addEventListener('notificationclick', (event) => {
-  event.notification.close()
-
-  const rawAction = event.action || 'open'
-  const action =
-    rawAction === 'answer' || rawAction === 'answer-audio' || rawAction === 'decline'
-      ? rawAction
-      : 'open'
-  const payload = (event.notification.data || {
-    category: 'test',
-  }) as NotificationPayloadData
-
-  const handleClick = async () => {
-    const allClients = await swSelf.clients.matchAll({
-      type: 'window',
-      includeUncontrolled: true,
+  data.pokeId = normalizePokeId(fields?.pokeId)
+  data.isMention = fields?.isMention === true
+  const [title, body] = pushText(payload, data, prefs)
+  const isTest = category === 'test'
+  const isRing = category === 'dm-call' && Boolean(callId)
+  const isRoomCall = category === 'server-call' || category === 'geo-call'
+  const fallbackTag = isTest ? (testId ? `agnostr-test-${testId}` : 'agnostr-test')
+    : isRing ? `agnostr-call-${callId}` : `agnostr-${category}`
+  const tag = notificationTag(data, fallbackTag)
+  data.tag = tag
+  if (isRing) {
+    data.expiresAt = Math.min(Date.now() + 45_000, typeof fields?.expiresAt === 'number' ? fields.expiresAt : Infinity)
+    postToWindows(windows, {
+      type: 'agnostr-incoming-call-ring', callId, mediaType: data.mediaType ?? 'audio',
+      peerPubkey: data.peerPubkey, recipientPubkey, ts: Date.now(),
     })
-
-    const scopeHref = swSelf.registration?.scope
-    const agnostrClient =
-      allClients.find((c) =>
-        scopeHref ? c.url.startsWith(scopeHref) : c.url.includes(BASE_PATH)
-      ) ??
-      allClients[0] ??
-      null
-
-    if (agnostrClient) {
-      agnostrClient.postMessage({
-        type: 'AGNOSTR_NOTIFICATION_ACTION',
-        action,
-        payload,
-      })
-      if (action !== 'decline' && typeof agnostrClient.focus === 'function') {
-        try {
-          await agnostrClient.focus()
-        } catch {
-          // Ignore focus restrictions on mobile browsers
-        }
-      }
-      return
-    }
-
-    // Cold launch from closed PWA / lock screen (skip opening a window just to decline)
-    if (action === 'decline') return
-
-    const deepLinkUrl = encodeNotifyHash(action, payload)
-    if (typeof swSelf.clients.openWindow === 'function') {
-      await swSelf.clients.openWindow(deepLinkUrl)
-    }
+  }
+  if (!isTest && recipientPubkey) {
+    postToWindows(windows, {
+      type: 'agnostr-profile-push', recipientPubkey, category, title,
+      deliveryEventId: data.deliveryEventId, ts: Date.now(),
+    })
   }
 
+  const silent = isRing ? prefs?.ringtone === false : prefs?.sound === false
+  const vibrate = isRing ? [500, 220, 500, 220, 700] : isRoomCall ? [180, 90, 180] : [140, 80, 140]
+  const actions = isRing && data.peerPubkey && recipientPubkey ? [
+    { action: 'answer', title: 'Answer' },
+    { action: 'decline', title: 'Decline' },
+  ] : isRoomCall ? [{ action: 'open', title: 'Open' }] : undefined
+  const options: ExtendedNotificationOptions = {
+    body, tag, data, icon: APP_ICON, badge: `${BASE_PATH}notification-badge.svg`, renotify: !silent, actions,
+    requireInteraction: isRing || isRoomCall,
+    ...(silent ? { silent: true } : prefs?.vibration === false ? {} : { vibrate }),
+  }
+  const badge = !isTest && !windows.some(c => c.visibilityState === 'visible' && c.focused)
+    ? setBadgeSafe(typeof payload.badgeCount === 'number' && Number.isFinite(payload.badgeCount)
+      ? payload.badgeCount : undefined) : undefined
+  const result = await withNotificationLock(data, () => showSwNotificationSafe(title, options, data,
+    Boolean(category === 'dm' ? prefs?.dmPreviews : prefs?.showPreviews)))
+  if (!result.displayed) console.warn('[Agnostr Web Push] Native notification could not be shown', { category, error: result.error })
+  if (testId) {
+    postToWindows(windows, {
+      type: 'agnostr:push-test-receipt', testId, displayed: result.displayed,
+      ...(!result.displayed ? { error: result.error } : {}),
+    })
+  }
+  await badge
+}
+
+swSelf.addEventListener('push', event => event.waitUntil(receivePush(event)))
+
+async function deliverClick(client: WindowClient, pending: ReturnType<typeof notificationAction>) {
+  const channel = new MessageChannel()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const accepted = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), 800)
+      channel.port1.onmessage = event => resolve(event.data === 'received')
+    })
+    if (pending.action !== 'decline') {
+      const focused = await Promise.race([client.focus(), accepted])
+      if (!focused) return false
+    }
+    client.postMessage({ type: 'AGNOSTR_NOTIFICATION_ACTION', ...pending }, [channel.port2])
+    return await accepted
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+    channel.port1.close()
+  }
+}
+
+swSelf.addEventListener('notificationclick', event => {
+  event.notification.close()
+  const handleClick = async () => {
+    const raw = event.notification.data
+    const payload = notificationRoute(raw)
+    if (!payload) return
+    if (event.action === 'decline' && payload.category !== 'dm-call') return
+    const stale = typeof raw.expiresAt === 'number' && raw.expiresAt <= Date.now()
+    if (stale && event.action === 'decline') return
+    const pending = notificationAction(payload, stale ? 'open' : event.action)
+    if (event.action === 'decline' && pending.action !== 'decline') return
+    const windows = await getAppWindows()
+    const client = windows.find(c => c.focused) || windows.find(c => c.visibilityState === 'visible') || windows[0]
+    if (client && typeof MessageChannel !== 'undefined' && await deliverClick(client, pending)) return
+    if (event.action === 'decline') return
+    const token = pending.action !== 'open' || payload.pokeId ? await savePrivateAction(pending) : undefined
+    const url = new URL(encodeNotifyHash(payload, token), swSelf.registration.scope)
+    await swSelf.clients.openWindow(url.href)
+  }
   event.waitUntil(handleClick())
 })

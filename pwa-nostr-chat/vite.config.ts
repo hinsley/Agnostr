@@ -123,6 +123,7 @@ export default defineConfig(({ mode }) => ({
       injectRegister: false,
       includeAssets: [
         'icon.svg',
+        'notification-badge.svg',
         'icon-192.png',
         'icon-512.png',
         'icon-512-maskable.png',

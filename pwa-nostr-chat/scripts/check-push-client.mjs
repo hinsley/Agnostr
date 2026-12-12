@@ -253,3 +253,61 @@ test('encrypted DM poke sends routing IDs only, never sender or preview text', a
   })
   assert.equal(result.kind, 'accepted')
 })
+
+test('a large group is sent in signed batches without duplicate or truncated recipients', async () => {
+  const signer = makeSigner()
+  const recipients = Array.from({ length: 43 }, (_, i) => i.toString(16).padStart(64, '0'))
+  const batches = []
+  globalThis.fetch = async (_url, init) => {
+    batches.push(JSON.parse(init.body))
+    return Response.json({ ok: true, queued: 1 })
+  }
+  const result = await notifications.sendPushPoke({
+    bridgeUrl, signEvent: signer.signEvent,
+    payload: { category: 'server-message', recipientPubkeys: [...recipients, recipients[4]], eventId: recipient },
+  })
+  assert.equal(result.kind, 'accepted')
+  assert.equal(signer.templates.length, 3)
+  assert.deepEqual(batches.map(b => b.recipientPubkeys.length), [20, 20, 3])
+  assert.deepEqual(batches.flatMap(b => b.recipientPubkeys), recipients)
+  assert.ok(batches.every(b => b.eventId === recipient))
+})
+
+test('a link can navigate but cannot answer a call or inject a caller name', () => {
+  const hash = payload => '#notify=' + Buffer.from(JSON.stringify({ action: 'answer', payload })).toString('base64url')
+  const data = { category: 'dm-call', peerPubkey: pubkey, recipientPubkey: recipient, callId: 'c', callerNickname: 'Fake' }
+  const parsed = notifications.parseNotifyHash(hash(data))
+  assert.equal(parsed.action, 'open')
+  assert.equal(parsed.payload.peerPubkey, pubkey)
+  assert.equal(parsed.payload.callerNickname, undefined)
+  assert.equal(notifications.parseNotifyHash(hash({ ...data, recipientPubkey: 'wrong' })), null)
+  assert.equal(notifications.parseNotifyHash(hash({ category: 'nonsense' })), null)
+})
+
+test('a pasted mail URL cannot mark a private message as read', () => {
+  const payload = { category: 'agmail', recipientPubkey: recipient, peerPubkey: pubkey, pokeId: 'amail-abc-feed001122334455' }
+  const parsed = notifications.parseNotifyHash('#notify=' + Buffer.from(JSON.stringify({ payload })).toString('base64url'))
+  assert.equal(parsed.payload.category, 'agmail')
+  assert.equal(parsed.payload.pokeId, undefined)
+})
+
+test('the profile handoff can be consumed once and only by the intended account', async () => {
+  const { saveProfileNotification, takeProfileNotification } = await vite.ssrLoadModule('/src/lib/notificationRoute.ts')
+  const store = new Map()
+  stub('sessionStorage', {
+    setItem: (key, value) => store.set(key, value),
+    getItem: key => store.get(key),
+    removeItem: key => store.delete(key),
+  })
+  const pending = {
+    action: 'open', receivedAt: Date.now(),
+    payload: { category: 'server-message', serverId: 'g', channelId: 'announcements', recipientPubkey: recipient },
+  }
+  saveProfileNotification(pending)
+  assert.equal(takeProfileNotification(pubkey), null)
+  saveProfileNotification(pending)
+  assert.equal(takeProfileNotification(recipient).payload.channelId, 'announcements')
+  assert.equal(takeProfileNotification(recipient), null)
+  saveProfileNotification({ ...pending, receivedAt: Date.now() - 120_000 })
+  assert.equal(takeProfileNotification(recipient), null)
+})

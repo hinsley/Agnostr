@@ -328,19 +328,20 @@ export function usePwa(badgeCount?: number): PwaState {
     if (typeof navigator === 'undefined') return
     const nav = navigator as NavigatorPwaExtensions
     const normalized = typeof badgeCount === 'number' && Number.isFinite(badgeCount) ? Math.max(0, Math.floor(badgeCount)) : 0
-    try {
-      if (normalized > 0 && typeof nav.setAppBadge === 'function') {
-        void Promise.resolve(nav.setAppBadge(normalized)).catch(() => {
-          // Ignore unsupported / permission-denied badge errors
-        })
-      } else if (typeof nav.clearAppBadge === 'function') {
-        void Promise.resolve(nav.clearAppBadge()).catch(() => {
-          // Ignore unsupported / permission-denied badge errors
-        })
+    const syncBadge = () => {
+      try {
+        const updated = normalized > 0 ? nav.setAppBadge?.(normalized) : nav.clearAppBadge?.()
+        void updated?.catch(() => {})
+      } catch {
+        // The OS can deny badge updates even with notification permission.
       }
-    } catch {
-      // Ignore synchronous API errors on unsupported browsers
     }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') syncBadge()
+    }
+    syncBadge()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
   }, [badgeCount])
 
   const promptInstall = useCallback(async (): Promise<InstallPromptOutcome> => {

@@ -106,8 +106,8 @@ async function fixture(names = ['a', 'b']) {
   return { env, waits: async () => { while (waits.length) await Promise.all(waits.splice(0)) }, objects, queueRequests }
 }
 
-async function poke(env, eventId, key = signer) {
-  const body = JSON.stringify({ category: 'dm', recipientPubkeys: [recipient], eventId })
+async function poke(env, eventId, key = signer, extra = {}) {
+  const body = JSON.stringify({ category: 'dm', recipientPubkeys: [recipient], eventId, ...extra })
   const event = finalizeEvent({ kind: 27235, content: '', created_at: Math.floor(Date.now()/1000),
     tags: [['u',url],['method','POST'],['payload',await sha256Hex(body)]] }, key)
   return worker.fetch(new Request(url, { method: 'POST', body,
@@ -453,4 +453,43 @@ test('quota and stale cursor failures keep last known subscribers and never retr
   assert.ok(tags.every(pk=>seen.has(pk)))
   assert.ok(aliases.every(pk=>seen.has(pk)))
   assert.equal(calls.length,10)
+})
+
+test('signed hints retain public routing IDs and only opaque private IDs, and a cancelled ring cannot return', async () => {
+  const f = await fixture(['a'])
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 201 })
+  const send = async (eventId, extra) => {
+    const response = await poke(f.env, eventId, signer, extra)
+    assert.equal(response.status, 200)
+    await f.waits()
+    return { counts: await response.json(), payload: f.queueRequests.at(-1).jobs[0].targets[0].payload }
+  }
+  try {
+    const eventId = 'a'.repeat(64)
+    const group = await send(eventId, {
+      category: 'server-message', serverId: 'g', channelId: 'announcements', isMention: true,
+    })
+    assert.equal(group.payload.data.deliveryEventId, eventId)
+    assert.equal(group.payload.data.channelId, 'announcements')
+    assert.equal(group.payload.data.isMention, true)
+    const dm = await send('feed001122334455', { senderName: 'Secret', preview: 'Sensitive' })
+    assert.equal(dm.payload.data.pokeId, 'feed001122334455')
+    assert.doesNotMatch(JSON.stringify(dm.payload), /Secret|Sensitive/)
+    const gift = await send(eventId, {})
+    assert.equal(gift.payload.data.deliveryEventId, undefined)
+    assert.equal(gift.payload.data.pokeId, undefined)
+    const mail = await send('amail-abc-feed001122334455:bcc:2', { category: 'agmail-cc', preview: 'Sensitive' })
+    assert.equal(mail.payload.data.pokeId, 'amail-abc-feed001122334455')
+    assert.doesNotMatch(JSON.stringify(mail.payload), /:bcc:|Sensitive/)
+    const ring = await send('ring1', { category: 'dm-call', callId: 'c' })
+    assert.ok(ring.payload.data.expiresAt > Date.now())
+    assert.equal((await send('end', { category: 'call-cancel', callId: 'c' })).counts.queued, 1)
+    const late = await send('ring2', { category: 'dm-call', callId: 'c' })
+    assert.equal(late.counts.queued, 0)
+    assert.equal(late.counts.duplicates, 1)
+    assert.equal((await send('ring3', { category: 'dm-call', callId: 'other' })).counts.queued, 1)
+  } finally {
+    globalThis.fetch = original
+  }
 })

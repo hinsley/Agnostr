@@ -37,6 +37,14 @@ Aggregate `queueCalls` and `queueBatches` show the actual batching ratio.
 | `POST` | `/poke` | NIP-98 | Trigger an instant blind Web Push poke to recipient pubkeys |
 | `POST` | `/test-push` | NIP-98 | Attempt a verification Web Push to one signed registered endpoint |
 
+## Mobile notification delivery
+
+A sender signs a separate request for each batch of up to 20 recipients. Group mentions and ordinary group messages use separate batches to preserve per-device filters. The bridge includes the event ID for public activity. For a DM or Agmail it can echo the random message ID that the sender already supplied. The receiving app compares this ID only within the same sender, recipient and category. The bridge does not learn the private DM wrap ID from a signed request. Without local decryption an anonymous relay alert can still arrive separately.
+
+The PWA keeps display preferences, sender filters and optional group labels in IndexedDB on each device. The service worker uses these to format notifications with no open windows. A DM shows generic text until the receiving app decrypts it with previews enabled. A tap without a known peer opens People. If a local filter changes while a push is in flight, the worker can show a quiet, content-free update to meet the browser's visible notification requirement.
+
+After updating both the PWA and the independently deployed bridge, test with two accounts on installed Android and iOS PWAs. Check Test Push, a locked-screen message, separate channels, a profile switch, a cancelled call and a tap after closing the app. Verify that disabling previews hides names and text. For a subscription reset, reopen the app and confirm Test Push again.
+
 ## Self-Hosting / Deployment
 
 1. Install dependencies:

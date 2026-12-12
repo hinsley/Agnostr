@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
-import type { NotificationCategory } from '../types/notifications.ts'
+import type { NotificationCategory, NotificationPayloadData } from '../types/notifications.ts'
 import type {
   ProfileAccountRecord,
   ProfileNotificationSummary,
@@ -65,17 +65,17 @@ function describeEventKind(kind: number): {
       return { summary: 'Incoming call', category: 'dm-call' }
     case 9735:
     case 9321:
-      return { summary: 'New zap', category: 'dm' }
+      return { summary: 'New zap', category: 'agora-zap' }
     case 20000:
       return { summary: 'Mentioned in Bitchat', category: 'geo-message' }
     case 9:
       return { summary: 'Mentioned in Group', category: 'server-message' }
     case 1:
-      return { summary: 'New mention in Agora', category: 'dm' }
+      return { summary: 'New mention in Agora', category: 'agora-mention' }
     case KIND_AMAIL_EPHEMERAL_HOP:
       return { summary: 'New Agmail', category: 'agmail' }
     default:
-      return { summary: 'New notification', category: 'dm' }
+      return { summary: 'New notification', category: 'activity' }
   }
 }
 
@@ -91,11 +91,11 @@ function describePushCategory(
     case 'agmail':
       return 'New Agmail'
     case 'server-message':
-      return 'Mentioned in Group'
+      return 'New group message'
     case 'server-call':
       return 'Incoming group call'
     case 'geo-message':
-      return 'Mentioned in Bitchat'
+      return 'New Bitchat message'
     case 'geo-call':
       return 'Incoming Bitchat call'
     default:
@@ -251,14 +251,15 @@ export function useProfileNotifications(
       summary: string,
       category: NotificationCategory,
       eventTsSec?: number,
-      fromServiceWorkerPush = false
+      fromServiceWorkerPush = false,
+      route?: Partial<NotificationPayloadData>
     ) => {
       const targetPk = targetProfile.id.toLowerCase()
       const updated = recordInactiveProfileNotification(targetPk, summary, eventTsSec)
       notifsRef.current = updated
       setNotificationsByProfile(updated)
 
-      if (soundEnabledRef.current) {
+      if (!fromServiceWorkerPush && soundEnabledRef.current) {
         const nowMs = Date.now()
         if (nowMs - lastSoundAtRef.current >= SOUND_COOLDOWN_MS) {
           lastSoundAtRef.current = nowMs
@@ -281,6 +282,7 @@ export function useProfileNotifications(
           body: `Switch to ${targetProfile.nickname} to view`,
           tag: `agnostr-profile-${targetPk.slice(0, 12)}`,
           data: {
+            ...route,
             category,
             recipientPubkey: targetPk,
           },
@@ -529,7 +531,15 @@ export function useProfileNotifications(
             }
 
             const eventTsSec = ev.kind === 1059 ? Math.floor(Date.now() / 1000) : ev.created_at
-            notifyInactiveProfile(targetProfile, summary, category, eventTsSec, false)
+            notifyInactiveProfile(targetProfile, summary, category, eventTsSec, false, {
+              deliveryEventId: evId,
+              // Gift wraps and Agmail hops are signed by transport keys.
+              peerPubkey: ev.kind === 1059 || ev.kind === KIND_AMAIL_EPHEMERAL_HOP ? undefined
+                : zapSenderPk || authorPk,
+              noteId: ev.kind === 1 ? evId : undefined,
+              geohash: ev.kind === KIND_GEOHASH_CHAT ? ev.tags.find(t => t[0] === 'g')?.[1] : undefined,
+              serverId: ev.kind === 9 ? ev.tags.find(t => t[0] === 'h')?.[1] : undefined,
+            })
           }
         },
       }

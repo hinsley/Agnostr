@@ -232,13 +232,13 @@ function buildPayloadForEvent(
         },
       }
     }
-    if (prefs.agoraZaps === false && !prefs.dms && !prefs.directPings) return null
+    if (prefs.agoraZaps === false) return null
     return {
       title: 'New Zap received',
       body: showPreviews && cleanPreview ? cleanPreview : 'Someone zapped you on Agnostr.',
       tag: `agnostr-zap-${ev.id.slice(0, 12)}`,
       data: {
-        category: prefs.agoraZaps !== false ? 'agora-zap' : 'dm',
+        category: 'agora-zap',
         peerPubkey: authorPk,
         recipientPubkey,
         tag: `agnostr-zap-${ev.id.slice(0, 12)}`,

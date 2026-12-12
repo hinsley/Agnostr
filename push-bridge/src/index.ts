@@ -523,7 +523,7 @@ function buildPokePayload(opts: {
     const kindWord = mediaType === 'video' ? 'video' : 'voice'
     return {
       title: safeSender ? `Incoming ${kindWord} call · ${safeSender}` : `Incoming ${kindWord} call`,
-      body: `Incoming ${kindWord} call · Tap to answer`,
+      body: 'Open Agnostr to respond.',
       tag: callId ? `agnostr-call-${callId}` : 'agnostr-call',
       renotify: true,
       requireInteraction: true,
@@ -636,7 +636,7 @@ function buildPokePayload(opts: {
   if (category === 'server-call') {
     return {
       title: safeSender ? `${safeSender} started a group call` : 'Group Call Active',
-      body: safePreview || 'Tap to join the call.',
+      body: 'Open the group to join the call.',
       tag: serverId ? `agnostr-srvcall-${serverId.slice(0, 12)}` : 'agnostr-srvcall',
       callId,
       data: {
@@ -657,7 +657,7 @@ function buildPokePayload(opts: {
       title: safeSender
         ? `${safeSender} started a call${geohash ? ` in #${geohash}` : ''}`
         : 'Bitchat Call Active',
-      body: safePreview || 'Tap to join the call.',
+      body: 'Open the channel to join the call.',
       tag: geohash ? `agnostr-geocall-${geohash}` : 'agnostr-geocall',
       callId,
       data: {
@@ -702,7 +702,7 @@ function buildPokePayload(opts: {
     return {
       title: safeSender ? `${safeSender}` : 'New Group Message',
       body: safePreview || 'New message in one of your groups.',
-      tag: serverId ? `agnostr-srv-${serverId.slice(0, 12)}` : 'agnostr-srv',
+      tag: serverId ? `agnostr-srv-${serverId}-${channelId || ''}` : 'agnostr-srv',
       data: {
         category: 'server-message',
         serverId,
@@ -790,15 +790,20 @@ async function handlePoke(request: Request, env: Env): Promise<Response> {
   const noteId = isHex64(body.noteId) ? body.noteId.toLowerCase() : undefined
   const callId = typeof body.callId === 'string' ? body.callId.trim().slice(0, 64) : undefined
   const mediaType = body.mediaType === 'video' ? 'video' : body.mediaType === 'audio' ? 'audio' : undefined
-  const serverId = typeof body.serverId === 'string' ? body.serverId.trim().slice(0, 96) : undefined
-  const channelId = typeof body.channelId === 'string' ? body.channelId.trim().slice(0, 96) : undefined
-  const geohash = typeof body.geohash === 'string' ? body.geohash.trim().slice(0, 32) : undefined
+  const serverId = typeof body.serverId === 'string' ? body.serverId.trim().slice(0, 256) : undefined
+  const channelId = typeof body.channelId === 'string' ? body.channelId.trim().slice(0, 256) : undefined
+  const geohash = typeof body.geohash === 'string' ? body.geohash.trim().slice(0, 64) : undefined
   const senderName = typeof body.senderName === 'string' ? body.senderName.trim().slice(0, 48) : undefined
   const preview = typeof body.preview === 'string' ? body.preview.trim().slice(0, 140) : undefined
   const isMention = typeof body.isMention === 'boolean' ? body.isMention : undefined
 
+  if ((category === 'dm-call' || category === 'call-cancel') && !callId) {
+    return jsonResponse({ ok: false, error: 'Missing call ID.' }, 400)
+  }
+
   const isCall = category === 'dm-call' || category === 'server-call' || category === 'geo-call' || category === 'call-cancel'
   const ttlSeconds = category === 'dm-call' ? 45 : isCall ? 60 : 86_400
+  const expiresAt = Date.now() + ttlSeconds * 1000
   const topic = callId && (category === 'dm-call' || category === 'call-cancel')
     ? `call-${(await sha256Hex(`${auth.pubkey}:${callId}`)).slice(0, 24)}`
     : undefined
@@ -849,8 +854,8 @@ async function handlePoke(request: Request, env: Env): Promise<Response> {
         category,
         recipientPubkey: resolvedMasterPk,
         senderPubkey: auth.pubkey,
-        senderName,
-        preview,
+        senderName: category === 'dm' ? undefined : senderName,
+        preview: isAgmailCategory || category === 'dm' ? undefined : preview,
         noteId,
         callId,
         mediaType,
@@ -859,6 +864,19 @@ async function handlePoke(request: Request, env: Env): Promise<Response> {
         geohash,
         showPreviews: dev.preferences.showPreviews !== false,
       })
+      if (payload.data) {
+        if (category === 'dm-call') payload.data.expiresAt = expiresAt
+        if (category === 'server-message' || category === 'geo-message') payload.data.isMention = isMention === true
+        // Private pokes already carry a random message ID. Never link a signed DM poke to a gift wrap.
+        if (category === 'dm') {
+          if (/^[a-f0-9]{16}$/.test(eventId)) payload.data.pokeId = eventId
+        } else if (isAgmailCategory) {
+          const mailId = eventId.replace(/:(?:cc|bcc:[0-9]+)$/, '')
+          if (/^amail-[a-z0-9]{1,16}-[a-f0-9]{16}$/.test(mailId)) payload.data.pokeId = mailId
+        } else if (!isCall && isHex64(eventId)) {
+          payload.data.deliveryEventId = eventId.toLowerCase()
+        }
+      }
       targets.push({ endpointHash: dev.endpointHash, preferences: JSON.stringify(dev.preferences), payload })
     }
 

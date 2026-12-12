@@ -47,9 +47,10 @@ const testPush = {
   data: { category: 'test', recipientPubkey, testId },
 }
 
-function worker({ hasWindow = true, existing = [], show, findWindows, findNotifications } = {}) {
+function worker({ hasWindow = true, existing = [], show, findWindows, findNotifications, prefs } = {}) {
   const listeners = new Map()
   const notifications = []
+  const opened = []
   const messages = []
   const outsideMessages = []
   const warnings = []
@@ -57,7 +58,11 @@ function worker({ hasWindow = true, existing = [], show, findWindows, findNotifi
     url: scope,
     visibilityState: 'visible',
     focused: true,
-    postMessage: (msg) => messages.push({ ...msg }),
+    async focus() { return this },
+    postMessage: (msg, ports) => {
+      messages.push({ ...msg })
+      ports?.[0]?.postMessage('received')
+    },
   }
   const sibling = {
     ...inScope,
@@ -69,6 +74,7 @@ function worker({ hasWindow = true, existing = [], show, findWindows, findNotifi
     addEventListener: (kind, onEvent) => listeners.set(kind, onEvent),
     navigator: {},
     clients: {
+      openWindow: async url => { opened.push(url) },
       matchAll: findWindows ?? (async () => hasWindow ? [inScope, sibling] : []),
     },
     registration: {
@@ -81,7 +87,25 @@ function worker({ hasWindow = true, existing = [], show, findWindows, findNotifi
     },
   }
   runInNewContext(bundle.outputFiles[0].text, {
-    self, URL, setTimeout, clearTimeout, Error, console: { warn: (...args) => warnings.push(args) },
+    self, URL, setTimeout, clearTimeout, Error, MessageChannel, TextEncoder, btoa,
+    indexedDB: prefs && {
+      open: () => {
+        const request = {}
+        const tx = {
+          objectStore: () => ({
+            get: key => {
+              const read = { result: key === recipientPubkey ? prefs : undefined }
+              queueMicrotask(() => { read.onsuccess(); tx.oncomplete() })
+              return read
+            },
+          }),
+        }
+        request.result = { transaction: () => tx, close() {} }
+        queueMicrotask(() => request.onsuccess())
+        return request
+      },
+    },
+    console: { warn: (...args) => warnings.push(args) },
   })
   function emit(type, data) {
     let pending
@@ -93,6 +117,14 @@ function worker({ hasWindow = true, existing = [], show, findWindows, findNotifi
     push: (payload) => emit('push', { json: () => payload }),
     malformed: () => emit('push', { json: () => { throw Error('unreadable') } }),
     rotate: () => emit('pushsubscriptionchange'),
+    click(data, action = '') {
+      let pending
+      listeners.get('notificationclick')({
+        action, notification: { data, close() {} }, waitUntil: promise => { pending = promise },
+      })
+      return pending
+    },
+    opened,
     notifications, messages, outsideMessages, warnings,
   }
 }
@@ -235,7 +267,7 @@ test('unreadable payloads and optional non-string fields get safe fallback displ
   await sw.malformed()
   await sw.push({ data: { category: {}, peerPubkey: 42, serverId: { id: 'ignored' } } })
   assert.equal(sw.notifications.length, 3)
-  assert.ok(sw.notifications.every(({ title }) => title === 'New Encrypted DM'))
+  assert.ok(sw.notifications.every(({ title, options }) => title === 'Agnostr' && options.data.category === 'activity'))
 })
 
 test('the foreground notification path does not re-alert after an exact push was displayed', async () => {
@@ -316,6 +348,22 @@ test('the foreground notification path does not re-alert after an exact push was
   localStorage.set(storageKey, JSON.stringify({ ...optIn, showDmPreviews: false }))
   await module.exports.closeDmPreviews()
   assert.equal(closed, 1)
+
+  appRegistration.getNotifications = async () => [{ tag: 'anonymous', data: dm.data }]
+  await showOsNotification({ ...dm, data: { ...dm.data, peerPubkey: '7'.repeat(64) } })
+  const enriched = appRegistration.notifications.at(-1)
+  assert.equal(enriched.options.silent, true)
+  assert.equal(enriched.options.data.peerPubkey, '7'.repeat(64))
+  assert.equal(enriched.options.data.localDmPreview, undefined)
+
+  appRegistration.getNotifications = async () => []
+  appRegistration.showNotification = async (title, options) => {
+    if (options.icon) throw Error('unsupported presentation option')
+    appRegistration.notifications.push({ title, options })
+  }
+  const group = { category: 'server-message', serverId: 'g', channelId: 'c', recipientPubkey }
+  assert.equal(await showOsNotification({ ...dm, data: group }), true)
+  assert.equal(appRegistration.notifications.at(-1).options.data.channelId, 'c')
 })
 
 test('call cancellation replaces the ring without leaving a silent-only push', async () => {
@@ -335,4 +383,127 @@ test('call cancellation replaces the ring without leaving a silent-only push', a
   assert.equal(options.renotify, false)
   assert.equal(options.data.category, 'dm')
   assert.equal(options.data.callId, undefined)
+})
+
+const peerPubkey = 'c'.repeat(64)
+const group = {
+  title: 'Alice', body: 'Meet at noon', tag: 'same-group',
+  data: { category: 'server-message', serverId: 'g1', channelId: 'one', recipientPubkey, deliveryEventId },
+}
+const prefs = {
+  showPreviews: true, dmPreviews: true, sound: true, vibration: false,
+  groups: [{ id: 'g1', name: 'Cycling', channels: [{ id: 'one', name: 'rides' }] }],
+}
+
+test('a cold worker resolves group labels and keeps channels and profiles separate', async () => {
+  const sw = worker({ prefs, hasWindow: false })
+  await sw.push(group)
+  await sw.push({ ...group, data: { ...group.data, channelId: 'two' } })
+  await sw.push({ ...group, data: { ...group.data, recipientPubkey: peerPubkey } })
+  assert.equal(new Set(sw.notifications.map(n => n.options.tag)).size, 3)
+  const first = sw.notifications[0]
+  assert.equal(first.title, 'Cycling · #rides')
+  assert.equal(first.options.body, 'Alice · Meet at noon')
+  assert.equal(first.options.vibrate, undefined)
+  assert.doesNotMatch(JSON.stringify(sw.notifications[2]), /Cycling|Meet at noon|Alice/)
+})
+
+test('disabled previews and sound override delayed push content and prior displays', async () => {
+  const sw = worker({
+    prefs: { ...prefs, showPreviews: false, sound: false },
+    existing: [{ ...group, tag: 'old' }],
+  })
+  await sw.push({ ...group, data: { ...group.data, isMention: true, callerNickname: 'Alice' } })
+  await sw.push({ ...group, data: { category: 'agmail', recipientPubkey } })
+  assert.equal(sw.notifications[0].title, 'New Direct Ping')
+  assert.doesNotMatch(JSON.stringify(sw.notifications), /Cycling|Meet at noon|Alice/)
+  assert.ok(sw.notifications.every(n => n.options.silent && !n.options.vibrate))
+})
+
+test('the worker preserves an exact locally decrypted preview only with current consent', async () => {
+  const pokeId = '1234567890abcdef'
+  const existing = [{
+    title: 'Private sender', body: 'Decrypted text', tag: 'dm-local',
+    data: { ...dm.data, peerPubkey, pokeId, localDmPreview: true },
+  }]
+  for (const dmPreviews of [true, false]) {
+    const sw = worker({ existing, prefs: { ...prefs, dmPreviews } })
+    await sw.push({ ...dm, data: { category: 'dm', peerPubkey, recipientPubkey, pokeId } })
+    assert.equal(sw.notifications[0].options.silent, true)
+    assert.equal(sw.notifications[0].title, dmPreviews ? 'Private sender' : 'New Encrypted DM')
+    assert.equal(sw.notifications[0].options.data.deliveryEventId, deliveryEventId)
+    assert.equal(Boolean(sw.notifications[0].options.data.localDmPreview), dmPreviews)
+    await sw.push({ ...dm, data: { category: 'dm', peerPubkey: 'd'.repeat(64), recipientPubkey, pokeId } })
+    assert.equal(sw.notifications[1].options.renotify, true)
+    assert.doesNotMatch(JSON.stringify(sw.notifications[1]), /Decrypted|Private sender/)
+  }
+})
+
+test('room calls open rooms and old call invites cannot wake or answer', async () => {
+  const sw = worker()
+  await sw.push({ data: { category: 'server-call', serverId: 'g1', recipientPubkey } })
+  assert.deepEqual(Array.from(sw.notifications[0].options.actions, a => a.title), ['Open'])
+  const expired = { category: 'dm-call', peerPubkey, recipientPubkey, callId: 'stale', expiresAt: Date.now() - 5 }
+  await sw.push({ data: expired })
+  assert.equal(sw.notifications[1].title, 'Missed call')
+  assert.equal(sw.notifications[1].options.actions, undefined)
+  assert.ok(sw.messages.every(m => m.type !== 'agnostr-incoming-call-ring'))
+  await sw.click(expired, 'answer')
+  assert.equal(sw.messages.at(-1).action, 'open')
+})
+
+test('an acknowledged in-scope window receives just the route and needs no second window', async () => {
+  const sw = worker()
+  await sw.click({ ...group.data, callerNickname: 'hidden', body: 'sensitive' })
+  assert.equal(sw.messages[0].payload.channelId, 'one')
+  assert.equal(sw.messages[0].payload.deliveryEventId, deliveryEventId)
+  assert.doesNotMatch(JSON.stringify(sw.messages), /hidden|sensitive/)
+  assert.equal(sw.opened.length, 0)
+  assert.equal(sw.outsideMessages.length, 0)
+})
+
+test('out-of-scope, detached and unresponsive windows fall back to a scoped cold start', async () => {
+  const outside = { url: 'https://app.test/unrelated/', async focus() { assert.fail() }, postMessage() { assert.fail() } }
+  const detached = { url: scope, async focus() { return this }, postMessage() { throw Error('closed') } }
+  for (const windows of [[], [outside], [outside, detached], [{ ...detached, postMessage() {} }]]) {
+    const sw = worker({ findWindows: async () => windows })
+    await sw.click({ ...group.data, callerNickname: 'hidden', body: 'sensitive' })
+    assert.equal(sw.opened.length, 1)
+    const url = new URL(sw.opened[0])
+    assert.equal(url.origin + url.pathname, scope)
+    const parsed = JSON.parse(Buffer.from(url.hash.slice('#notify='.length), 'base64url'))
+    assert.deepEqual(parsed.payload, group.data)
+  }
+  const sw = worker({ hasWindow: false })
+  await sw.click({ category: 'dm-call', callId: 'call', recipientPubkey, peerPubkey }, 'decline')
+  assert.deepEqual(sw.opened, [])
+})
+
+test('blocked senders and untrusted callers cannot wake a phone or claim a new DM', async () => {
+  for (const settings of [
+    { ...prefs, blocked: [peerPubkey] },
+    { ...prefs, calls: false },
+    { ...prefs, trusted: [] },
+    { ...prefs, enabled: false },
+  ]) {
+    const sw = worker({ prefs: settings })
+    await sw.push({ title: 'Private caller', data: { category: 'dm-call', callId: 'a', peerPubkey, recipientPubkey } })
+    const [{ title, options }] = sw.notifications
+    assert.equal(title, 'Agnostr')
+    assert.equal(options.silent, true)
+    assert.equal(options.actions, undefined)
+    assert.equal(options.data.peerPubkey, undefined)
+    assert.equal(sw.messages.length, 0)
+  }
+})
+
+test('a trusted caller can be answered from the matching, unexpired notification', async () => {
+  const sw = worker({ prefs: { ...prefs, trusted: [peerPubkey] } })
+  await sw.push({ data: { category: 'dm-call', peerPubkey, recipientPubkey, callId: 'ring' } })
+  const [{ options }] = sw.notifications
+  assert.deepEqual(Array.from(options.actions, a => a.action), ['answer', 'decline'])
+  await sw.click(options.data, 'answer')
+  assert.equal(sw.messages.at(-1).action, 'answer')
+  assert.equal(sw.messages.at(-1).payload.callId, 'ring')
+  assert.equal(sw.opened.length, 0)
 })

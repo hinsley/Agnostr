@@ -684,6 +684,7 @@ export interface UseServersOptions {
   ) => string | void
   lightningAddress?: string | null
   onIngestEventTags?: (pubkey: string, tags: string[][]) => void
+  onBackgroundMessage?: (message: ServerMessage, mentionedMe: boolean, repliedToMe: boolean) => void
   onNotifyPushPoke?: (payload: PushPokePayload) => void
   getProfileName?: (pubkey: string) => string | undefined
   ensureProfilePictures?: (pubkeys: readonly string[], force?: boolean) => void
@@ -727,6 +728,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
     lightningAddress,
     onIngestEventTags,
     onNotifyPushPoke,
+    onBackgroundMessage,
     getProfileName,
     ensureProfilePictures,
     sendDirectMessage,
@@ -813,6 +815,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   const activeViewRef = useRef<ActiveView>(activeView)
   const lightningAddressRef = useRef<string | null>(lightningAddress ?? null)
   const onIngestEventTagsRef = useRef(onIngestEventTags)
+  const onBackgroundMessageRef = useRef(onBackgroundMessage)
   const onNotifyPushPokeRef = useRef(onNotifyPushPoke)
   const onSeedVoiceBlobRef = useRef(onSeedVoiceBlob)
   const membersRef = useRef<{ serverId: string; members: Nip29Member[] }>({
@@ -1499,8 +1502,9 @@ export function useServers(opts: UseServersOptions): UseServersResult {
   }, [replyingTo])
 
   useLayoutEffect(() => {
+    onBackgroundMessageRef.current = onBackgroundMessage
     onNotifyPushPokeRef.current = onNotifyPushPoke
-  }, [onNotifyPushPoke])
+  }, [onBackgroundMessage, onNotifyPushPoke])
 
   useLayoutEffect(() => {
     onSeedVoiceBlobRef.current = onSeedVoiceBlob
@@ -3411,6 +3415,7 @@ export function useServers(opts: UseServersOptions): UseServersResult {
         )
       }
 
+      onBackgroundMessageRef.current?.(parsed, mentionedMe, repliedToMe)
       incrementServerChannelUnread(parsed.serverId, parsed.channelId, mentionedMe || repliedToMe, {
         id: parsed.id,
         pubkey: pk,
@@ -4896,11 +4901,12 @@ export function useServers(opts: UseServersOptions): UseServersResult {
           onSuccess: () => {
           const pingPokeSet = new Set<string>()
           const broadcastPokeSet = new Set<string>()
+          const excluded = new Set([...server.bannedPubkeys, ...blockedSetRef.current])
           const isValidRecipient = (raw?: string | null): string | null => {
             if (!raw) return null
             const pk = raw.trim().toLowerCase()
             if (!/^[0-9a-f]{64}$/.test(pk)) return null
-            if (pk === masterPk || ownPubkeysRef.current.has(pk)) return null
+            if (pk === masterPk || ownPubkeysRef.current.has(pk) || excluded.has(pk)) return null
             return pk
           }
 
@@ -4925,9 +4931,8 @@ export function useServers(opts: UseServersOptions): UseServersResult {
             }
           }
 
-          // 3. Up to 10 other known non-self, non-banned group members NOT already pinged
+          // Send ordinary notifications separately so the bridge can apply mention filters.
           const addBroadcastMember = (raw?: string | null) => {
-            if (broadcastPokeSet.size >= 10) return
             const pk = isValidRecipient(raw)
             if (!pk || pingPokeSet.has(pk) || broadcastPokeSet.has(pk)) return
             broadcastPokeSet.add(pk)

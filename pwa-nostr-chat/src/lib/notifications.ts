@@ -11,11 +11,13 @@ import { getPwaSwRegistration } from '../hooks/usePwa.ts'
 import { isNativeAppBuild } from './appPlatform.ts'
 import { bytesToHex } from './identity.ts'
 import { normalizeBitchatChannelKey } from './bitchatChannel.ts'
-import { findDisplayedPush } from './pushDisplay.ts'
+import { notificationRoute } from './notificationRoute.ts'
+import { findDisplayedPush, notificationTag, withNotificationLock } from './pushDisplay.ts'
 import { loadNotificationSettings } from './storage.ts'
 
 export const KIND_NIP98_HTTP_AUTH = 27235
-const APP_ICON = '/icon-192.png'
+const BASE_PATH = import.meta.env?.BASE_URL ?? '/'
+const APP_ICON = `${BASE_PATH}icon-192.png`
 const utf8Encoder = new TextEncoder()
 
 interface ExtendedNotificationOptions extends NotificationOptions {
@@ -112,7 +114,7 @@ export function parseNotifyHash(rawHash: string): PendingNotificationAction | nu
   const trimmed = rawHash.replace(/^#/, '').trim()
   if (!trimmed.toLowerCase().startsWith('notify=')) return null
   const encoded = trimmed.slice('notify='.length).trim()
-  if (!encoded) return null
+  if (!encoded || encoded.length > 4096) return null
 
   try {
     const pad = '='.repeat((4 - (encoded.length % 4)) % 4)
@@ -123,44 +125,13 @@ export function parseNotifyHash(rawHash: string): PendingNotificationAction | nu
       bytes[i] = bin.charCodeAt(i)
     }
     const decoded = JSON.parse(new TextDecoder().decode(bytes)) as {
-      action?: unknown
       payload?: Partial<NotificationPayloadData>
     }
     if (!decoded || typeof decoded !== 'object' || !decoded.payload) return null
-    const rawAction = decoded.action
-    const action: PendingNotificationAction['action'] =
-      rawAction === 'answer' ||
-      rawAction === 'answer-audio' ||
-      rawAction === 'decline'
-        ? rawAction
-        : 'open'
-    const rawRecipient = decoded.payload.recipientPubkey
-    const recipientPubkey =
-      typeof rawRecipient === 'string' && /^[0-9a-f]{64}$/i.test(rawRecipient.trim())
-        ? rawRecipient.trim().toLowerCase()
-        : undefined
-    const rawNoteId = decoded.payload.noteId
-    const noteId =
-      typeof rawNoteId === 'string' && /^[0-9a-f]{64}$/i.test(rawNoteId.trim())
-        ? rawNoteId.trim().toLowerCase()
-        : undefined
-    return {
-      action,
-      payload: {
-        category: decoded.payload.category ?? 'dm',
-        tag: decoded.payload.tag,
-        callId: decoded.payload.callId,
-        mediaType: decoded.payload.mediaType,
-        peerPubkey: decoded.payload.peerPubkey,
-        recipientPubkey,
-        serverId: decoded.payload.serverId,
-        channelId: decoded.payload.channelId,
-        geohash: decoded.payload.geohash,
-        noteId,
-        callerNickname: decoded.payload.callerNickname,
-      },
-      receivedAt: Date.now(),
-    }
+    const payload = notificationRoute(decoded.payload)
+    // A pasted URL may open the inbox but cannot mark a message read.
+    if (payload) delete payload.pokeId
+    return payload ? { action: 'open', payload, receivedAt: Date.now() } : null
   } catch {
     return null
   }
@@ -174,6 +145,7 @@ export interface ShowOsNotificationInput {
   tag: string
   data: NotificationPayloadData
   requireInteraction?: boolean
+  onForegroundAlert?: () => void
   vibrate?: number[]
   actions?: Array<{ action: string; title: string }>
   onDirectClick?: (payload: NotificationPayloadData) => void
@@ -186,7 +158,7 @@ function dmPreviewsAllowed(): boolean {
   return settings.enabled && settings.dms && settings.showPreviews && settings.showDmPreviews
 }
 
-export async function closeDmPreviews(isStillAllowed = dmPreviewsAllowed): Promise<void> {
+export async function closeDmPreviews(isStillAllowed = dmPreviewsAllowed, recipient?: string): Promise<void> {
   for (const notification of directDmPreviews.values()) notification.close()
   directDmPreviews.clear()
   try {
@@ -194,6 +166,7 @@ export async function closeDmPreviews(isStillAllowed = dmPreviewsAllowed): Promi
     if (!reg || isStillAllowed()) return
     for (const notification of await reg.getNotifications()) {
       if (isStillAllowed()) return
+      if (recipient && notification.data?.recipientPubkey && notification.data.recipientPubkey !== recipient) continue
       if (notification.data?.localDmPreview === true) notification.close()
     }
   } catch {
@@ -207,26 +180,38 @@ export async function showOsNotification(
   if (getBrowserNotificationPermission() !== 'granted') return false
 
   const reg = await getPwaSwRegistration()
+  return withNotificationLock(input.data, () => displayLocalNotification(input, reg))
+}
+
+async function displayLocalNotification(input: ShowOsNotificationInput, reg: ServiceWorkerRegistration | null) {
   // Only an exact same-event push can be upgraded without notifying twice.
   const prior = reg ? await findDisplayedPush(reg, input.data) : undefined
   const previewAllowed = () => input.dmPreview?.isStillAllowed?.() !== false && dmPreviewsAllowed()
   const preview = input.data.category === 'dm' && input.dmPreview && previewAllowed()
     ? input.dmPreview
     : undefined
-  if (prior && (!preview || prior.data?.localDmPreview === true)) return true
+  if (prior && input.data.category === 'dm' && (!preview || prior.data?.localDmPreview === true) &&
+      (!input.data.peerPubkey || prior.data?.peerPubkey) &&
+      (!input.data.deliveryEventId || prior.data?.deliveryEventId) &&
+      (!input.data.pokeId || prior.data?.pokeId)) return true
 
   const title = preview?.title ?? input.title
-  const tag = prior?.tag || input.tag
+  const tag = prior?.tag || notificationTag(input.data, input.tag)
+  const settings = loadNotificationSettings()
+  const useChime = input.onForegroundAlert && typeof document !== 'undefined' &&
+    document.visibilityState === 'visible' && document.hasFocus()
+  if (useChime && !prior && settings.soundEnabled) input.onForegroundAlert?.()
+  const silent = Boolean(prior || useChime) || !(input.data.category === 'dm-call' ? settings.ringtoneEnabled : settings.soundEnabled)
   const data = { ...input.data, tag, ...(preview ? { localDmPreview: true } : {}) }
   const options: ExtendedNotificationOptions = {
     body: preview?.body ?? input.body,
     icon: APP_ICON,
-    badge: APP_ICON,
+    badge: `${BASE_PATH}notification-badge.svg`,
     tag,
-    renotify: !prior,
-    ...(prior ? { silent: true } : {}),
+    renotify: !silent,
+    ...(silent ? { silent: true } : {}),
     requireInteraction: Boolean(input.requireInteraction),
-    vibrate: prior ? undefined : input.vibrate,
+    vibrate: silent || !settings.vibrationEnabled ? undefined : input.vibrate,
     actions: input.actions,
     data,
   }
@@ -235,25 +220,22 @@ export async function showOsNotification(
   if (reg && typeof reg.showNotification === 'function') {
     try {
       await reg.showNotification(title, options)
-      if (preview && !previewAllowed()) void closeDmPreviews(previewAllowed)
+      if (preview && !previewAllowed()) void closeDmPreviews(previewAllowed, input.data.recipientPubkey)
       return true
     } catch {
-      if (prior) return true // Keep the generic notification rather than alerting again.
-      // Some browsers reject actions. Retry without them before falling back.
-      if (options.actions?.length) {
-        try {
-          const { actions: _actions, ...withoutActions } = options
-          const usePreview = preview && previewAllowed()
-          if (preview && !usePreview) {
-            withoutActions.body = input.body
-            withoutActions.data = { ...input.data, tag }
-          }
-          await reg.showNotification(usePreview ? title : input.title, withoutActions)
-          if (usePreview && !previewAllowed()) void closeDmPreviews(previewAllowed)
-          return true
-        } catch {
-          // Fall back to the direct Notification constructor.
-        }
+      // Some mobile browsers reject optional presentation fields even without actions.
+      try {
+        const usePreview = preview && previewAllowed()
+        await reg.showNotification(usePreview ? title : input.title, {
+          tag,
+          body: usePreview ? preview.body : input.body,
+          data: usePreview ? data : { ...input.data, tag },
+          ...(silent ? { silent: true } : {}),
+        })
+        if (usePreview && !previewAllowed()) void closeDmPreviews(previewAllowed, input.data.recipientPubkey)
+        return true
+      } catch {
+        if (prior) return true
       }
     }
   }
@@ -262,6 +244,7 @@ export async function showOsNotification(
     const directPreview = preview && previewAllowed() ? preview : undefined
     const directOpts: NotificationOptions = {
       body: directPreview?.body ?? input.body,
+      silent,
       icon: APP_ICON,
       tag,
       requireInteraction: Boolean(input.requireInteraction),
@@ -772,8 +755,20 @@ export async function sendPushPoke(opts: {
         .map((pk) => pk.trim().toLowerCase())
         .filter((pk) => /^[0-9a-f]{64}$/.test(pk))
     )
-  ).slice(0, 20)
+  )
   if (recipientPubkeys.length === 0) return { kind: 'skipped' }
+  // Each bridge request can contain at most 20 recipients. Sign batches in order.
+  if (recipientPubkeys.length > 20) {
+    let result: PushPokeResult = { kind: 'skipped' }
+    for (let start = 0; start < recipientPubkeys.length; start += 20) {
+      if (opts.shouldContinue?.() === false) break
+      const batch = await sendPushPoke({
+        ...opts, payload: { ...opts.payload, recipientPubkeys: recipientPubkeys.slice(start, start + 20) },
+      })
+      if (batch.kind === 'failed' || result.kind === 'skipped') result = batch
+    }
+    return result
+  }
 
   const endpointUrl = `${normalized}/poke`
   const bodyJson = JSON.stringify({

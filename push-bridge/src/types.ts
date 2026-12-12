@@ -85,6 +85,9 @@ export interface IncomingPushPayload {
   data?: {
     category: PushCategory
     deliveryEventId?: string
+    pokeId?: string
+    isMention?: boolean
+    expiresAt?: number
     tag?: string
     testId?: string
     callId?: string

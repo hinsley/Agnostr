@@ -10,7 +10,7 @@ import {
 } from '../lib/chatDelivery.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Event as NostrEvent, Filter } from 'nostr-tools'
-import type { NotificationFilterMode, PushPokePayload } from '../types/notifications.ts'
+import type { NotificationFilterMode, PendingNotificationAction, PushPokePayload } from '../types/notifications.ts'
 import type {
   ActiveView,
   AgnostrEngine,
@@ -223,6 +223,7 @@ import { formatBitchatPreviewText, useGlobalPulse } from './useGlobalPulse.ts'
 import { useLocation } from './useLocation.ts'
 import {
   useNotifications,
+  type UseNotificationsResult,
   type NotifyAgoraInput,
   type NotifyAmailInput,
   type NotifyGeoMessageInput,
@@ -1008,6 +1009,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   const allowUntrustedVoiceMemosRef = useRef<boolean>(settings.allowUntrustedVoiceMemos)
   const ownPubkeysRef = useRef<Set<string>>(ownPubkeys)
   const activeViewRef = useRef<ActiveView>(activeView)
+  const notifyServerMessageRef = useRef<UseNotificationsResult['notifyServerMessage']>(() => {})
   const notifyGeoMessageRef = useRef<(input: NotifyGeoMessageInput) => void>(() => {})
   const notifyLocationNoteRef = useRef<(input: NotifyLocationNoteInput) => void>(() => {})
   const notifyAmailRef = useRef<(input: NotifyAmailInput) => boolean>(() => true)
@@ -3367,6 +3369,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     setVoiceSendPhase: setServerVoiceSendPhase,
     onSeedMemoTranscript: handleSeedMemoTranscript,
     onSeedVoiceBlob: handleSeedVoiceBlob,
+    onBackgroundMessage: (...args) => notifyServerMessageRef.current(...args),
     onNotifyPushPoke: handlePushPoke,
     getProfileName,
     ensureProfilePictures,
@@ -3735,7 +3738,7 @@ export function useAgnostrEngine(): AgnostrEngine {
   ])
 
   const switchProfile = useCallback(
-    async (targetPubkey: string): Promise<void> => {
+    async (targetPubkey: string, notification?: PendingNotificationAction): Promise<void> => {
       const tgt = targetPubkey.trim().toLowerCase()
       const cur = identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
       if (!tgt || tgt === cur || profileSwitchingRef.current) return
@@ -3745,7 +3748,7 @@ export function useAgnostrEngine(): AgnostrEngine {
         resetAllGames()
         flushDmPersistence()
         flushProfileSeenEventIds()
-        const ok = await switchToProfile(cur, tgt)
+        const ok = await switchToProfile(cur, tgt, notification)
         if (!ok) {
           profileSwitchingRef.current = false
           setProfileSwitching(false)
@@ -6264,6 +6267,7 @@ export function useAgnostrEngine(): AgnostrEngine {
 
   const {
     notifications: notificationsEngine,
+    notifyServerMessage,
     notifyGeoMessage,
     notifyLocationNote,
     notifyAmail,
@@ -6271,7 +6275,6 @@ export function useAgnostrEngine(): AgnostrEngine {
     resetAllNotifications,
   } = useNotifications({
     activeView,
-    activeGeohash,
     ownPubkeys,
     blockedSet,
     trustedSet,
@@ -6318,8 +6321,9 @@ export function useAgnostrEngine(): AgnostrEngine {
   }, [notificationsEngine.settings.geoMessages, recomputeGeoUnreads])
 
   useLayoutEffect(() => {
+    notifyServerMessageRef.current = notifyServerMessage
     notifyGeoMessageRef.current = notifyGeoMessage
-  }, [notifyGeoMessage])
+  }, [notifyGeoMessage, notifyServerMessage])
 
   useLayoutEffect(() => {
     notifyLocationNoteRef.current = notifyLocationNote

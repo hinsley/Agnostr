@@ -5,7 +5,7 @@ import type { CallEngine } from './calls.ts'
 import type { ContentFilterEngine } from './contentFilter.ts'
 import type { DeviceSyncEngine } from './deviceSync.ts'
 import type { GameEngineController } from '../hooks/useGameEngine.ts'
-import type { NotificationEngine } from './notifications.ts'
+import type { NotificationEngine, PendingNotificationAction } from './notifications.ts'
 import type { ServersEngine } from './servers.ts'
 import type { TorrentAttachment, TorrentEngine } from './torrent.ts'
 import type { TranscriptionEngine } from './transcription.ts'
@@ -46,7 +46,7 @@ export interface ProfileSwitcherEngine {
   notificationsByProfile: Record<string, ProfileNotificationSummary>
   otherProfilesUnreadCount: number
   clearProfileNotifications: (pubkey: string) => void
-  switchProfile: (targetPubkey: string) => Promise<void>
+  switchProfile: (targetPubkey: string, notification?: PendingNotificationAction) => Promise<void>
   createProfile: (opts?: { nickname?: string }) => Promise<ProfileAccountRecord | null>
   importProfile: (
     secretInput: string,

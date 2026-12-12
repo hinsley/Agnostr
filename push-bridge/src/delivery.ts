@@ -274,6 +274,9 @@ export class PushDelivery {
       const finalKeys = [...new Set(possibleJobs.flatMap((job) => job.targets.map(
         (target) => DONE_PREFIX+`${job.id}:${target.endpointHash}`
       )))]
+      const cancelledCalls = await readKeys<number>([...new Set(possibleJobs.flatMap(job =>
+        job.topic ? [`cancelled:${job.topic}`] : []
+      ))])
       const terminal = await readKeys<FinalRow>(finalKeys)
       const existing = finalKeys.length
         ? await this.storage.list<Pending>({ prefix: PENDING_PREFIX, limit: MAX_PENDING + 1 })
@@ -291,6 +294,19 @@ export class PushDelivery {
           }
           if ((previous?.outcome === 'accepted') || seenWithinRequest.has(key) || existing.has(key)) { result.duplicates++; continue }
 
+          // A retried ring may reach the queue after its cancellation.
+          if (job.topic && target.payload.data?.category === 'dm-call') {
+            const cancelledKey = `cancelled:${job.topic}`
+            if (target.payload.action === 'call-cancel') {
+              const until = now + WINDOW_MS
+              cancelledCalls.set(cancelledKey, until)
+              writes[cancelledKey] = until
+              track(cancelledKey, until)
+            } else if ((cancelledCalls.get(cancelledKey) ?? 0) > now) {
+              result.duplicates++
+              continue
+            }
+          }
           if (job.topic && target.payload.action === 'call-cancel') {
             // Cancelling a call must remove a still-queued ring before the next attempt.
             for (const [oldKey, row] of existing) {

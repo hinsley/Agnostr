@@ -29,6 +29,7 @@ export type NotificationCategory =
   | 'agora-zap'
   | 'agora-follow'
   | 'test'
+  | 'activity'
 
 export interface PushPokePayload {
   recipientPubkeys: string[]
@@ -91,6 +92,9 @@ export interface NotificationPayloadData {
   category: NotificationCategory
   /** Exact delivery event, distinct from a referenced note ID. */
   deliveryEventId?: string
+  pokeId?: string
+  isMention?: boolean
+  expiresAt?: number
   /** Ephemeral current-device Test Push correlation ID. */
   testId?: string
   tag?: string

@@ -6,6 +6,9 @@ import type {
 } from '../types/protocol.ts'
 import { clearProfileChannelHistory } from './bitchatHistory.ts'
 import { AMAIL_DB_NAME } from './amailStorage.ts'
+import type { PendingNotificationAction } from '../types/notifications.ts'
+import { saveProfileNotification } from './notificationRoute.ts'
+import { saveDisplaySettings } from './notificationState.ts'
 import { deleteProfileTorrentDb } from './torrentStore.ts'
 import {
   encodeNpubSafe,
@@ -791,6 +794,7 @@ export function syncActiveProfileMetadata(patch: {
     list = list.filter((p) => p.id !== prevPk)
     clearProfileNotificationEntry(prevPk)
     clearProfileSeenEventIds(prevPk)
+    void saveDisplaySettings(prevPk)
     void deleteProfileVaultBucket(prevPk)
   }
 
@@ -826,7 +830,8 @@ export function syncActiveProfileMetadata(patch: {
 
 export async function switchToProfile(
   currentPubkey: string,
-  targetPubkey: string
+  targetPubkey: string,
+  notification?: PendingNotificationAction
 ): Promise<boolean> {
   const curPk = normalizePubkey(currentPubkey)
   const tgtPk = normalizePubkey(targetPubkey)
@@ -859,6 +864,8 @@ export async function switchToProfile(
     }
     safeSet(ACTIVE_PROFILE_ID_KEY, tgtPk)
     markProfileChecked(tgtPk)
+    // Profile cleanup clears session storage, so write the destination immediately before reloading.
+    if (notification?.payload.recipientPubkey === tgtPk) saveProfileNotification(notification)
     triggerAppReload()
   } catch (err) {
     profileVaultSwapPending = false
@@ -1002,6 +1009,7 @@ export async function deleteStoredProfile(
     safeSet(LEGACY_AMAIL_OWNER_KEY, '__deleted__')
   }
 
+  await saveDisplaySettings(tgtPk)
   await deleteProfileVaultBucket(tgtPk)
   await clearProfileChannelHistory(tgtPk)
   await deleteIndexedDbByName(amailDbName)

@@ -44,7 +44,8 @@ import { useRoomRoster } from './hooks/useRoomRoster'
 import { doesContentMentionUser } from './lib/bitchatProtocol'
 import { isUnconfirmed } from './lib/chatDelivery'
 import { isStuckMediaPlaceholder } from './lib/storage'
-import { formatBitchatChannelLabel, parseQuickTuneInput } from './lib/bitchatChannel'
+import { getLiveDmPush } from './lib/pushDisplay'
+import { formatBitchatChannelLabel, normalizeBitchatChannelKey, parseQuickTuneInput } from './lib/bitchatChannel'
 import {
   formatAppRouteHash,
   isTransientDeepLinkHash,
@@ -370,6 +371,7 @@ export function App() {
   const [amailState, setAmailState] = useState<{
     section: AmailInitialSection
     composeTo: AmailComposeTarget | null
+    notification?: { id: string; sender: string; receivedAt: number }
   }>({ section: 'inbox', composeTo: null })
   const [pendingDeleteDm, setPendingDeleteDm] = useState<{
     pubkey: string
@@ -516,6 +518,7 @@ export function App() {
       engine.servers.totalServerUnread +
       bitchatBadgeCount +
       engine.amail.unreadInboxCount +
+      engine.profiles.otherProfilesUnreadCount +
       engine.agora.unreadNotificationCount
     )
   }, [
@@ -526,6 +529,7 @@ export function App() {
     engine.totalGeoUnread,
     engine.totalGeoMentions,
     engine.amail.unreadInboxCount,
+    engine.profiles.otherProfilesUnreadCount,
     engine.agora.unreadNotificationCount,
   ])
 
@@ -759,22 +763,32 @@ export function App() {
     if (!pendingNotifAction) return
     const { action, payload, receivedAt } = pendingNotifAction
 
-    // If this notification belongs to another saved profile on this device, switch into it
-    const targetProfilePk = payload.recipientPubkey?.trim().toLowerCase()
-    if (
-      targetProfilePk &&
-      /^[0-9a-f]{64}$/.test(targetProfilePk) &&
-      targetProfilePk !== engine.profiles.activeProfileId.toLowerCase() &&
-      engine.profiles.profiles.some((p) => p.id.toLowerCase() === targetProfilePk)
-    ) {
+    const target = payload.recipientPubkey
+    if (target && target !== engine.profiles.activeProfileId.toLowerCase()) {
       engine.notifications.consumePendingAction()
-      void engine.profiles.switchProfile(targetProfilePk)
+      if (action === 'decline' || navigatedNotifTsRef.current === receivedAt) return
+      navigatedNotifTsRef.current = receivedAt
+      if (!engine.profiles.profiles.some(p => p.id.toLowerCase() === target)) {
+        engine.pushToast('info', 'This notification belongs to a profile no longer on this device.')
+        return
+      }
+      // Switching profiles reloads this tab before it can navigate to the conversation.
+      void engine.profiles.switchProfile(target, pendingNotifAction)
       return
     }
 
-    // Navigate to target room/DM/server/Agmail once per pending notification action
-    if (navigatedNotifTsRef.current !== receivedAt) {
+    if (action !== 'decline' && navigatedNotifTsRef.current !== receivedAt) {
       navigatedNotifTsRef.current = receivedAt
+      setSettingsState({ open: false })
+      setServerSettingsState({ serverId: null, tab: 'overview' })
+      setSearchOpen(false)
+      setSearchQuery('')
+      setInstallModalOpen(false)
+      setLightboxImage(null)
+      setInspectedPeer(null)
+      setQrShareTarget(null)
+      setQrScannerOpen(false)
+      setZapTarget(null)
       setWalletIntent(undefined)
       setMobileUserListOpen(false)
       setRoomInfoOpen(false)
@@ -783,7 +797,11 @@ export function App() {
 
       if (payload.category === 'agmail') {
         setWorkspace('mail')
-        setAmailState({ section: 'inbox', composeTo: null })
+        setAmailState({
+          section: 'inbox', composeTo: null,
+          notification: payload.pokeId && payload.peerPubkey
+            ? { id: payload.pokeId, sender: payload.peerPubkey, receivedAt } : undefined,
+        })
       } else if (payload.category.startsWith('agora-')) {
         setWorkspace('agora')
         setAmailState({ section: 'inbox', composeTo: null })
@@ -799,63 +817,58 @@ export function App() {
         setWorkspace('chat')
         setAmailState({ section: 'inbox', composeTo: null })
 
-        if ((payload.category === 'dm' || payload.category === 'dm-call') && payload.peerPubkey) {
-          engine.openDmThread(payload.peerPubkey, payload.callerNickname)
+        if (payload.category === 'dm' || payload.category === 'dm-call') {
+          const peer = payload.peerPubkey || (payload.deliveryEventId && engine.dmThreads.find(thread =>
+            thread.messages.some(m => getLiveDmPush(m)?.deliveryEventId === payload.deliveryEventId)
+          )?.peerPubkey)
           setListTab('dms')
-          setMobileScreen('chat')
-        } else if (
-          (payload.category === 'server-message' || payload.category === 'server-call') &&
-          payload.serverId
-        ) {
-          if (payload.channelId) {
-            engine.servers.selectChannel(payload.serverId, payload.channelId)
+          if (peer) {
+            engine.openDmThread(peer)
+            setMobileScreen('chat')
           } else {
-            engine.servers.selectServer(payload.serverId)
+            setSidebarCollapsed(false)
+            setMobileScreen('list')
           }
-          setSelectedServerId(payload.serverId)
+        } else if (payload.category === 'server-message' || payload.category === 'server-call') {
+          const matches = engine.servers.joinedServers.filter(s =>
+            s.id === payload.serverId || (s.groupId && s.groupId === payload.serverId))
+          const server = matches.length === 1 ? matches[0] : undefined
           setListTab('servers')
-          setMobileScreen('chat')
-        } else if (
-          bitchatEnabled &&
-          (payload.category === 'geo-message' ||
-            payload.category === 'location-note' ||
-            payload.category === 'geo-call') &&
-          payload.geohash
-        ) {
-          engine.tuneBitchatChannel(payload.geohash)
-          setListTab('bitchat')
-          setBitchatView('room')
-          setMobileScreen('chat')
+          if (server && (!payload.channelId || server.channels.some(c => c.id === payload.channelId))) {
+            if (payload.channelId) engine.servers.selectChannel(server.id, payload.channelId)
+            else engine.servers.selectServer(server.id)
+            setSelectedServerId(server.id)
+            setMobileScreen('chat')
+          } else {
+            setSidebarCollapsed(false)
+            setMobileScreen('list')
+            engine.pushToast('info', 'This group or channel is unavailable.')
+          }
+        } else if (payload.category === 'geo-message' || payload.category === 'location-note' || payload.category === 'geo-call') {
+          const channel = normalizeBitchatChannelKey(payload.geohash)
+          if (bitchatEnabled && channel) {
+            engine.tuneBitchatChannel(channel)
+            setListTab('bitchat')
+            setBitchatView('room')
+            setMobileScreen('chat')
+          } else {
+            engine.pushToast('info', 'This Bitchat channel is unavailable.')
+          }
         } else if (payload.category === 'test') {
           setSettingsState({ open: true, tab: 'notifications' })
         }
       }
     }
 
-    if (action === 'open') {
+    const remainingMs = 18_000 - (Date.now() - receivedAt)
+    if (action === 'open' || payload.category !== 'dm-call' || !payload.callId ||
+        !payload.peerPubkey || !target || remainingMs <= 0) {
       engine.notifications.consumePendingAction()
       return
     }
 
-    // Handle Bitchat call notification Accept / Decline actions immediately
-    if (payload.category === 'geo-call' && payload.geohash) {
-      if (bitchatEnabled && (action === 'answer' || action === 'answer-audio')) {
-        const media = action === 'answer-audio' ? 'audio' : (payload.mediaType ?? 'audio')
-        void engine.calls.joinGeoCall(payload.geohash, media)
-      }
-      engine.notifications.consumePendingAction()
-      return
-    }
-
-    // Execute Answer / Decline call actions (waiting briefly for relay invite on cold launch)
-    const callMatches = Boolean(
-      incomingCall &&
-        ((payload.callId && incomingCall.callId === payload.callId) ||
-          (payload.peerPubkey &&
-            incomingCall.callerPubkey.toLowerCase() === payload.peerPubkey.toLowerCase()) ||
-          (!payload.callId && !payload.peerPubkey))
-    )
-
+    const callMatches = incomingCall && incomingCall.callId === payload.callId &&
+      incomingCall.callerPubkey.toLowerCase() === payload.peerPubkey
     if (callMatches && incomingCall) {
       if (action === 'decline') {
         bitchatAudio.play('call-leave')
@@ -863,17 +876,12 @@ export function App() {
       } else if (action === 'answer-audio') {
         void engine.calls.acceptIncomingCall('audio')
       } else if (action === 'answer') {
-        void engine.calls.acceptIncomingCall(payload.mediaType ?? incomingCall.mediaType)
+        void engine.calls.acceptIncomingCall(payload.mediaType === 'audio' ? 'audio' : incomingCall.mediaType)
       }
       engine.notifications.consumePendingAction()
       return
     }
 
-    const remainingMs = 18_000 - (Date.now() - receivedAt)
-    if (remainingMs <= 0) {
-      engine.notifications.consumePendingAction()
-      return
-    }
     const expiryTimer = window.setTimeout(() => {
       engine.notifications.consumePendingAction()
     }, remainingMs)
@@ -2518,6 +2526,11 @@ export function App() {
     launchQueue.setConsumer((launchParams) => {
       const targetUrl = launchParams?.targetURL
       if (!targetUrl) return
+      const url = new URL(targetUrl, window.location.href)
+      if (url.origin === window.location.origin && /^#notify=/i.test(url.hash)) {
+        window.dispatchEvent(new CustomEvent('agnostr-notification-launch', { detail: url.hash }))
+        return
+      }
       const agoraTarget = parseAgoraShareUrl(targetUrl)
       if (agoraTarget) {
         clearLocationAgoraHash()
@@ -3360,6 +3373,7 @@ export function App() {
                 engine={engine}
                 initialSection={amailState.section}
                 initialComposeTo={amailState.composeTo}
+                notification={amailState.notification}
                 onOpenScanner={handleOpenScanner}
                 onOpenLightbox={setLightboxImage}
                 onPlaySound={playSound}
