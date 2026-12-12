@@ -266,6 +266,7 @@ function makeDefaultHostDevice(
   const lastSeenAt = Math.max(record.lastSeenAt, live?.lastSeenAt ?? 0)
   const online = Boolean(live && nowMs - live.lastSeenAt <= AGGREGATE_PRESENCE_TTL_MS)
   const version = live?.version || record.version
+  const os = live?.os && live.os !== 'unknown' ? live.os : record.os
   const capabilities =
     live && live.capabilities.length > 0 ? live.capabilities : record.capabilities
   return {
@@ -274,7 +275,7 @@ function makeDefaultHostDevice(
     deviceId: live?.deviceId || record.deviceId,
     name: live?.name || record.name,
     ...(record.customLabel ? { customLabel: record.customLabel } : {}),
-    os: live?.os && live.os !== 'unknown' ? live.os : record.os,
+    os,
     arch: live?.arch || record.arch,
     version,
     displays: live && live.displays.length > 0 ? live.displays : record.displays,
@@ -283,7 +284,8 @@ function makeDefaultHostDevice(
     busy: online ? Boolean(live?.busy) : false,
     authorized: true,
     isLocalMachine,
-    updateAvailable: Boolean(version && isNewerHostVersion(version, latestHostVersion)),
+    // Android hosts ship with the app and cannot install desktop binaries.
+    updateAvailable: os !== 'android' && isNewerHostVersion(version, latestHostVersion),
     supportsRemoteUpdate: capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
     supportsGuestInvite: capabilities.includes(AGGREGATE_GUEST_INVITE_CAPABILITY),
     supportsVirtualDisplay: capabilities.includes(AGGREGATE_VIRTUAL_DISPLAY_CAPABILITY),
@@ -384,7 +386,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   const hostUpdateStatesRef = useRef<Record<string, AggregateHostUpdateState>>(hostUpdateStates)
   hostUpdateStatesRef.current = hostUpdateStates
   const updateTimersRef = useRef<Map<string, number>>(new Map())
-  const versionManifestCheckedRef = useRef(false)
+  const [versionCheck, setVersionCheck] = useState(0)
 
   const [nowTick, setNowTick] = useState<number>(() => Date.now())
   const [refreshing, setRefreshing] = useState(false)
@@ -1122,6 +1124,17 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [publishSyncState]
   )
 
+  useEffect(() => {
+    const syncLocalHosts = (event: StorageEvent) => {
+      if (event.key !== AGGREGATE_LOCAL_HOSTS_STORAGE_KEY && event.key !== null) return
+      const next = loadLocalHostPubkeys()
+      localHostPubkeysRef.current = next
+      setLocalHostPubkeys(Array.from(next))
+    }
+    window.addEventListener('storage', syncLocalHosts)
+    return () => window.removeEventListener('storage', syncLocalHosts)
+  }, [])
+
   const setHostIsLocalMachine = useCallback((hostPubkey: string, isLocal: boolean) => {
     if (!isHex64(hostPubkey)) return
     const pk = hostPubkey.trim().toLowerCase()
@@ -1300,7 +1313,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     for (const rec of authorizedRecordsRef.current) {
       const live = livePresenceRef.current[rec.hostPubkey]
       const online = Boolean(live && nowMs - live.lastSeenAt <= AGGREGATE_PRESENCE_TTL_MS)
-      if (!online) continue
+      if (!online || live?.os === 'android') continue
       const version = live?.version || rec.version
       const capabilities =
         live && live.capabilities.length > 0 ? live.capabilities : rec.capabilities
@@ -1379,7 +1392,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [clearHostUpdateState, publishSyncState, setHostIsLocalMachine, teardownRtc]
   )
 
-  const refreshHosts = useCallback(() => {
+  const pingSavedHosts = useCallback(() => {
     const hosts = authorizedRecordsRef.current
     setRefreshing(true)
     setNowTick(Date.now())
@@ -1400,6 +1413,11 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       })
     }
   }, [signAndPublishSignal])
+
+  const refreshHosts = useCallback(() => {
+    pingSavedHosts()
+    setVersionCheck((n) => n + 1)
+  }, [pingSavedHosts])
 
   const startPairing = useCallback(
     (suggestedName?: string, isThisComputer?: boolean): AggregatePairingSession => {
@@ -3659,9 +3677,9 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   useEffect(() => {
     if (!active || !isHex64(myPubkey)) return
     if (authorizedRecordsRef.current.length > 0) {
-      refreshHosts()
+      pingSavedHosts()
     }
-  }, [active, myPubkey, refreshHosts])
+  }, [active, myPubkey, pingSavedHosts])
 
   // Refresh live kind:30078 sync subscription when returning from background or regaining network
   useEffect(() => {
@@ -3686,43 +3704,27 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     }
   }, [myPubkey])
 
-  // Gentle once-per-session fetch of aggregate/version.json to detect newly deployed host versions
+  // Recheck the release on manual refresh so an open tab can offer newly published updates.
   useEffect(() => {
-    if (versionManifestCheckedRef.current || !shouldListenPresence) return
-    let cancelled = false
-    let settled = false
-    versionManifestCheckedRef.current = true
-    const baseUrl =
-      typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
-        ? import.meta.env.BASE_URL
-        : '/'
+    if (!shouldListenPresence) return
+    const controller = new AbortController()
+    const baseUrl = import.meta.env.BASE_URL || '/'
     const manifestUrl = `${baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`}aggregate/version.json`
-    void fetch(manifestUrl, { cache: 'no-cache' })
-      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
+    void fetch(manifestUrl, { cache: 'no-cache', signal: controller.signal })
+      .then((res) => res.ok ? res.json() : null)
       .then((data) => {
-        settled = true
-        if (cancelled || !data || typeof data !== 'object') return
-        const rec = data as Record<string, unknown>
-        if (
-          typeof rec.version === 'string' &&
-          isNewerHostVersion(latestHostVersionRef.current, rec.version)
-        ) {
-          const nextVer = rec.version.trim()
-          latestHostVersionRef.current = nextVer
-          setLatestHostVersion(nextVer)
+        if (controller.signal.aborted || typeof data?.version !== 'string') return
+        const version = data.version.trim()
+        if (isNewerHostVersion(latestHostVersionRef.current, version)) {
+          latestHostVersionRef.current = version
+          setLatestHostVersion(version)
         }
       })
       .catch(() => {
-        settled = true
-        // Offline or manifest unavailable — built-in LATEST_AGGREGATE_HOST_VERSION remains active
+        // Keep the latest known version if the manifest is unavailable.
       })
-    return () => {
-      cancelled = true
-      if (!settled) {
-        versionManifestCheckedRef.current = false
-      }
-    }
-  }, [shouldListenPresence])
+    return () => controller.abort()
+  }, [shouldListenPresence, versionCheck])
 
   // Panic wipe / full reset
   const resetAll = useCallback(() => {
@@ -3856,7 +3858,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
         authorized: false,
         isLocalMachine: localHostPubkeysSet.has(live.hostPubkey),
         updateAvailable: Boolean(
-          live.version && isNewerHostVersion(live.version, latestHostVersion)
+          live.os !== 'android' && isNewerHostVersion(live.version, latestHostVersion)
         ),
         supportsRemoteUpdate: live.capabilities.includes(AGGREGATE_REMOTE_UPDATE_CAPABILITY),
         supportsGuestInvite: live.capabilities.includes(AGGREGATE_GUEST_INVITE_CAPABILITY),

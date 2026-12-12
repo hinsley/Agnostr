@@ -8,7 +8,7 @@ removes those files and any remembered cloud key. If available, **Request
 persistent storage** asks the browser to reduce automatic eviction.
 
 For a computer that stays available while your phone is asleep, install
-[Aggregate Host 0.3.0 or newer](../../aggregate-host/README.md#personal-cloud-and-file-pickup)
+[Aggregate Host 0.3.1 or newer](../../aggregate-host/README.md#personal-cloud-and-file-pickup)
 and pair it in **Apps → Aggregate**. Use **Cloud Storage** in the host tray
 to choose its folder and quota. Remote access requires a running host, a
 shared signaling relay and a WebRTC route. Desktop guests cannot browse

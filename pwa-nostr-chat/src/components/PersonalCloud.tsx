@@ -233,7 +233,7 @@ export default function PersonalCloud({ engine }: { engine: AgnostrEngine }) {
       </details>}
       <details>
         <summary>Connect another computer</summary>
-        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host 0.3.0 or newer</a> on a computer you own, pair it under Apps → Aggregate, then refresh here. Use the same profile and cloud key on your other devices. Keep the host running for remote access. Use Cloud Storage in its tray menu to choose a folder and limit.</small>
+        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host 0.3.1 or newer</a> on a computer you own, pair it under Apps → Aggregate, then refresh here. Use the same profile and cloud key on your other devices. Keep the host running for remote access. Use Cloud Storage in its tray menu to choose a folder and limit.</small>
       </details>
     </section>
 

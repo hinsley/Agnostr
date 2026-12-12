@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools'
 import { CloudHostTransport } from '../src/lib/cloudHostTransport.ts'
-import { buildAggregateSignalTemplate, parseAggregateSignalEvent } from '../src/lib/aggregateProtocol.ts'
+import { buildAggregateSignalTemplate, parseAggregateSignalEvent, LATEST_AGGREGATE_HOST_VERSION } from '../src/lib/aggregateProtocol.ts'
+
+test('bundled update target agrees with the public host manifest and release tag', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../public/aggregate/version.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.version, LATEST_AGGREGATE_HOST_VERSION)
+  assert.equal(manifest.releaseTag, `aggregate-host-v${manifest.version}`)
+})
 
 function key() {
   const secretKey = generateSecretKey()

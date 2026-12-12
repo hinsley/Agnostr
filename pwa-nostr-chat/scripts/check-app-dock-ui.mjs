@@ -70,6 +70,14 @@ try {
       }
       close() { this.readyState = 3 }
     }
+    const os = navigator.platform.startsWith('Win') ? 'windows' : navigator.platform.startsWith('Linux') ? 'linux' : 'macos'
+    localStorage.setItem('agnostr:v1:aggregate_hosts', JSON.stringify([{
+      hostPubkey: 'a'.repeat(64), os, name: 'Saved workstation', version: '0.2.9',
+      addedAt: Date.now(), capabilities: ['remote-update'],
+    }, {
+      hostPubkey: 'b'.repeat(64), os: 'android', name: 'Phone', version: '0.2.9',
+      addedAt: Date.now(), capabilities: ['video'],
+    }]))
     localStorage.setItem('agnostr:v2:device_seed', secret)
     localStorage.setItem('agnostr:v2:settings', JSON.stringify({ bitchatEnabled: false }))
     localStorage.setItem('agnostr:v2:active_geohash', 'u4pr')
@@ -116,7 +124,7 @@ try {
     utility: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-utilities button'), e => e.textContent.trim()),
   }))
   assert.equal(opened.unchanged, true)
-  assert.deepEqual(opened.names, ['Agmail', 'Agwallet', 'Aggregate'])
+  assert.deepEqual(opened.names, ['Agmail', 'Agwallet', 'Aggregate', 'Personal Cloud'])
   assert.equal(opened.focused, 'Close Apps')
   if (mobile) assert.deepEqual(opened.utility.slice(0, 2), ['Search', 'Settings'])
   else assert.deepEqual(opened.utility, [])
@@ -143,6 +151,23 @@ try {
       await wait(phone => Boolean(document.querySelector(phone ? '[data-mtab-id="apps"]' : '.ag-rail-add')), width === 867)
       assert.equal((await run(inspect, width === 867)).some(b => b.label === 'Groups'), width === 867)
     }
+  }
+  await opener()
+  await run(() => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option'))
+    .find(el => el.textContent.includes('Aggregate')).click())
+  await wait(() => !!document.querySelector('.ag-agg-device-card.is-offline'))
+  const setupCount = () => Array.from(document.querySelectorAll('button'))
+    .filter(el => el.textContent.trim() === 'Set Up This Computer').length
+  assert.equal(await run(setupCount), 1)
+  assert.equal(await run(() => document.querySelectorAll('.ag-agg-device-card .ag-agg-update-btn').length), 1)
+  if (!mobile) {
+    await run(() => document.querySelector('.ag-agg-not-local-btn').click())
+    await wait(() => !!document.querySelector('.ag-agg-device-card.is-local'))
+    assert.equal(await run(setupCount), 0)
+    assert.ok(await run(() => !!document.querySelector('.ag-agg-device-card .ag-agg-update-btn')))
+    await run(() => document.querySelector('.ag-agg-not-local-btn').click())
+    await wait(() => !document.querySelector('.ag-agg-device-card.is-local'))
+    assert.equal(await run(setupCount), 1)
   }
   console.log(`PASS ${mobile ? '320px phone' : 'desktop'}: stable order and positions, focus, preserved view, and workspace navigation`)
 } finally {

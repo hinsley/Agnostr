@@ -3631,6 +3631,13 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     })
   }, [aggregate.hosts])
 
+  // Keep setup hidden while a known local host is offline or restarting.
+  const hasLocalHost =
+    sortedHosts.some((host) => host.isLocalMachine) ||
+    aggregate.pendingHosts.some((host) => host.isLocalMachine) ||
+    aggregate.androidHost.enabled
+  const localOs = isMobileViewport ? null : detectClientOs()
+
   const outdatedHosts = useMemo(
     () => sortedHosts.filter((h) => h.updateAvailable),
     [sortedHosts]
@@ -3856,17 +3863,19 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
             <span className="ag-agg-hide-sm">Refresh</span>
           </button>
 
-          <button
-            type="button"
-            className="ag-agg-btn primary"
-            onClick={() => {
-              onPlaySound?.('click')
-              setSetupOpen(true)
-            }}
-          >
-            <Plus size={14} aria-hidden="true" />
-            <span>Set Up This Computer</span>
-          </button>
+          {!hasLocalHost && (
+            <button
+              type="button"
+              className="ag-agg-btn primary"
+              onClick={() => {
+                onPlaySound?.('click')
+                setSetupOpen(true)
+              }}
+            >
+              <Plus size={14} aria-hidden="true" />
+              <span>Set Up This Computer</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -4155,16 +4164,12 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                         ? `${activeUpdatingHosts[0].customLabel || activeUpdatingHosts[0].name}: ${formatUpdatePhaseLabel(activeUpdatingHosts[0].updateState)}`
                         : `Updating ${activeUpdatingHosts.length} computers in the background…`
                       : remoteUpdatableOnlineHosts.length > 0
-                        ? `${aggregate.outdatedHostCount} ${
-                            aggregate.outdatedHostCount === 1 ? 'computer' : 'computers'
-                          } running an older version — update for faster video startup & automatic remote updates.`
+                        ? `${remoteUpdatableOnlineHosts.length} online ${
+                            remoteUpdatableOnlineHosts.length === 1 ? 'computer is' : 'computers are'
+                          } ready. Updating restarts Aggregate Host and interrupts active sessions.`
                         : legacyOutdatedHosts.length > 0
-                          ? `${aggregate.outdatedHostCount} ${
-                              aggregate.outdatedHostCount === 1 ? 'computer' : 'computers'
-                            } running an older version — run a quick 1-time upgrade to enable automatic 1-click remote updates.`
-                          : `${aggregate.outdatedHostCount} offline ${
-                              aggregate.outdatedHostCount === 1 ? 'computer' : 'computers'
-                            } will update automatically once back online.`}
+                          ? 'Older hosts need a one-time manual upgrade to enable remote updates.'
+                          : 'Wake an offline computer and refresh to update it remotely.'}
                   </span>
                 </div>
               </div>
@@ -4188,7 +4193,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                         ? 'Update All'
                         : remoteUpdatableOnlineHosts.length === 1
                           ? 'Update'
-                          : `Update to v${aggregate.latestHostVersion}`}
+                          : 'Manual Command'}
                   </span>
                 </button>
                 {remoteUpdatableOnlineHosts.length > 0 && legacyOutdatedHosts.length > 0 && (
@@ -4286,17 +4291,19 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
               </div>
 
               <div className="ag-agg-empty-actions">
-                <button
-                  type="button"
-                  className="ag-agg-btn primary lg"
-                  onClick={() => {
-                    onPlaySound?.('click')
-                    setSetupOpen(true)
-                  }}
-                >
-                  <Plus size={15} aria-hidden="true" />
-                  <span>Set Up This Computer</span>
-                </button>
+                {!hasLocalHost && (
+                  <button
+                    type="button"
+                    className="ag-agg-btn primary lg"
+                    onClick={() => {
+                      onPlaySound?.('click')
+                      setSetupOpen(true)
+                    }}
+                  >
+                    <Plus size={15} aria-hidden="true" />
+                    <span>Set Up This Computer</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="ag-agg-btn lg"
@@ -4706,16 +4713,18 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                             </button>
                           )}
 
-                          {host.isLocalMachine && (
+                          {(host.isLocalMachine || (!hasLocalHost && host.os === localOs)) && (
                             <button
                               type="button"
                               className="ag-agg-not-local-btn"
                               onClick={() => {
                                 onPlaySound?.('click')
-                                aggregate.setHostIsLocalMachine(host.hostPubkey, false)
+                                aggregate.setHostIsLocalMachine(host.hostPubkey, !host.isLocalMachine)
                               }}
                             >
-                              {isAndroidCard ? 'Not this device?' : 'Not this computer?'}
+                              {host.isLocalMachine
+                                ? isAndroidCard ? 'Not this device?' : 'Not this computer?'
+                                : 'Mark as this computer'}
                             </button>
                           )}
                         </div>
@@ -4870,8 +4879,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                 </section>
 
                 <p className="ag-agg-upgrade-note">
-                  Once upgraded to <strong>v{aggregate.latestHostVersion}</strong>, all future
-                  Aggregate Host updates auto-install remotely with 1 click right from this tab.
+                  After the upgrade, you can start future updates here when this computer is online.
                 </p>
               </div>
             </div>
