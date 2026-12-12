@@ -7,7 +7,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
 } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -294,9 +293,8 @@ export function App() {
     }
   }, [bootHydratingDm, engine, initialPendingAgora, initialRoute, initialValidDmPeer])
 
-  const lastDmPeerPubkeyRef = useRef<string | null>(
-    readLastDmPeer(engine.identity.masterPubkey)
-  )
+  const [initialDmPeer] = useState(() => readLastDmPeer(engine.identity.masterPubkey))
+  const lastDmPeerPubkeyRef = useRef(initialDmPeer)
   const lastBitchatChannelRef = useRef<string>(engine.activeGeohash)
   const [agoraInitialCompose, setAgoraInitialCompose] = useState(false)
   const [selectedServerId, setSelectedServerId] = useState<string | null>(
@@ -404,7 +402,6 @@ export function App() {
   const [composerFocusToken, setComposerFocusToken] = useState(0)
   const [panicFlash, setPanicFlash] = useState(false)
 
-  // Subtle startup safety-filter loading/ready floating popup state
   const cfStatus = engine.contentFilter.modelStatus
   const cfProgress = engine.contentFilter.downloadProgress
   const cfRuntime = engine.contentFilter.runtimeDevice
@@ -1868,8 +1865,6 @@ export function App() {
 
   const {
     bindRef: shellBodyRef,
-    leftProgress,
-    rightProgress,
     isSwipingLeft,
     isSwipingRight,
   } = useMobileSwipeDrawers({
@@ -3306,12 +3301,6 @@ export function App() {
       <div
         ref={shellBodyRef}
         className={`ag-shell-body ${isSwipingLeft ? 'is-swiping-left' : ''} ${isSwipingRight ? 'is-swiping-right' : ''}`}
-        style={
-          {
-            '--ag-left-drawer-p': String(leftProgress),
-            '--ag-right-drawer-p': String(rightProgress),
-          } as CSSProperties
-        }
       >
         {/* Far-Left Desktop Agnostr Suite & Groups Rail (68px, always visible >= 868px) */}
         {!isMobileViewport && (
@@ -3852,6 +3841,7 @@ export function App() {
                     <div ref={setGameChatDock} className="ag-game-chat-slot" />
 
                     <MessageStream
+                      isMobileViewport={isMobileViewport}
                       engine={engine}
                       searchQuery={searchOpen ? searchQuery : ''}
                       activeSearchMessageId={activeSearchMessageId}

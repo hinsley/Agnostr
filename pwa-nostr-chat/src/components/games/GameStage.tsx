@@ -1,3 +1,4 @@
+import '../../styles/games.css'
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {

@@ -53,6 +53,15 @@ try {
   }
   await cdp('Page.enable')
   const setup = secret => {
+    window.draws = 0
+    const clear = WebGL2RenderingContext.prototype.clear
+    WebGL2RenderingContext.prototype.clear = function (...args) {
+      if (this.canvas.closest('.ag-globe-canvas-wrap')) {
+        window.draws++
+        window.lastDraw = performance.now()
+      }
+      return clear.apply(this, args)
+    }
     window.capturedSubFilters = []
     window.WebSocket = class extends EventTarget {
       static CONNECTING = 0
@@ -77,7 +86,7 @@ try {
   }
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setup})(${JSON.stringify(Buffer.from(generateSecretKey()).toString('hex'))})` })
   if (mobile) {
-    await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true })
     await cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
   }
   const navigated = async (key, body) => {
@@ -102,6 +111,19 @@ try {
   base.hash = '9q'
   await cdp('Page.navigate', { url: base.href })
   await navigated('9q', 'earth')
+  const waitForRest = () => wait(() => window.draws > 0 && performance.now() - window.lastDraw > 500)
+  await waitForRest()
+  const draws = await run(() => {
+    const canvas = document.querySelector('.ag-globe-canvas-wrap canvas')
+    const rect = canvas.getBoundingClientRect()
+    canvas.dispatchEvent(new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, clientX: rect.left + rect.width/2, clientY: rect.top + rect.height/2, deltaY: -100,
+    }))
+    return { count: window.draws, width: canvas.width, cssWidth: rect.width }
+  })
+  if (mobile) assert.ok(draws.width <= Math.ceil(draws.cssWidth * 1.5))
+  await wait(before => window.draws > before, draws.count)
+  await waitForRest()
   await run(() => { location.hash = '#Mars%3As000' })
   await navigated('mars:s000', 'mars')
   await run(() => { location.hash = '#9q' })

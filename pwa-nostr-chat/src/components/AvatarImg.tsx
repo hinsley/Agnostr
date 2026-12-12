@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { identiconDataUrl } from '../utils/identicon.ts'
 import { useOptionalContentFilter } from './ContentFilterContext.tsx'
 
@@ -15,6 +15,9 @@ export interface AvatarImgProps {
 
 const MAX_AUTO_RETRIES = 2
 const TIMED_RETRY_DELAY_MS = 4000
+
+const avatarVisibility = new WeakMap<Element, (visible: boolean) => void>()
+let avatarObserver: IntersectionObserver | undefined
 
 function sanitizeHttpsPictureUrl(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null
@@ -80,9 +83,31 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
       ? ctx.contentFilter.getSafeImageObjectUrl(cacheKey)
       : null
 
-  // Screen untrusted (or all under 'all' scope) profile pictures strictly in-memory before display
+  const imageRef = useRef<HTMLImageElement>(null)
+  const [inView, setInView] = useState(false)
+  const observe = needsScreening && loading !== 'eager' && typeof IntersectionObserver !== 'undefined'
+  const useScreenedSafeBlob = Boolean(
+    needsScreening && !isBlocked && verdict?.status === 'safe' && verdict.safe &&
+      !verdict.flagged && safeObjUrl && failedSafeBlobUrl !== safeObjUrl
+  )
+
+  // Wait until the avatar is near the viewport before fetching it for screening.
   useEffect(() => {
-    if (!ctx || !needsScreening || !validPictureUrl || !cacheKey) return
+    const image = imageRef.current
+    if (!observe || !image) return
+    avatarObserver ??= new IntersectionObserver(entries => {
+      for (const entry of entries) avatarVisibility.get(entry.target)?.(entry.isIntersecting)
+    }, { rootMargin: '200px' })
+    avatarVisibility.set(image, setInView)
+    avatarObserver.observe(image)
+    return () => {
+      avatarObserver?.unobserve(image)
+      avatarVisibility.delete(image)
+    }
+  }, [observe, useScreenedSafeBlob, safeObjUrl])
+
+  useEffect(() => {
+    if (!ctx || !needsScreening || !validPictureUrl || !cacheKey || (observe && !inView)) return
     const currentVerdict =
       ctx.contentFilter.verdicts[cacheKey] ?? ctx.contentFilter.getVerdict(cacheKey)
     const currentSafeUrl = ctx.contentFilter.getSafeImageObjectUrl(cacheKey)
@@ -98,7 +123,7 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
       normalizedPk || 'anon',
       { pinSafeUrl: false }
     )
-  }, [ctx, needsScreening, validPictureUrl, cacheKey, normalizedPk, verdict?.status, safeObjUrl])
+  }, [ctx, needsScreening, validPictureUrl, cacheKey, normalizedPk, verdict?.status, safeObjUrl, observe, inView])
 
   const stateMatchesUrl = Boolean(validPictureUrl && retryState.url === validPictureUrl)
   const isFailed = stateMatchesUrl ? retryState.failed : false
@@ -151,15 +176,6 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
     }
   }, [validPictureUrl, isFailed, needsScreening, isBlocked, attempt, timedRetryUsed, onlineRetryUsed])
 
-  const useScreenedSafeBlob = Boolean(
-    needsScreening &&
-      !isBlocked &&
-      verdict?.status === 'safe' &&
-      verdict.safe &&
-      !verdict.flagged &&
-      safeObjUrl &&
-      failedSafeBlobUrl !== safeObjUrl
-  )
   const useDirectRemote = Boolean(!needsScreening && !isBlocked && validPictureUrl && !isFailed)
 
   const src = useScreenedSafeBlob && safeObjUrl
@@ -177,6 +193,7 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
   return (
     <img
       key={imgKey}
+      ref={imageRef}
       src={src}
       alt={alt ?? ''}
       width={width}

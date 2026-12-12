@@ -452,25 +452,22 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
     [getOwnerPubkey]
   )
 
-  const [initialDmHydration] = useState<{
-    threads: DmThread[]
-    foldedControlIds: string[]
-  }>(() => {
-    const owner = identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase()
+  const [initialOwner] = useState(getOwnerPubkey)
+  const lastOwnerPubkeyRef = useRef(initialOwner)
+  const seenInlineReactionIdsRef = useRef(new Set<string>())
+  const [threads, setThreads] = useState<DmThread[]>(() => {
+    const owner = initialOwner
     const ownSet = new Set<string>(ownPubkeys ?? [])
     ownSet.add(owner)
     const scrubbed = scrubThreadsInlineReactions(loadDmThreads(owner), ownSet)
     if (scrubbed.changed && !isProfileVaultSwapPending()) {
       saveDmThreads(scrubbed.threads, owner)
     }
-    return { threads: scrubbed.threads, foldedControlIds: scrubbed.foldedControlIds }
+    seenInlineReactionIdsRef.current = new Set(scrubbed.foldedControlIds)
+    return scrubbed.threads
   })
-  const [threads, setThreads] = useState<DmThread[]>(initialDmHydration.threads)
   const [dmClearedAt, setDmClearedAt] = useState<Record<string, number>>(() => loadDmClearedAt())
   const [dmReadAt, setDmReadAt] = useState<Record<string, number>>(() => loadDmReadAt())
-  const lastOwnerPubkeyRef = useRef<string>(
-    identityManager.getMasterKeyMaterial().pubkey.trim().toLowerCase()
-  )
   const dmClearedAtRef = useRef<Record<string, number>>(dmClearedAt)
   const dmReadAtRef = useRef<Record<string, number>>(dmReadAt)
   const threadsRef = useRef<DmThread[]>(threads)
@@ -490,7 +487,6 @@ export function useDirectMessages(opts: UseDirectMessagesOptions) {
   // Existing parents update directly, without a separate render/effect round trip.
   const reactionActionTsRef = useRef(new Map<string, DmReactionActionRecord>())
   const pendingReactions = useRef(new Map<string, IncomingDmReactionUpdate>())
-  const seenInlineReactionIdsRef = useRef(new Set<string>(initialDmHydration.foldedControlIds))
   const pendingInlineReactionsRef = useRef(new Map<string, PendingDmInlineReaction[]>())
 
   const rememberSeenInlineReactionId = useCallback((rawId: string): boolean => {

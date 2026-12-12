@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 
 const MOBILE_MAX_WIDTH = 867
@@ -26,11 +26,6 @@ const EXCLUDED_SWIPE_SELECTOR = [
 type DrawerSide = 'left' | 'right'
 type GestureLock = 'pending' | 'horizontal' | 'vertical'
 type DragMode = 'opening' | 'closing'
-
-interface ActiveDragVisual {
-  drawer: DrawerSide
-  progress: number
-}
 
 interface TouchSession {
   touchId: number
@@ -60,8 +55,6 @@ export interface UseMobileSwipeDrawersOptions {
 
 export interface MobileSwipeDrawersState {
   bindRef: RefObject<HTMLDivElement | null>
-  leftProgress: number
-  rightProgress: number
   isSwipingLeft: boolean
   isSwipingRight: boolean
 }
@@ -118,7 +111,23 @@ export function useMobileSwipeDrawers(
   const bindRef = useRef<HTMLDivElement | null>(null)
   const optionsRef = useRef(options)
   const sessionRef = useRef<TouchSession | null>(null)
-  const [drag, setDrag] = useState<ActiveDragVisual | null>(null)
+  const [drag, setDrag] = useState<DrawerSide | null>(null)
+  const isSwipingLeft = !options.disabled && !options.leftDisabled && drag === 'left'
+  const isSwipingRight = !options.disabled && drag === 'right'
+  const frameRef = useRef<number | null>(null)
+  const activeDrawerRef = useRef<DrawerSide | null>(null)
+
+  // React controls which drawer is active. Finger motion only changes its CSS position.
+  useLayoutEffect(() => {
+    const container = bindRef.current
+    if (!container) return
+    activeDrawerRef.current = isSwipingLeft ? 'left' : isSwipingRight ? 'right' : null
+    const progress = sessionRef.current?.progress ?? 0
+    const left = isSwipingLeft ? progress : Number(options.leftOpen && !options.leftDisabled)
+    const right = isSwipingRight ? progress : Number(options.rightOpen)
+    container.style.setProperty('--ag-left-drawer-p', String(left))
+    container.style.setProperty('--ag-right-drawer-p', String(right))
+  }, [isSwipingLeft, isSwipingRight, options.leftOpen, options.leftDisabled, options.rightOpen])
 
   useEffect(() => {
     optionsRef.current = options
@@ -248,6 +257,7 @@ export function useMobileSwipeDrawers(
             Math.min(session.viewportWidth * 0.86, session.activeDrawer === 'left' ? 336 : 320)
           )
           session.lock = 'horizontal'
+          setDrag(session.activeDrawer)
           const active = document.activeElement
           if (active instanceof HTMLElement && active !== document.body) {
             active.blur()
@@ -288,7 +298,14 @@ export function useMobileSwipeDrawers(
       session.lastTime = now
       session.progress = progress
 
-      setDrag({ drawer: session.activeDrawer, progress })
+      if (frameRef.current === null) {
+        frameRef.current = window.requestAnimationFrame(() => {
+          frameRef.current = null
+          const current = sessionRef.current
+          if (!current?.activeDrawer || activeDrawerRef.current !== current.activeDrawer) return
+          container.style.setProperty(`--ag-${current.activeDrawer}-drawer-p`, String(current.progress))
+        })
+      }
     }
 
     const handleTouchEnd = (e: TouchEvent) => {
@@ -344,6 +361,8 @@ export function useMobileSwipeDrawers(
     container.addEventListener('touchcancel', handleTouchCancel, { passive: true })
 
     return () => {
+      if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current)
+      frameRef.current = null
       container.removeEventListener('touchstart', handleTouchStart)
       container.removeEventListener('touchmove', handleTouchMove)
       container.removeEventListener('touchend', handleTouchEnd)
@@ -351,24 +370,7 @@ export function useMobileSwipeDrawers(
     }
   }, [])
 
-  const isSwipingLeft = !options.disabled && !options.leftDisabled && drag?.drawer === 'left'
-  const isSwipingRight = !options.disabled && drag?.drawer === 'right'
-  const leftProgress = options.leftDisabled
-    ? 0
-    : isSwipingLeft
-      ? drag.progress
-      : options.leftOpen
-        ? 1
-        : 0
-  const rightProgress = isSwipingRight ? drag.progress : options.rightOpen ? 1 : 0
-
-  return {
-    bindRef,
-    leftProgress,
-    rightProgress,
-    isSwipingLeft,
-    isSwipingRight,
-  }
+  return { bindRef, isSwipingLeft, isSwipingRight }
 }
 
 export default useMobileSwipeDrawers

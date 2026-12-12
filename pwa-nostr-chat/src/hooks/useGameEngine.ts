@@ -5030,7 +5030,13 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
   /* ------------------------------------------------------------------------
      Periodic Host Announcements (6s), Stale Room Sweep (22s TTL), & 1s Phase Timers
      ------------------------------------------------------------------------ */
+  const hostCandidates = Object.values(activeGamesByScope)
+  const hasHostedParty = hostCandidates.some(s => (s.kind === 'mafia' || s.kind === 'quickdraw') && s.isHost)
+  const hasHost = hasHostedParty || hostCandidates.some(s => s.kind === 'poker' && s.isHost && s.status === 'active')
+  const hasRooms = Object.keys(roomPokerTables).length > 0 || Object.keys(roomGames).length > 0
+
   useEffect(() => {
+    if (!hasHost) return
     const announceTimer = window.setInterval(() => {
       const sessions = Object.values(activeGamesRef.current)
       for (const s of sessions) {
@@ -5064,6 +5070,12 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       }
     }, POKER_ANNOUNCE_INTERVAL_MS)
 
+    return () => window.clearInterval(announceTimer)
+  }, [hasHost, broadcastHostMafiaUpdate, broadcastHostPokerUpdate, broadcastHostQuickdrawUpdate,
+    publishRoomSignal, upsertRoomGame])
+
+  useEffect(() => {
+    if (!hasRooms) return
     const sweepTimer = window.setInterval(() => {
       const now = Date.now()
       setRoomPokerTables((prev) => {
@@ -5108,6 +5120,11 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       })
     }, ROOM_POKER_SWEEP_MS)
 
+    return () => window.clearInterval(sweepTimer)
+  }, [hasRooms])
+
+  useEffect(() => {
+    if (!hasHostedParty) return
     const phaseTickTimer = window.setInterval(() => {
       const sessions = Object.values(activeGamesRef.current)
       const now = Date.now()
@@ -5210,21 +5227,15 @@ export function useGameEngine(params: UseGameEngineParams): UseGameEngineResult 
       }
     }, PARTY_TIMER_TICK_MS)
 
-    return () => {
-      window.clearInterval(announceTimer)
-      window.clearInterval(sweepTimer)
-      window.clearInterval(phaseTickTimer)
-    }
+    return () => window.clearInterval(phaseTickTimer)
   }, [
+    hasHostedParty,
     broadcastHostMafiaUpdate,
-    broadcastHostPokerUpdate,
     broadcastHostQuickdrawUpdate,
     dispatchMafiaInspectionToPeer,
     dispatchMafiaSecretsToPeers,
     dispatchQuickdrawDrawerSecretToPeer,
-    publishRoomSignal,
     updateGameSession,
-    upsertRoomGame,
   ])
 
   /* ------------------------------------------------------------------------

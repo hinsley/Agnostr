@@ -150,13 +150,15 @@ export function useMobileViewport(): void {
         : Math.max(120, vvHeight, layoutH, rootClientH)
       const resolvedVvt = keyboardOpen ? vvOffsetTop : 0
 
+      // Read the scroll position before changing the layout during a keyboard animation.
+      resetStuckWindowScroll()
       root.style.setProperty('--ag-vvh', `${resolvedVvh}px`)
       root.style.setProperty('--ag-vvt', `${resolvedVvt}px`)
-      root.style.setProperty('--ag-mobile-tabbar-h', keyboardOpen ? '0px' : '56px')
-      root.dataset.keyboardOpen = keyboardOpen ? 'true' : 'false'
-      root.dataset.standalone = standalone ? 'true' : 'false'
-
-      resetStuckWindowScroll()
+      if (root.dataset.keyboardOpen !== String(keyboardOpen)) {
+        root.style.setProperty('--ag-mobile-tabbar-h', keyboardOpen ? '0px' : '56px')
+        root.dataset.keyboardOpen = String(keyboardOpen)
+      }
+      if (root.dataset.standalone !== String(standalone)) root.dataset.standalone = String(standalone)
     }
 
     const scheduleSync = () => {
@@ -172,21 +174,21 @@ export function useMobileViewport(): void {
       baselineByOrientation.portrait = 0
       baselineByOrientation.landscape = 0
       scheduleSync()
-      scheduleTimer(sync, 120)
-      scheduleTimer(sync, 320)
+      scheduleTimer(scheduleSync, 120)
+      scheduleTimer(scheduleSync, 320)
     }
 
     const handleFocusIn = () => {
       scheduleSync()
-      scheduleTimer(sync, 60)
-      scheduleTimer(sync, 220)
+      scheduleTimer(scheduleSync, 60)
+      scheduleTimer(scheduleSync, 220)
     }
 
     const handleFocusOut = () => {
       scheduleSync()
-      scheduleTimer(sync, 60)
-      scheduleTimer(sync, 220)
-      scheduleTimer(sync, 420)
+      scheduleTimer(scheduleSync, 60)
+      scheduleTimer(scheduleSync, 220)
+      scheduleTimer(scheduleSync, 420)
     }
 
     const handleWindowScroll = () => {

@@ -39,7 +39,10 @@ export class SolarSurfaceTiles {
     uSurfaceTilesReady: { value: false },
   }
 
-  constructor(baseWidth: number) {
+  private readonly requestFrame: () => void
+
+  constructor(baseWidth: number, requestFrame: () => void) {
+    this.requestFrame = requestFrame
     this.baseWidth = baseWidth
     this.capacity = baseWidth === 512 ? 8 : 16
     this.concurrent = baseWidth === 512 ? 2 : 4
@@ -52,10 +55,10 @@ export class SolarSurfaceTiles {
     this.body = body
   }
 
-  update(now: number, lat: number, lon: number, altitude: number, fov: number, aspect: number, height: number) {
+  update(now: number, lat: number, lon: number, altitude: number, fov: number, aspect: number, height: number, forceCheck: boolean) {
     if (!this.body || !this.baseWidth || height < 1) return
     this.clock = now
-    if (now - this.lastCheck >= 160) {
+    if (forceCheck || now - this.lastCheck >= 160) {
       this.lastCheck = now
       const manifest = levels as Record<string, { level: number; revision: string }>
       const maxLevel = manifest[this.body]?.level ?? -1
@@ -141,6 +144,7 @@ export class SolarSurfaceTiles {
       this.slots.set(key, { tile, index, used: this.clock })
       this.failed.delete(key)
       this.dirty = true
+      this.requestFrame()
     } catch {
       if (!request.signal.aborted) this.failed.set(key, this.clock + retryMs)
     } finally {

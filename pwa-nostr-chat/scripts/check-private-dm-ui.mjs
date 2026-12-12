@@ -53,12 +53,16 @@ try {
       send(raw){const [cmd,id,...args]=JSON.parse(raw)
         if(cmd==='EVENT'){
           window.testEvents[id.id]=id
-          if(window.holdTestAcks)window.testAcks.push({socket:this,id:id.id})
+          if(window.holdTestAcks && id.kind===1059 && id.tags[0]?.[1]===pk)window.testAcks.push({socket:this,id:id.id})
           else setTimeout(()=>this.frame(['OK',id.id,true,'']),5)
         }
         if(cmd==='REQ'){this.reqs[id]=args;setTimeout(()=>this.frame(['EOSE',id]),5)}
         if(cmd==='CLOSE')delete this.reqs[id]}
       close(){this.readyState=3}
+    }
+    window.storedMessages = () => {
+      const saved = JSON.parse(localStorage.getItem('agnostr:v2:dm_threads') || '[]')
+      return (saved.threads ?? saved).flatMap(t=>t.messages)
     }
     if(sessionStorage.getItem('seeded'))return
     sessionStorage.setItem('seeded','1')
@@ -82,19 +86,20 @@ try {
   await run(()=>{const t=document.querySelector('.ag-composer-bar textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t,'Reply from fixture');t.dispatchEvent(new Event('input',{bubbles:true}))})
   await run(()=>document.querySelector('[aria-label="Send message"]').click())
   await wait(()=>[...document.querySelectorAll('article')].some(a=>a.textContent.includes('Reply from fixture')&&a.querySelector('.ag-reply-quote-text')?.textContent==='Selected test DM'))
+  await wait(()=>window.storedMessages()
+    .some(m=>m.content==='Reply from fixture'&&m.deliveryStatus==='sent'))
   const chooseReaction = async index => {
     await run(()=>document.querySelector('#msg-fixture1').click())
     await wait(()=>getComputedStyle(document.querySelector('#msg-fixture1 .ag-msg-actions')).pointerEvents!=='none')
     await run(()=>document.querySelector('#msg-fixture1 [aria-label="Add reaction"]').click())
     return run(i=>{
-      const button=document.querySelectorAll('#msg-fixture1 .ag-emoji-opt:not(.ag-emoji-expand-btn)')[i]
+      const button=document.querySelectorAll('.ag-emoji-popover .ag-emoji-opt:not(.ag-emoji-expand-btn)')[i]
       const emoji=button.textContent.trim()
       button.click()
       return emoji
     },index)
   }
-  const rememberedReaction = emoji => run(e=>JSON.parse(localStorage.getItem('agnostr:v2:dm_threads')||'[]')
-    .flatMap(t=>t.messages).find(m=>m.id==='fixture1')?.reactions?.some(r=>r.emoji===e&&r.reactedByMe)??false,emoji)
+  const rememberedReaction = emoji => run(e=>window.storedMessages().find(m=>m.id==='fixture1')?.reactions?.some(r=>r.emoji===e&&r.reactedByMe)??false,emoji)
   const releaseAcks = ok => run(accept=>{
     window.holdTestAcks=false
     for(const {socket,id} of window.testAcks.splice(0))socket.frame(['OK',id,accept,accept?'':'synthetic rejection'])
@@ -109,7 +114,7 @@ try {
   await run(()=>{window.holdTestAcks=true;[...document.querySelectorAll('article')].find(a=>a.textContent.includes('Retry this private message')).querySelector('.ag-msg-retry').click()})
   assert.equal(await wait(()=>window.testAcks.at(0)?.id),lostWrapId)
   await releaseAcks(true)
-  await wait(()=>JSON.parse(localStorage.getItem('agnostr:v2:dm_threads')||'[]').flatMap(t=>t.messages).some(m=>m.content==='Retry this private message'&&m.deliveryStatus==='sent'))
+  await wait(()=>window.storedMessages().some(m=>m.content==='Retry this private message'&&m.deliveryStatus==='sent'))
   assert.equal(await run(()=>[...document.querySelectorAll('article')].filter(a=>a.textContent.includes('Retry this private message')).length),1)
   await run(()=>{window.holdTestAcks=true})
   const ownEmoji=await chooseReaction(0)
@@ -117,7 +122,7 @@ try {
   await wait(()=>window.testAcks.length)
   assert.equal(await rememberedReaction(ownEmoji),false,'pending reactions must not be persisted')
   await releaseAcks(true)
-  await wait(e=>JSON.parse(localStorage.getItem('agnostr:v2:dm_threads')||'[]').flatMap(t=>t.messages)
+  await wait(e=>window.storedMessages()
     .find(m=>m.id==='fixture1')?.reactions?.some(r=>r.emoji===e&&r.reactedByMe),ownEmoji)
   const events=await run(()=>Object.values(window.testEvents))
   assert.ok(!events.some(ev=>ev.kind===7||ev.kind===14),'found public plaintext action')

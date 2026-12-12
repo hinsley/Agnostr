@@ -197,6 +197,7 @@ try {
   }
   // Full App entry point: wholly local mock relay and synthetic signed room Poker events.
   const mockRelay = () => {
+    localStorage.setItem('agnostr:v2:settings', JSON.stringify({bitchatEnabled:true}))
     const requests = []
     window.fixtureEvents = []
     window.fixtureGameEventsSigned = []

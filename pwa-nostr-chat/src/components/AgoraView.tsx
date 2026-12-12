@@ -3481,8 +3481,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
 
   const {
     bindRef: agoraStageRef,
-    leftProgress: leftDrawerProgress,
-    rightProgress: rightDrawerProgress,
     isSwipingLeft: isSwipingLeftDrawer,
     isSwipingRight: isSwipingRightDrawer,
   } = useMobileSwipeDrawers({
@@ -4784,7 +4782,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       })()
     : null
 
-  const drawerScrimProgress = Math.max(leftDrawerProgress, rightDrawerProgress)
   const isSwipingAnyDrawer = isSwipingLeftDrawer || isSwipingRightDrawer
 
   return (
@@ -4796,13 +4793,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       <div
         ref={agoraStageRef}
         className="ag-agora-shell"
-        style={
-          {
-            '--ag-agora-left-p': String(leftDrawerProgress),
-            '--ag-agora-right-p': String(rightDrawerProgress),
-            '--ag-agora-scrim-p': String(drawerScrimProgress),
-          } as React.CSSProperties
-        }
       >
         {/* Interactive Dimmed Scrim for Mobile Left/Right Slide-Over Drawers */}
         <div

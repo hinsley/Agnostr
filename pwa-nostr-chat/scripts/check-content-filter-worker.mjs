@@ -15,13 +15,13 @@ function fakeWorker() {
   }
 }
 
-function fixture(timeout) {
+function fixture(timeout, releaseDelayMs) {
   const workers = [], crashes = [], status = []
   const client = new ContentFilterWorkerClient(
     () => { const w = fakeWorker(); workers.push(w); return w },
     (msg) => status.push(msg),
     (msg) => crashes.push(msg),
-    timeout,
+    timeout, releaseDelayMs,
   )
   return { client, workers, crashes, status }
 }
@@ -91,6 +91,35 @@ test('an ordinary inference error rejects only its own request', async () => {
   await bad
   assert.deepEqual(await good, result('good'))
   assert.equal(workers.length, 1)
+  assert.deepEqual(crashes, [])
+  client.reset()
+})
+
+test('hidden tabs release idle models after the last scan and can scan again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, workers, status, crashes } = fixture(1000, 60)
+  const scan = requestId => client.request({
+    type: 'screen', requestId, blob: new Blob(), rules: { filterIllegal: true, filterNsfw: true },
+  })
+  assert.equal(workers.length, 0)
+  const pending = scan('first')
+  client.setHidden(true)
+  t.mock.timers.tick(100)
+  assert.equal(workers[0].terminated, false)
+  workers[0].emit(result('first'))
+  assert.deepEqual(await pending, result('first'))
+  t.mock.timers.tick(50)
+  client.setHidden(false)
+  t.mock.timers.tick(100)
+  assert.equal(client.running, true)
+  client.setHidden(true)
+  t.mock.timers.tick(60)
+  assert.equal(workers[0].terminated, true)
+  assert.equal(status.at(-1).status, 'idle')
+  client.setHidden(false)
+  const next = scan('next')
+  workers[1].emit(result('next'))
+  assert.deepEqual(await next, result('next'))
   assert.deepEqual(crashes, [])
   client.reset()
 })

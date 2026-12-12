@@ -629,9 +629,6 @@ export function useAgnostrEngine(): AgnostrEngine {
   )
   const [profileSwitching, setProfileSwitching] = useState(false)
   const profileSwitchingRef = useRef(false)
-  const lastSyncedMasterPubkeyRef = useRef<string>(
-    identityManager.getMasterKeyMaterial().pubkey.toLowerCase()
-  )
 
   const presenceTrackerRef = useRef<PresenceTracker | null>(null)
   if (!presenceTrackerRef.current) {
@@ -737,6 +734,8 @@ export function useAgnostrEngine(): AgnostrEngine {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [identityManager, activeGeohash, identityVersion]
   )
+
+  const lastSyncedMasterPubkeyRef = useRef(identity.masterPubkey.toLowerCase())
 
   const ownPubkeys = useMemo(() => {
     const set = new Set<string>()

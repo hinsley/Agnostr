@@ -1,4 +1,5 @@
 // Run against a local production preview: node scripts/check-bitchat-history-ui.mjs http://127.0.0.1:4173/
+// Add --perf to measure 60 scroll frames under 4x CPU throttling instead of running the history checks.
 // Disposable browser profile and local mock relay only.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -10,9 +11,10 @@ import { generateSecretKey, getPublicKey, finalizeEvent } from 'nostr-tools'
 const base = new URL(process.argv[2] || 'http://127.0.0.1:4173/')
 assert.equal(base.hostname, '127.0.0.1')
 const tmp = mkdtempSync(join(tmpdir(),'agnostr-history-test-'))
+const perf = process.argv.includes('--perf')
 const port = Number(process.env.CDP_PORT || 9495)
 const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
-  '--headless','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking',
+  '--headless',...(perf ? [] : ['--disable-gpu']),'--no-first-run','--no-default-browser-check','--disable-background-networking',
   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--no-proxy-server','--window-size=1200,960',
   '--remote-debugging-port='+port,'--user-data-dir='+tmp,'about:blank'],{stdio:'ignore'})
 const sleep = ms => new Promise(r=>setTimeout(r,ms))
@@ -46,6 +48,13 @@ try {
   const localSecret = generateSecretKey()
   const setup = ({pk,seedCount,geohash,localSecret}) => {
     if(location.protocol !== 'http:') return
+    window.workerUrls = []
+    window.Worker = class extends Worker {
+      constructor(url, options) {
+        super(url, options)
+        window.workerUrls.push(String(url))
+      }
+    }
     window.testEvents = {}; window.testSockets = []; window.delayedChatAcks = []
     window.WebSocket = class extends EventTarget {
       static OPEN=1; static CONNECTING=0; static CLOSED=3
@@ -78,6 +87,7 @@ try {
     if(sessionStorage.getItem('seeded'))return
     sessionStorage.setItem('seeded','1')
     const messages = Array.from({length:seedCount}, (_, i) => window.fixtureMessage(2501 - seedCount + i))
+    localStorage.setItem('agnostr:v2:settings', JSON.stringify({bitchatEnabled:true}))
     localStorage.setItem('agnostr:v2:device_seed',localSecret)
     localStorage.setItem('agnostr:v2:active_geohash',geohash)
     localStorage.setItem('agnostr:v2:msgs:'+geohash,JSON.stringify(messages))
@@ -86,8 +96,12 @@ try {
   await cdp('Network.enable')
   await cdp('Network.setBlockedURLs',{urls:['*://fonts.*/*']})
   await cdp('Page.addScriptToEvaluateOnNewDocument',{source:'('+setup+')('+JSON.stringify({pk:peer.pubkey,seedCount,geohash,localSecret:Buffer.from(localSecret).toString('hex')})+')'})
-  const setMobileHeight = height => cdp('Emulation.setDeviceMetricsOverride',{width:390,height,deviceScaleFactor:1,mobile:true})
+  const setMobileHeight = height => cdp('Emulation.setDeviceMetricsOverride',{width:390,height,deviceScaleFactor:perf ? 3 : 1,mobile:true})
   await cdp('Emulation.setUserAgentOverride',{userAgent:'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36'})
+  if (perf) {
+    await cdp('Performance.enable')
+    await cdp('Emulation.setCPUThrottlingRate',{rate:4})
+  }
   await setMobileHeight(844)
   await cdp('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1})
   base.hash=geohash
@@ -215,9 +229,60 @@ try {
     }
     console.log('Bitchat: own send returned to live and appeared before ACK with no relay echo; sibling activity preserved reading position.')
   }
-  if(process.argv.includes('--send-only')) {
+  async function checkMobileDrawers() {
+    assert.equal(await run(()=>window.workerUrls.some(url=>url.includes('contentFilter.worker'))),false)
+    assert.equal(await run(()=>document.querySelectorAll('.ag-msg-actions').length),0)
+    const touch = (type,x) => cdp('Input.dispatchTouchEvent',{type,touchPoints:x==null?[]:[{x,y:380}]})
+    const drawerProgress = side => Number(document.querySelector('.ag-shell-body').style.getPropertyValue('--ag-'+side+'-drawer-p'))
+    await touch('touchStart',50)
+    await touch('touchMove',110)
+    await wait(()=>!!document.querySelector('.ag-conv-col.is-swiping'))
+    const startProgress=await run(drawerProgress,'left')
+    await touch('touchMove',220)
+    await wait(p=>Number(document.querySelector('.ag-shell-body').style.getPropertyValue('--ag-left-drawer-p'))>p,startProgress)
+    await touch('touchCancel')
+    await wait(()=>!document.querySelector('.ag-conv-col.is-swiping'))
+    assert.equal(await run(drawerProgress,'left'),0)
+    await touch('touchStart',330)
+    await touch('touchMove',140)
+    await touch('touchEnd')
+    await wait(()=>!!document.querySelector('.ag-users-col.open'))
+    assert.equal(await run(drawerProgress,'right'),1)
+    await run(()=>document.querySelector('.ag-right-drawer-scrim.active').click())
+    await wait(()=>!document.querySelector('.ag-users-col.open'))
+    assert.equal(await run(drawerProgress,'right'),0)
+  }
+  if (perf) {
+    const metrics = async () => Object.fromEntries((await cdp('Performance.getMetrics')).metrics.map(m=>[m.name,m.value]))
+    await sleep(700)
+    await cdp('HeapProfiler.collectGarbage')
+    const initial = await run(()=>({
+      rows: document.querySelectorAll('.ag-msg-row').length,
+      elements: document.querySelectorAll('*').length,
+    }))
+    assert.equal(initial.rows,160)
+    const before = await metrics()
+    const frames = await run(async () => {
+      const stream = document.querySelector('.ag-stream-scroll')
+      const start = stream.scrollTop
+      const times = []
+      for (let i=0;i<=60;i++) {
+        await new Promise(resolve=>requestAnimationFrame(resolve))
+        times.push(performance.now())
+        stream.scrollTop = start - i*100
+      }
+      const gaps = times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b)
+      return { p95Ms:Math.round(gaps[56]), over34Ms:gaps.filter(g=>g>34).length }
+    })
+    const after = await metrics()
+    console.log({
+      ...initial, heapKiB:Math.round(before.JSHeapUsedSize/1024), ...frames,
+      mainThreadMs:Math.round((after.TaskDuration-before.TaskDuration)*1000),
+    })
+  } else if(process.argv.includes('--send-only')) {
     await checkLocalSendWhileReading()
   } else {
+  await checkMobileDrawers()
   assert.ok((await run(dbStats,{})).count >= 240,'existing recent cache did not migrate')
   await run(dbStats,{seed:true})
   assert.ok((await run(dbStats,{})).count >= 2500,'archive fixture not persisted')

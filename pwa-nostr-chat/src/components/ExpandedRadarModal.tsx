@@ -83,22 +83,7 @@ class GlobeErrorBoundary extends Component<
 
 const RADAR_VIEW_MODE_KEY = 'agnostr_bitchat_radar_mode'
 
-function detectWebglSupport(): boolean {
-  if (typeof document === 'undefined') return false
-  try {
-    const canvas = document.createElement('canvas')
-    const gl =
-      canvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) ??
-      canvas.getContext('webgl', { failIfMajorPerformanceCaveat: false }) ??
-      canvas.getContext('experimental-webgl')
-    if (!gl) return false
-    const loseExt = (gl as WebGLRenderingContext).getExtension?.('WEBGL_lose_context')
-    loseExt?.loseContext()
-    return true
-  } catch {
-    return false
-  }
-}
+const EMPTY_ROOMS: never[] = []
 
 function readPreferredViewMode(): 'globe' | 'list' {
   try {
@@ -324,7 +309,7 @@ export function ExpandedRadarModal({
     return counts
   }, [pinnedChannels])
 
-  const [webglAvailable, setWebglAvailable] = useState<boolean>(() => detectWebglSupport())
+  const [webglAvailable, setWebglAvailable] = useState(() => typeof WebGL2RenderingContext !== 'undefined')
   const [preferredViewMode, setPreferredViewMode] = useState<'globe' | 'list'>(() =>
     focusParsed ? 'globe' : readPreferredViewMode(),
   )
@@ -419,10 +404,11 @@ export function ExpandedRadarModal({
       setQuietChipDismissed(false)
       return
     }
+    if (!bitchatEnabled) return
     setLiveNowMs(Date.now())
     const timer = window.setInterval(() => setLiveNowMs(Date.now()), 15_000)
     return () => window.clearInterval(timer)
-  }, [open])
+  }, [open, bitchatEnabled])
 
   // Escape closes open popovers first; closes modal ONLY when not embedded
   useEffect(() => {
@@ -1281,10 +1267,10 @@ export function ExpandedRadarModal({
               showPulse={bitchatEnabled}
               showBubbles={bitchatEnabled ? showBubbles : false}
               showConstellations={showConstellations}
-              pulseRooms={bitchatEnabled ? celestialPulseRooms : []}
-              pinnedChannels={bitchatEnabled ? pinnedChannels : []}
-              topicRooms={bitchatEnabled ? topicPulseRooms : []}
-              extraTopicKeys={bitchatEnabled ? extraTopicKeys : []}
+              pulseRooms={bitchatEnabled ? celestialPulseRooms : EMPTY_ROOMS}
+              pinnedChannels={bitchatEnabled ? pinnedChannels : EMPTY_ROOMS}
+              topicRooms={bitchatEnabled ? topicPulseRooms : EMPTY_ROOMS}
+              extraTopicKeys={bitchatEnabled ? extraTopicKeys : EMPTY_ROOMS}
               activeChannelKey={bitchatEnabled ? activeGeohash : ''}
               selectedChannelKey={selectedChannel}
               userCoords={location.coords}

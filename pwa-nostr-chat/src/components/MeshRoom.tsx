@@ -153,7 +153,7 @@ export default function MeshRoom({ nearby, nickname, geohash, onGeo, onGlobe, on
                 )}
               </div>}
               {state.messages.map((m, idx) => (
-                <MessageItem key={m.id}
+                <MessageItem key={m.id} deferActions={mobile}
                   message={{
                     id: m.id, geohash: '', pubkey: peerAvatar(m.sender), nickname: m.name, displayHandle: m.name,
                     content: m.body, createdAt: Math.floor(m.when / 1000), tags: [], isOwn: !!m.local,

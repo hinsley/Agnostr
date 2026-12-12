@@ -57,10 +57,6 @@ function hasAnyActiveRule(): boolean {
   return true
 }
 
-function shouldAutoPreloadModel(): boolean {
-  return true
-}
-
 function sanitizeMediaScope(scope: unknown): ContentFilterSettings['mediaScope'] {
   return scope === 'all' || scope === 'untrusted'
     ? scope
@@ -270,10 +266,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   const [settings, setSettings] = useState<ContentFilterSettings>(() =>
     loadContentFilterSettings()
   )
-  const initialFingerprint = useMemo(
-    () => computeRulesFingerprint(loadContentFilterSettings()),
-    []
-  )
+  const [initialFingerprint] = useState(() => computeRulesFingerprint(settings))
   const [verdicts, setVerdicts] = useState<Record<string, ContentFilterVerdict>>(() =>
     loadFilterVerdicts(initialFingerprint)
   )
@@ -287,7 +280,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   const webGpuSupported = useMemo(() => detectWebGpuSupport(), [])
 
   const settingsRef = useRef<ContentFilterSettings>(settings)
-  const rulesFingerprintRef = useRef<string>(computeRulesFingerprint(settings))
+  const rulesFingerprintRef = useRef(initialFingerprint)
   const verdictsRef = useRef<Record<string, ContentFilterVerdict>>(verdicts)
   const modelStatusRef = useRef<ContentFilterModelStatus>(modelStatus)
   const ownPubkeysRef = useRef<Set<string>>(ownPubkeys)
@@ -298,7 +291,6 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   const workerClientRef = useRef<ContentFilterWorkerClient | null>(null)
   const inflightScreenRef = useRef<Map<string, Promise<ContentFilterVerdict>>>(new Map())
   const inflightPreloadRef = useRef<Promise<boolean> | null>(null)
-  const skipNextAutoLoadRef = useRef<boolean>(false)
   const cancelInFlightRef = useRef<boolean>(false)
   const reqSeqRef = useRef<number>(0)
 
@@ -498,6 +490,7 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
             setModelError(message)
           }
         )
+        workerClientRef.current.setHidden(document.hidden)
       }
       return workerClientRef.current.request(payload)
     },
@@ -536,7 +529,10 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   }, [])
 
   useEffect(() => {
+    const syncVisibility = () => workerClientRef.current?.setHidden(document.hidden)
+    document.addEventListener('visibilitychange', syncVisibility)
     return () => {
+      document.removeEventListener('visibilitychange', syncVisibility)
       terminateWorker()
       revokeAllObjectUrls()
     }
@@ -553,7 +549,6 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
       // Explicit reload after any model error must start in a new context.
       if (modelStatusRef.current === 'error') terminateWorker()
       const silent = Boolean(preloadOpts?.silent)
-      skipNextAutoLoadRef.current = false
       cancelInFlightRef.current = false
       const requestId = `cf-preload-${++reqSeqRef.current}`
 
@@ -595,7 +590,6 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   )
 
   const cancelDownload = useCallback(() => {
-    skipNextAutoLoadRef.current = true
     cancelInFlightRef.current = true
     terminateWorker()
     setVerdicts((prev) => {
@@ -621,17 +615,6 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
     setModelError(null)
     pushToastRef.current?.('info', 'Content filter download cancelled')
   }, [terminateWorker])
-
-  // Auto-load the on-device Safety Suite v2 models on app startup
-  useEffect(() => {
-    if (!shouldAutoPreloadModel()) return
-    if (skipNextAutoLoadRef.current) return
-    if (modelStatusRef.current !== 'idle') return
-    void preloadModel({ silent: true })
-  }, [
-    settings,
-    preloadModel,
-  ])
 
   const updateSettings = useCallback(
     (patch: Partial<ContentFilterSettings>) => {
@@ -701,7 +684,6 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   }, [revokeAllObjectUrls])
 
   const clearModelCache = useCallback(async (): Promise<void> => {
-    skipNextAutoLoadRef.current = true
     inflightPreloadRef.current = null
     clearVerdictCache()
     if (workerClientRef.current?.running) {
@@ -1263,7 +1245,6 @@ export function useContentFilter(opts: UseContentFilterOptions): ContentFilterEn
   }, [])
 
   const resetAll = useCallback(() => {
-    skipNextAutoLoadRef.current = true
     cancelInFlightRef.current = false
     terminateWorker()
     revokeAllObjectUrls()

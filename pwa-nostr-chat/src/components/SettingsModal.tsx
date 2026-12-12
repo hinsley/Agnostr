@@ -4528,7 +4528,7 @@ export function SettingsModal({
         <SettingsDisclosure
           icon={<Sparkles size={15} />}
           title="On-Device Safety Suite & Test Tool"
-          description="Inspect the local safety suite, clear cached verdicts, or test an image file."
+          description="Models load on the first scan. Load them here ahead of time or test an image."
           badge={<span className={`ag-badge ${statusBadge.cls}`}>{statusBadge.text}</span>}
           open={isCfModelOpen}
           onToggle={() => {
@@ -4603,7 +4603,7 @@ export function SettingsModal({
                   }}
                 >
                   <RefreshCw size={13} />
-                  <span>Reload Model</span>
+                  <span>{cf.modelStatus === 'idle' ? 'Load Model' : 'Reload Model'}</span>
                 </button>
               )
             )}

@@ -23,21 +23,30 @@ export class ContentFilterWorkerClient {
   private onStatus: (status: WorkerStatus) => void
   private onCrash: (message: string) => void
   private timeoutMs: number
+  private hidden = false
+  private releaseDelayMs: number
 
   constructor(
     createWorker: () => Worker,
     onStatus: (status: WorkerStatus) => void,
     onCrash: (message: string) => void,
     timeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+    releaseDelayMs = 60_000,
   ) {
     this.createWorker = createWorker
     this.onStatus = onStatus
     this.onCrash = onCrash
     this.timeoutMs = timeoutMs
+    this.releaseDelayMs = releaseDelayMs
   }
 
   get running(): boolean {
     return this.worker !== null
+  }
+
+  setHidden(hidden: boolean): void {
+    this.hidden = hidden
+    if (this.worker && !this.pending.size) this.armTimer(this.worker)
   }
 
   request(payload: WorkerRequest): Promise<ContentFilterWorkerOutMessage> {
@@ -115,7 +124,17 @@ export class ContentFilterWorkerClient {
 
   private armTimer(worker: Worker): void {
     this.clearTimer()
-    if (this.pending.size === 0) return
+    if (this.pending.size === 0) {
+      // Keep the model through brief app switches and release it after the last scan finishes.
+      if (this.hidden) {
+        this.timer = setTimeout(() => {
+          if (this.worker !== worker || this.pending.size || !this.hidden) return
+          this.reset()
+          this.onStatus({ type: 'status', status: 'idle', progress: 0, file: null, runtimeDevice: null })
+        }, this.releaseDelayMs)
+      }
+      return
+    }
     this.timer = setTimeout(() => {
       if (this.worker === worker) this.crash('The content filter stopped responding. Try Reload Model.')
     }, this.timeoutMs)

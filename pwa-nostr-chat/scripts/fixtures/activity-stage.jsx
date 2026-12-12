@@ -10,7 +10,7 @@ import '../../src/styles/base.css'
 import '../../src/styles/layout.css'
 import '../../src/styles/components.css'
 import '../../src/styles/calls.css'
-import '../../src/styles/games.css'
+import '../../src/styles/gameChat.css'
 
 const pk = '01'.repeat(32), peer = '02'.repeat(32)
 const query = new URLSearchParams(location.search)

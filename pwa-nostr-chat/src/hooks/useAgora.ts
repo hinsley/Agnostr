@@ -685,12 +685,17 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
   })
 
   // Dedicated per-identity cache of our own notes (posts + replies) so own posts always show across reloads
-  const ownNotesRef = useRef<AgoraNote[]>(loadCachedOwnNotes(myPubkey))
+  const ownNotesRef = useRef<AgoraNote[]>([])
+  const ownNotesOwner = useRef<string | null>(null)
+  if (ownNotesOwner.current === null) {
+    ownNotesRef.current = loadCachedOwnNotes(myPubkey)
+    ownNotesOwner.current = myPubkey
+  }
 
   // Feed item stores (hydrated instantly from localStorage cache for zero-flash paint)
   const [followingItems, setFollowingItems] = useState<AgoraFeedItem[]>(() => {
     const cachedFeed = loadCachedFeed('following')
-    const ownItems: AgoraFeedItem[] = loadCachedOwnNotes(myPubkey)
+    const ownItems: AgoraFeedItem[] = ownNotesRef.current
       .filter((n) => !n.isReply)
       .map((note) => ({
         key: `note:${note.id}`,
@@ -739,10 +744,10 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
 
   const [notesById, setNotesById] = useState<Record<string, AgoraNote>>(() => {
     const out: Record<string, AgoraNote> = {}
-    for (const item of [...loadCachedFeed('following'), ...loadCachedFeed('global')]) {
+    for (const item of [...followingItems, ...globalItems]) {
       out[item.note.id] = item.note
     }
-    for (const note of loadCachedOwnNotes(myPubkey)) {
+    for (const note of ownNotesRef.current) {
       out[note.id] = note
     }
     return out
@@ -1813,8 +1818,11 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     setActiveListIdState(null)
     discoveryWarmedRef.current = false
 
-    const cachedOwn = loadCachedOwnNotes(myPubkey)
-    ownNotesRef.current = cachedOwn
+    if (ownNotesOwner.current !== myPubkey) {
+      ownNotesRef.current = loadCachedOwnNotes(myPubkey)
+      ownNotesOwner.current = myPubkey
+    }
+    const cachedOwn = ownNotesRef.current
     if (cachedOwn.length > 0) {
       setNotesById((prev) => {
         let changed = false

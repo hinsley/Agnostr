@@ -63,7 +63,7 @@ export interface ScreenContentOptions {
 }
 
 export interface PreloadModelOptions {
-  /** Suppress standard toast notifications (used for automatic startup preload with dedicated popup) */
+  /** Suppress the toast when a separate popup reports progress. */
   silent?: boolean
 }
 

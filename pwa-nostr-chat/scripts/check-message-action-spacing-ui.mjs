@@ -69,6 +69,7 @@ try {
     const geohash = '9q'
     if (sessionStorage.getItem('seeded')) return
     sessionStorage.setItem('seeded', '1')
+    localStorage.setItem('agnostr:v2:settings', JSON.stringify({bitchatEnabled:true}))
     localStorage.setItem('agnostr:v2:device_seed', localSecret)
     localStorage.setItem('agnostr:v2:active_geohash', geohash)
     localStorage.setItem('agnostr:v2:msgs:'+geohash, JSON.stringify([
@@ -96,6 +97,8 @@ try {
     [...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='Open Chat'))
   await run(()=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Open Chat')?.click())
   await wait(()=>document.querySelectorAll('.ag-msg-row .ag-msg-rich').length>=3)
+  const toolbarCount = () => document.querySelectorAll('.ag-msg-actions').length
+  if (mobile) assert.equal(await run(toolbarCount), 0)
   const measure = prefix => {
     const row = [...document.querySelectorAll('.ag-msg-row')].find(n=>n.querySelector('.ag-msg-rich')?.textContent.startsWith(prefix))
     const toolbar = row.querySelector('.ag-msg-actions')
@@ -108,8 +111,8 @@ try {
       text:text.getBoundingClientRect().toJSON(),
       content:body.getBoundingClientRect().toJSON(),
       glyphs:range.getBoundingClientRect().toJSON(),
-      toolbar:toolbar.getBoundingClientRect().toJSON(),
-      opacity:getComputedStyle(toolbar).opacity,
+      toolbar:toolbar?.getBoundingClientRect().toJSON() ?? null,
+      opacity:toolbar ? getComputedStyle(toolbar).opacity : '0',
     }
   }
   const reveal = async prefix => {
@@ -138,12 +141,13 @@ try {
     }
   }
   await reveal('Short hello.')
+  if (mobile) assert.equal(await run(toolbarCount), 1)
   await run(()=>[...document.querySelectorAll('.ag-msg-actions')]
     .find(n=>getComputedStyle(n).opacity==='1').querySelector('[aria-label="Add reaction"]').click())
   const quick=await wait(()=>{
     const p=document.querySelector('.ag-emoji-popover')
     if(!p)return null
-    const b=p.getBoundingClientRect(),s=p.closest('.ag-stream-scroll').getBoundingClientRect()
+    const b=p.getBoundingClientRect(),s=document.querySelector('.ag-stream-scroll').getBoundingClientRect()
     return {left:b.left,right:b.right,streamLeft:s.left,streamRight:s.right}
   })
   assert.ok(quick.left>=quick.streamLeft && quick.right<=quick.streamRight,'Reaction picker is clipped horizontally')

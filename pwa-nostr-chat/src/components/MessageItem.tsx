@@ -248,10 +248,11 @@ function extractMediaCaption(
   return text.replace(/\n{3,}/g, '\n\n').trim()
 }
 
+const messageClock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+
 function formatClock(unixSec: number): string {
   try {
-    const d = new Date(unixSec * 1000)
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return messageClock.format(unixSec * 1000)
   } catch {
     return ''
   }
@@ -434,6 +435,7 @@ export interface MessageItemProps {
   isMentioned: boolean
   isSearchActive: boolean
   actionsRevealed: boolean
+  deferActions?: boolean
   highlightQuery?: string
   knownHandles?: readonly string[]
   showBridgeBadges: boolean
@@ -520,6 +522,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     isMentioned,
     isSearchActive,
     actionsRevealed,
+    deferActions = false,
     highlightQuery,
     knownHandles,
     showBridgeBadges,
@@ -1262,6 +1265,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
         (!message.isSystem && !message.isBlockedPlaceholder && isEmoteContent(visibleContent))
     )
 
+    const actionsOpen = actionsRevealed || pickerOpen || Boolean(expandedPickerAnchor) || confirmDelete
     const rowClasses = [
       'ag-msg-row',
       message.isOwn ? 'is-own' : 'is-other',
@@ -1270,9 +1274,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       isEmote ? 'is-emote' : '',
       isMentioned ? 'is-mentioned' : '',
       isSearchActive ? 'is-search-active' : '',
-      actionsRevealed || pickerOpen || Boolean(expandedPickerAnchor) || confirmDelete
-        ? 'actions-open'
-        : '',
+      actionsOpen ? 'actions-open' : '',
     ]
       .filter(Boolean)
       .join(' ')
@@ -2362,8 +2364,8 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
             document.body
           )}
 
-        {/* Desktop hover actions sit beside the message; touch keeps its tap-to-reveal bar. */}
-        <div
+        {/* Desktop reserves space for hover actions. On mobile the bar is hidden until tapped. */}
+        {(!deferActions || actionsOpen) && <div
           className={`ag-msg-actions ${pickerOpen || expandedPickerAnchor ? 'picker-open' : ''}`}
           role="toolbar"
           aria-label="Message actions"
@@ -2527,7 +2529,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               {confirmDelete && <span className="ag-msg-act-confirm-label">Confirm</span>}
             </button>
           )}
-        </div>
+        </div>}
 
         {/* Expanded Detailed Emoji Reaction & Pin Picker (Portaled, Unclipped) */}
         {expandedPickerAnchor && onReact && (

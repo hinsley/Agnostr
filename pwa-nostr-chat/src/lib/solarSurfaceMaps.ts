@@ -33,7 +33,10 @@ export class SolarSurfaceMaps {
   private detail: THREE.Texture | null = null
   private focused: GeohashableBodyId | null = null
 
-  constructor(maxAnisotropy: number) {
+  private readonly requestFrame: () => void
+
+  constructor(maxAnisotropy: number, requestFrame: () => void) {
+    this.requestFrame = requestFrame
     this.anisotropy = Math.min(this.size === 512 ? 2 : 4, maxAnisotropy)
     this.atlas.name = 'Solar overview'
     this.atlas.userData.cached = true // owned here, never by a transient material
@@ -45,6 +48,7 @@ export class SolarSurfaceMaps {
       this.atlas.image = this.atlasImage
       this.atlas.needsUpdate = true
       this.atlasReady.value = true
+      this.requestFrame()
     }
     this.atlasImage.src = overviewUrl
   }
@@ -106,6 +110,7 @@ export class SolarSurfaceMaps {
       uniforms.uMap.value = texture
       uniforms.uMapRect.value.set(0, 0, 1, 1)
       uniforms.uMapReady = { value: true }
+      this.requestFrame()
     }
     image.onerror = () => {
       // Keep the atlas if detail is unavailable (including opening a new world offline).

@@ -88,145 +88,6 @@
 }
 
 /* --------------------------------------------------------------------------
-   Channel Header Game Launcher Button
-   -------------------------------------------------------------------------- */
-.ag-header-game-btn {
-  position: relative;
-}
-
-.ag-header-game-btn.active {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.ag-header-game-dot {
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--bg-surface);
-  pointer-events: none;
-}
-
-/* --------------------------------------------------------------------------
-   In-Chat Live Game Invite / Poker Table Join Banner
-   -------------------------------------------------------------------------- */
-.ag-game-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 7px 14px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border-subtle);
-  min-width: 0;
-  flex-shrink: 0;
-}
-
-.ag-game-banner.is-invite {
-  background: linear-gradient(90deg, var(--accent-soft) 0%, var(--bg-elevated) 70%);
-  border-bottom-color: var(--border-accent);
-}
-
-.ag-game-banner.is-poker {
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.12) 0%, var(--bg-elevated) 70%);
-  border-bottom-color: rgba(16, 185, 129, 0.28);
-}
-
-.ag-game-banner-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-
-.ag-game-banner-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
-  color: var(--accent);
-  flex-shrink: 0;
-}
-
-.ag-game-banner.is-poker .ag-game-banner-icon {
-  background: rgba(16, 185, 129, 0.14);
-  color: #34d399;
-}
-
-[data-theme='daylight'] .ag-game-banner.is-poker .ag-game-banner-icon {
-  color: #059669;
-}
-
-.ag-game-banner-text {
-  font-size: 12.5px;
-  line-height: 1.35;
-  color: var(--text-primary);
-  min-width: 0;
-}
-
-.ag-game-banner-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.ag-game-banner-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 27px;
-  padding: 0 11px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
-}
-
-.ag-game-banner-btn:hover {
-  background: var(--bg-subtle);
-  color: var(--text-primary);
-  border-color: var(--border-strong);
-}
-
-.ag-game-banner-btn.primary {
-  background: var(--accent);
-  border-color: transparent;
-  color: var(--text-inverse);
-}
-
-.ag-game-banner-btn.primary:hover {
-  background: var(--accent-hover);
-  color: var(--text-inverse);
-}
-
-.ag-game-banner.is-poker .ag-game-banner-btn.primary {
-  background: #10b981;
-  color: #04130d;
-}
-
-.ag-game-banner.is-poker .ag-game-banner-btn.primary:hover {
-  background: #34d399;
-}
-
-/* --------------------------------------------------------------------------
    Game Setup Modal (z-index: 64 — Tight, Minimal, Zero Clutter)
    -------------------------------------------------------------------------- */
 .ag-game-setup-backdrop {
@@ -3233,16 +3094,6 @@
     max-width: calc(100vw - 20px);
   }
 
-  .ag-game-banner {
-    padding: 7px 10px;
-    flex-wrap: wrap;
-  }
-
-  .ag-game-banner-actions {
-    width: 100%;
-    justify-content: flex-end;
-  }
-
   .ag-go-scoring-grid {
     grid-template-columns: 1fr;
   }
@@ -3539,27 +3390,6 @@
 .ag-game-stage-panel.is-compact .ag-game-stage-head-actions { gap: 2px; }
 .ag-game-stage-panel.is-compact .ag-game-head-btn.icon-only { width: 27px; height: 27px; }
 
-/* Allocate chat and game space independently of message or game content height. */
-.ag-chat-content {
-  flex: 1 1 0;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-  overflow: hidden;
-}
-.ag-chat-content > .ag-stream-wrap { flex: 1 1 0; }
-
-.ag-game-chat-slot {
-  --ag-game-dock-height: clamp(224px, 32dvh, 270px);
-  display: flex;
-  flex: 0 0 max(0px, min(var(--ag-game-dock-height), calc(100% - 5rem)));
-  flex-direction: column;
-  width: 100%;
-  min-height: 0;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ag-game-chat-slot:empty { display: none; }
 .ag-game-in-chat.ag-game-stage-panel {
   flex: 1 1 0;
   max-width: none;
@@ -3602,55 +3432,6 @@
   }
 }
 
-
-/* ==========================================================================
-   Room Game Banners & Setup Modal Extensions (Poker | Mafia | Quickdraw)
-   ========================================================================== */
-.ag-game-banner.is-mafia {
-  background: linear-gradient(90deg, rgba(239, 68, 68, 0.12) 0%, var(--bg-elevated) 70%);
-  border-bottom-color: rgba(239, 68, 68, 0.28);
-}
-
-.ag-game-banner.is-mafia .ag-game-banner-icon {
-  background: rgba(239, 68, 68, 0.14);
-  color: #f87171;
-}
-
-[data-theme='daylight'] .ag-game-banner.is-mafia .ag-game-banner-icon {
-  color: #dc2626;
-}
-
-.ag-game-banner.is-mafia .ag-game-banner-btn.primary {
-  background: #ef4444;
-  color: #ffffff;
-}
-
-.ag-game-banner.is-mafia .ag-game-banner-btn.primary:hover {
-  background: #dc2626;
-}
-
-.ag-game-banner.is-quickdraw {
-  background: linear-gradient(90deg, rgba(59, 130, 246, 0.12) 0%, var(--bg-elevated) 70%);
-  border-bottom-color: rgba(59, 130, 246, 0.28);
-}
-
-.ag-game-banner.is-quickdraw .ag-game-banner-icon {
-  background: rgba(59, 130, 246, 0.14);
-  color: #60a5fa;
-}
-
-[data-theme='daylight'] .ag-game-banner.is-quickdraw .ag-game-banner-icon {
-  color: #2563eb;
-}
-
-.ag-game-banner.is-quickdraw .ag-game-banner-btn.primary {
-  background: #3b82f6;
-  color: #ffffff;
-}
-
-.ag-game-banner.is-quickdraw .ag-game-banner-btn.primary:hover {
-  background: #2563eb;
-}
 
 .ag-game-setup-tabs.cols-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));

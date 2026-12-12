@@ -3008,7 +3008,7 @@
     inset: 0;
     z-index: 23;
     background-color: var(--bg-overlay);
-    opacity: var(--ag-agora-scrim-p, 0);
+    opacity: max(var(--ag-left-drawer-p, 0), var(--ag-right-drawer-p, 0));
     pointer-events: none;
     transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
     will-change: opacity;
@@ -3034,7 +3034,7 @@
     background-color: var(--bg-surface);
     border-right: 1px solid transparent;
     padding: calc(0.85rem + env(safe-area-inset-top, 0px)) 0.78rem 0.9rem;
-    transform: translate3d(calc((var(--ag-agora-left-p, 0) - 1) * 100%), 0, 0);
+    transform: translate3d(calc((var(--ag-left-drawer-p, 0) - 1) * 100%), 0, 0);
     transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
     pointer-events: none;
@@ -3065,7 +3065,7 @@
     background-color: var(--bg-surface);
     border-left: 1px solid transparent;
     padding: calc(0.85rem + env(safe-area-inset-top, 0px)) 0.78rem 0.9rem;
-    transform: translate3d(calc((1 - var(--ag-agora-right-p, 0)) * 100%), 0, 0);
+    transform: translate3d(calc((1 - var(--ag-right-drawer-p, 0)) * 100%), 0, 0);
     transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
     pointer-events: none;

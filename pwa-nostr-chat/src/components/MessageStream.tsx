@@ -266,7 +266,15 @@ function formatDateHeading(unixSec: number): string {
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })
 }
 
+// Reuse each callback so unchanged rows can skip rendering while actions still read the latest chat state.
+function useRowAction<Args extends unknown[], Result>(action: (...args: Args) => Result) {
+  const latest = useRef(action)
+  useLayoutEffect(() => { latest.current = action }, [action])
+  return useCallback((...args: Args) => latest.current(...args), [])
+}
+
 export interface MessageStreamProps {
+  isMobileViewport: boolean
   engine: AgnostrEngine
   searchQuery: string
   activeSearchMessageId: string | null
@@ -394,6 +402,7 @@ function resolveMessageTranslationSpec(
 
 export const MessageStream: React.FC<MessageStreamProps> = ({
   engine,
+  isMobileViewport,
   searchQuery,
   activeSearchMessageId,
   onReply,
@@ -472,7 +481,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [openBlockedRunId])
 
+  const translatorEnabled = engine.translator.settings.enabled
   const syncViewportRange = useCallback(() => {
+    if (!translatorEnabled) return
     const count = visibleCountRef.current
     if (count <= 0) {
       setViewportRange((prev) => (prev[0] === 0 && prev[1] === -1 ? prev : [0, -1]))
@@ -495,7 +506,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     setViewportRange((prev) =>
       prev[0] === nextStart && prev[1] === nextEnd ? prev : [nextStart, nextEnd]
     )
-  }, [])
+  }, [translatorEnabled])
 
   const clearSmoothScrollGuard = useCallback(() => {
     smoothScrollToBottomRef.current = false
@@ -587,9 +598,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     engine.activeView.type === 'server' &&
     engine.servers.activeServer !== null &&
     engine.servers.activeChannel !== null
-  const dmThread = engine.activeDmThread
-  const activeServer = engine.servers.activeServer
-  const activeChannel = engine.servers.activeChannel
+  const dmThread = isDm ? engine.activeDmThread : null
+  const activeServer = isServer ? engine.servers.activeServer : null
+  const activeChannel = isServer ? engine.servers.activeChannel : null
   const activeServerPicture = activeServer?.picture?.trim() || ''
   const showServerPicture =
     hasUploadedGroupPicture(activeServerPicture) &&
@@ -741,16 +752,19 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     return { byWire, localIds }
   }, [dmThread])
 
+  const { isPeerBlocked, isTrusted, strictWhitelistMode } = engine
+  const roomMessages = isBitchat ? engine.messages : null
+  const serverMessages = isServer ? engine.servers.messages : null
   // Normalize DM & Server messages into GeoMessage shape for unified bubble rendering
   const displayMessages: GeoMessage[] = useMemo(() => {
-    if (isServer && activeServer && activeChannel) {
-      const serverRows: GeoMessage[] = engine.servers.messages
+    if (serverMessages && activeServer && activeChannel) {
+      const serverRows: GeoMessage[] = serverMessages
         .filter(
           (sm) =>
             !isStuckMediaPlaceholder(sm) &&
             (sm.isSystem ||
               (sm.serverId === activeServer.id && sm.channelId === activeChannel.id)) &&
-            (sm.isOwn || sm.isSystem || sm.isBlockedPlaceholder || !engine.isPeerBlocked(sm.pubkey))
+            (sm.isOwn || sm.isSystem || sm.isBlockedPlaceholder || !isPeerBlocked(sm.pubkey))
         )
         .map((sm) => ({
           id: sm.id,
@@ -788,13 +802,13 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
         }))
       return hydrateAndResolveReplies(serverRows)
     }
-    if (!isDm || !dmThread) {
+    if (roomMessages) {
       const activeKey = engine.activeGeohash.toLowerCase()
-      const roomRows = sortRoomRows(engine.messages.filter(
+      const roomRows = sortRoomRows(roomMessages.filter(
         (m) =>
           !isStuckMediaPlaceholder(m) &&
           (m.isSystem || m.geohash.toLowerCase() === activeKey) &&
-          (m.isOwn || m.isSystem || m.isBlockedPlaceholder || !engine.isPeerBlocked(m.pubkey))
+          (m.isOwn || m.isSystem || m.isBlockedPlaceholder || !isPeerBlocked(m.pubkey))
       ).map((m) => {
         if (m.isSystem || m.isBlockedPlaceholder) return m
         const image = !m.imageAttachment ? parseInlineChatImage(m.content, m.tags)?.image : undefined
@@ -811,6 +825,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
       }))
       return hydrateAndResolveReplies(roomRows)
     }
+    if (!dmThread) return []
     return dmThread.messages
       .filter((dm) => !isStuckMediaPlaceholder(dm))
       .map((dm) => {
@@ -848,11 +863,13 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
         }
       })
   }, [
-    isServer,
+    serverMessages,
     activeServer,
     activeChannel,
-    engine,
-    isDm,
+    roomMessages,
+    engine.activeGeohash,
+    engine.identity.nickname,
+    isPeerBlocked,
     dmThread,
     dmTargets,
   ])
@@ -877,7 +894,6 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
   }, [applyReadingPage])
 
   const hiddenEarlierCount = isBitchat ? 0 : Math.max(0, displayMessages.length - renderLimit)
-  const { isPeerBlocked, isTrusted, strictWhitelistMode } = engine
   const isHistoryVisible = useCallback((m: GeoMessage) => {
     if (m.isSystem) return true
     const blocked = isPeerBlocked(m.pubkey)
@@ -1613,7 +1629,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     }
   }, [isBitchat, publicPage, pinScrollToBottomNow])
 
-  const handleJumpToMessage = useCallback(
+  const handleJumpToMessage = useRowAction(
     (id: string) => {
       if (isBitchat && !document.getElementById(`msg-${id}`)) {
         jumpToPublicMessage(id)
@@ -1633,11 +1649,10 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
         const needed = displayMessages.length - idx + 12
         setRenderLimit((curr) => Math.max(curr, needed))
       }
-    },
-    [displayMessages, freezePublicPage, hiddenEarlierCount, isBitchat, jumpToPublicMessage, scrollMessageIntoContainer]
+    }
   )
 
-  const handleInspectAuthor = useCallback(
+  const handleInspectAuthor = useRowAction(
     (pubkey: string, nickname: string) => {
       const existing = engine.getPeerByPubkey(pubkey)
       if (existing) {
@@ -1674,11 +1689,10 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
           engine.isTrusted(pubkey)
         )
       )
-    },
-    [engine, onInspectPeer, activeChannel]
+    }
   )
 
-  const handleReplyUnified = useCallback(
+  const handleReplyUnified = useRowAction(
     (msg: GeoMessage) => {
       if (engine.activeView.type === 'dm') {
         engine.setDmReplyingTo(msg)
@@ -1692,11 +1706,10 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
         return
       }
       onReply(msg)
-    },
-    [isServer, serverMsgById, onReplyServer, engine, onReply]
+    }
   )
 
-  const handleReactUnified = useCallback(
+  const handleReactUnified = useRowAction(
     (msg: GeoMessage, emoji: string) => {
       if (engine.activeView.type === 'dm') {
         void engine.sendDmReaction(engine.activeView.peerPubkey, msg.id, emoji)
@@ -1710,46 +1723,51 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
         return
       }
       onReact(msg, emoji)
-    },
-    [isServer, serverMsgById, onReactServer, engine, onReact]
+    }
   )
 
-  const handleDeleteServerMessage = useCallback(
+  const handleDeleteServerMessage = useRowAction(
     (msg: GeoMessage) => {
       const sm = serverMsgById.get(msg.id)
       if (!sm) return
       void engine.servers.deleteMessage(sm)
-    },
-    [serverMsgById, engine.servers]
+    }
   )
 
-  const handleTrustSender = useCallback(
+  const handleTrustSender = useRowAction(
     (pubkey: string, nickname: string) => {
       engine.trustPubkey(pubkey, nickname)
-    },
-    [engine]
+    }
   )
 
-  const handleUntrustSender = useCallback(
+  const handleUntrustSender = useRowAction(
     (pubkey: string) => {
       engine.untrustPubkey(pubkey)
-    },
-    [engine]
+    }
   )
 
-  const handleStartCallSender = useCallback(
+  const handleStartCallSender = useRowAction(
     (pubkey: string, mediaType: 'audio' | 'video', nickname?: string) => {
       void engine.calls.startDmCall(pubkey, mediaType, nickname)
-    },
-    [engine.calls]
+    }
   )
 
-  const handleBlockSender = useCallback(
+  const handleBlockSender = useRowAction(
     (pubkey: string, displayHandle: string) => {
       engine.toggleBlockPeer(pubkey, displayHandle)
-    },
-    [engine]
+    }
   )
+
+  const handleStartDm = useRowAction((pubkey: string, nickname?: string) => onStartDm?.(pubkey, nickname))
+  const handleTune = useRowAction(onTuneChannel)
+  const handleMention = useRowAction(onClickMention)
+  const handleCopy = useRowAction(() => engine.pushToast('info', 'Copied to clipboard'))
+  const handleNotify = useRowAction((title: string) => engine.pushToast('info', title))
+  const handleEdit = useRowAction((msg: GeoMessage, nextContent: string) => {
+    const serverMsg = serverMsgById.get(msg.id)
+    if (!serverMsg) return false
+    return (onEditMessage ?? engine.servers.editMessage)(serverMsg, nextContent)
+  })
 
   // Memoized list of known peer, member, self & author handles (including multi-word names with spaces)
   // so inline `@John Doe` and `@John Doe#a1b2` highlight cleanly as one clickable chip.
@@ -1890,7 +1908,6 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
   } = translator
   const translatorShortLabel =
     TRANSLATOR_MODELS[translator.modelKey]?.shortLabel ?? translator.modelLabel
-  const translatorEnabled = translator.settings.enabled
   const myLanguage = translator.settings.myLanguage
   const sourceLanguage = translator.settings.sourceLanguage || 'Auto'
   const outgoingEnabled = translator.settings.outgoingEnabled
@@ -2798,7 +2815,9 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       isMentioned={isMentioned}
                       isSearchActive={activeSearchMessageId === msg.id}
                       highlightQuery={searchQuery}
-                      knownHandles={knownHandles}
+                      deferActions={isMobileViewport}
+                      knownHandles={msg.content.includes('@') || displayContentOverride?.includes('@') ||
+                        originalContentInlay?.includes('@') ? knownHandles : undefined}
                       showBridgeBadges={engine.settings.showBridgeBadges}
                       allowUntrustedLinks={engine.settings.allowUntrustedLinks}
                       isDmMode={isDm}
@@ -2808,17 +2827,17 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       canLoadVoiceMemo={engine.canLoadVoiceMemo(msg.pubkey)}
                       fetchVoiceMemoBlob={engine.fetchVoiceMemoBlob}
                       fetchImageAttachmentBlob={engine.fetchImageAttachmentBlob}
-                      autoTranscribe={engine.transcription.autoTranscribe}
+                      autoTranscribe={msg.voiceMemo ? engine.transcription.autoTranscribe : undefined}
                       memoTranscript={memoTranscript}
-                      transcriptionModelStatus={engine.transcription.modelStatus}
-                      transcriptionDownloadProgress={engine.transcription.downloadProgress}
-                      activeTranscriptionModelLabel={engine.transcription.activeModel.label}
-                      onTranscribeMemo={engine.transcription.transcribeVoiceMemo}
+                      transcriptionModelStatus={msg.voiceMemo ? engine.transcription.modelStatus : undefined}
+                      transcriptionDownloadProgress={msg.voiceMemo ? engine.transcription.downloadProgress : undefined}
+                      activeTranscriptionModelLabel={msg.voiceMemo ? engine.transcription.activeModel.label : undefined}
+                      onTranscribeMemo={msg.voiceMemo ? engine.transcription.transcribeVoiceMemo : undefined}
                       onOpenLightbox={onOpenLightbox}
                       onTrustSender={handleTrustSender}
                       onUntrustSender={handleUntrustSender}
                       onBlockSender={handleBlockSender}
-                      onStartDm={onStartDm}
+                      onStartDm={onStartDm ? handleStartDm : undefined}
                       onStartCall={handleStartCallSender}
                       onMentionAuthor={onMentionPeer}
                       onReply={!isUnconfirmed(msg) && (!isDm || dmTargets.localIds.has(msg.id)) ? handleReplyUnified : undefined}
@@ -2843,7 +2862,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                             }
                           : undefined
                       }
-                      resolveReactorName={resolveReactorName}
+                      resolveReactorName={msg.reactions.length || zapTotalSats ? resolveReactorName : undefined}
                       v2MemberModeration={v2MemberModeration}
                       editedAt={serverMsg?.editedAt}
                       editedByModerator={serverMsg?.editedByModerator}
@@ -2864,23 +2883,16 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                       onStepEdit={
                         canEditThisRow && onStepEditMessage ? handleStepEditRow : undefined
                       }
-                      onEditMessage={
-                        canEditThisRow && serverMsg
-                          ? (_geoMsg, nextContent) =>
-                              onEditMessage
-                                ? onEditMessage(serverMsg, nextContent)
-                                : engine.servers.editMessage(serverMsg, nextContent)
-                          : undefined
-                      }
+                      onEditMessage={canEditThisRow ? handleEdit : undefined}
                       onDelete={canDeleteThisRow ? handleDeleteServerMessage : undefined}
                       onInspectAuthor={handleInspectAuthor}
-                      onTuneGeohash={engine.bitchatEnabled ? onTuneChannel : undefined}
-                      onClickMention={onClickMention}
+                      onTuneGeohash={engine.bitchatEnabled ? handleTune : undefined}
+                      onClickMention={handleMention}
                       onJumpToMessage={handleJumpToMessage}
-                      onCopyText={() => engine.pushToast('info', 'Copied to clipboard')}
-                      onNotify={(title: string) => engine.pushToast('info', title)}
-                      contentFilter={engine.contentFilter}
-                      torrents={engine.torrents}
+                      onCopyText={handleCopy}
+                      onNotify={handleNotify}
+                      contentFilter={msg.imageAttachment ? engine.contentFilter : undefined}
+                      torrents={msg.torrentAttachment ? engine.torrents : undefined}
                       senderAvatarUrl={engine.getProfilePicture(msg.pubkey)}
                       senderLightningAddress={senderLud16}
                       canZapSender={senderCanZap}

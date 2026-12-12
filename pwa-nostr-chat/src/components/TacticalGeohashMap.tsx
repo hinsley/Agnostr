@@ -124,7 +124,6 @@ const FOCUS_LINE_RADIUS = 1.0
 const ESRI_TOPO_URL =
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'
 
-const MAX_CACHED_PATCH_TILES = 64
 const MAX_VISIBLE_PATCH_TILES = 12
 const MAX_BUBBLES_PER_GEOHASH = 4
 const BUBBLE_DEMOTE_LIFETIME_MS = 18_000
@@ -1310,7 +1309,7 @@ function drawTrackedLabelText(
   }
 }
 
-function createConstellationLabelAtlas(): {
+function createConstellationLabelAtlas(scale: number): {
   texture: THREE.CanvasTexture
   cols: number
   rows: number
@@ -1325,12 +1324,12 @@ function createConstellationLabelAtlas(): {
   const slotH = atlasH / rows
 
   const canvas = document.createElement('canvas')
-  canvas.width = atlasW
-  canvas.height = atlasH
+  canvas.width = atlasW * scale
+  canvas.height = atlasH * scale
   const ctx = canvas.getContext('2d')
 
   if (ctx) {
-    ctx.clearRect(0, 0, atlasW, atlasH)
+    ctx.scale(scale, scale)
     for (let i = 0; i < CONSTELLATIONS.length; i++) {
       const c = CONSTELLATIONS[i]
       const col = i % cols
@@ -1374,7 +1373,7 @@ function createConstellationLabelAtlas(): {
   return { texture, cols, rows, atlasW, atlasH }
 }
 
-function createConstellationSkybox(pixelRatio: number): ConstellationSkyboxBundle {
+function createConstellationSkybox(pixelRatio: number, mobile: boolean): ConstellationSkyboxBundle {
   const group = new THREE.Group()
   const R = CONSTELLATION_SKYBOX_RADIUS
 
@@ -1496,7 +1495,7 @@ function createConstellationSkybox(pixelRatio: number): ConstellationSkyboxBundl
   group.add(stars)
 
   // 3. Single-Draw-Call Billboard Constellation Labels (1 shared CanvasTexture atlas)
-  const { texture: atlasTex, cols, rows, atlasW, atlasH } = createConstellationLabelAtlas()
+  const { texture: atlasTex, cols, rows, atlasW, atlasH } = createConstellationLabelAtlas(mobile ? 0.75 : 1)
   const labelCount = CONSTELLATIONS.length
   const lblPos = new Float32Array(labelCount * 4 * 3)
   const lblOffsets = new Float32Array(labelCount * 4 * 2)
@@ -2055,6 +2054,7 @@ interface PatchTileCacheEntry {
   material: THREE.ShaderMaterial
   texture: THREE.CanvasTexture
   canvas: HTMLCanvasElement
+  pendingImage?: HTMLImageElement
   loaded: boolean
   lastUsedMs: number
 }
@@ -2314,6 +2314,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       hoveredAsteroidKey: string | null
       hoveredBodyId: CelestialBodyId | null
       orbitClockSec: number
+      requestFrame: () => void
       scheduleViewportEmit: () => void
       reloadBaseTiles: (kind: 'dark' | 'light') => void
       updatePatchTiles: () => void
@@ -2636,7 +2637,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
       if (!showPulse || !showBubbles || allBubbleSourceRooms.length === 0) {
         if (queues.size > 0) queues.clear()
-        setBubbleStacks([])
+        setBubbleStacks((prev) => prev.length ? [] : prev)
         return
       }
 
@@ -2850,6 +2851,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
     const startFlyTo = useCallback(
       (lat: number, lon: number, zoom: number, animate = true) => {
         const cam = cameraStateRef.current
+        sceneRefs.current?.requestFrame()
         const clampedLat = clamp(lat, -82, 82)
         const clampedZoom = clamp(zoom, MIN_VIRTUAL_ZOOM, MAX_VIRTUAL_ZOOM)
         const dLon = wrapDeltaLon(lon - cam.lon)
@@ -2992,6 +2994,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       ref,
       () => ({
         zoomIn() {
+          sceneRefs.current?.requestFrame()
           const cam = cameraStateRef.current
           cam.wheelAnchor = null
           cam.velLat = 0
@@ -3002,6 +3005,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           cam.targetLon = cam.lon
         },
         zoomOut() {
+          sceneRefs.current?.requestFrame()
           const cam = cameraStateRef.current
           cam.wheelAnchor = null
           cam.velLat = 0
@@ -3068,6 +3072,9 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         onWebglErrorRef.current?.()
       }
 
+      const mobile = window.matchMedia('(pointer: coarse), (max-width: 867px)').matches
+      const powerPreference = mobile ? 'low-power' : 'default'
+      const patchLimit = mobile ? 24 : 64
       let renderer: THREE.WebGLRenderer
       try {
         const initCanvas = document.createElement('canvas')
@@ -3075,7 +3082,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           initCanvas.getContext('webgl2', {
             alpha: true,
             antialias: true,
-            powerPreference: 'high-performance',
+            powerPreference,
           }) || initCanvas.getContext('webgl2')
         if (!glCtx || glCtx.isContextLost()) {
           reportWebglFailure()
@@ -3086,7 +3093,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           context: glCtx as unknown as WebGLRenderingContext,
           antialias: true,
           alpha: false,
-          powerPreference: 'high-performance',
+          powerPreference,
         })
         const activeCtx = renderer.getContext()
         if (!activeCtx || activeCtx.isContextLost()) {
@@ -3099,7 +3106,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         return
       }
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.5 : 2)
       renderer.setPixelRatio(dpr)
       const initW = Math.max(1, wrap.clientWidth)
       const initH = Math.max(1, wrap.clientHeight)
@@ -3147,7 +3154,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         obj.quaternion.setFromRotationMatrix(skyboxRotation)
       }
 
-      const constellationSkybox = createConstellationSkybox(dpr)
+      const constellationSkybox = createConstellationSkybox(dpr, mobile)
       applyMat3ToObject(constellationSkybox.group, currentSnapshot.equatorialToViewAxes)
       scene.add(constellationSkybox.group)
 
@@ -3186,7 +3193,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       baseCanvas.width = 1024
       baseCanvas.height = 512
       const initialTileKind: 'dark' | 'light' = themeRef.current === 'daylight' ? 'light' : 'dark'
-      paintProceduralBaseMap(baseCanvas)
 
       const baseTexture = new THREE.CanvasTexture(baseCanvas)
       baseTexture.colorSpace = THREE.SRGBColorSpace
@@ -3207,8 +3213,27 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         polygonOffsetFactor: 2,
         polygonOffsetUnits: 2,
       })
-      const surfaceMaps = new SolarSurfaceMaps(renderer.capabilities.getMaxAnisotropy())
-      const surfaceTiles = new SolarSurfaceTiles(surfaceMaps.focusTextureWidth)
+      let isDisposed = false
+      let rafId: number | null = null
+      let orbitTimer: number | null = null
+
+      function requestFrame() {
+        if (isDisposed || document.hidden || rafId !== null) return
+        if (orbitTimer !== null) {
+          window.clearTimeout(orbitTimer)
+          orbitTimer = null
+        }
+        rafId = window.requestAnimationFrame(tick)
+      }
+
+      function stopFrames() {
+        if (rafId !== null) window.cancelAnimationFrame(rafId)
+        if (orbitTimer !== null) window.clearTimeout(orbitTimer)
+        rafId = orbitTimer = null
+      }
+
+      const surfaceMaps = new SolarSurfaceMaps(renderer.capabilities.getMaxAnisotropy(), requestFrame)
+      const surfaceTiles = new SolarSurfaceTiles(surfaceMaps.focusTextureWidth, requestFrame)
       const planetCentralMaterial = new THREE.ShaderMaterial({
         defines: { SURFACE_TILES: 1 },
         vertexShader: EARTH_VERTEX_SHADER,
@@ -3288,7 +3313,13 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       const asteroidEntries = asteroidEntriesRef.current
       const bodyEntries = bodyEntriesRef.current
       let baseLoadGen = 0
-      let isDisposed = false
+      const pendingImages = new Set<HTMLImageElement>()
+      const cancelImage = (image: HTMLImageElement) => {
+        pendingImages.delete(image)
+        image.onload = image.onerror = null
+        image.removeAttribute('src')
+      }
+      let tilesDirty = true
       let viewportDebounceTimer: number | null = null
       let lastPatchKeySig = ''
 
@@ -3304,6 +3335,8 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       }
 
       const scheduleViewportEmit = () => {
+        tilesDirty = true
+        requestFrame()
         if (viewportDebounceTimer !== null) {
           window.clearTimeout(viewportDebounceTimer)
         }
@@ -3318,7 +3351,10 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         const gen = baseLoadGen
         let tiled = false
         void surfaceMaps.paintEarthBackdrop(baseCanvas, () => !isDisposed && gen === baseLoadGen && !tiled).then((painted) => {
-          if (painted && !isDisposed) baseTexture.needsUpdate = true
+          if (painted && !isDisposed) {
+            baseTexture.needsUpdate = true
+            requestFrame()
+          }
         })
         const isLight = kind === 'light'
         paintProceduralBaseMap(baseCanvas)
@@ -3334,11 +3370,16 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           for (let tx = 0; tx < n; tx++) {
             const img = new Image()
             img.crossOrigin = 'anonymous'
+            img.decoding = 'async'
+            pendingImages.add(img)
+            img.onerror = () => pendingImages.delete(img)
             img.onload = () => {
+              pendingImages.delete(img)
               if (isDisposed || gen !== baseLoadGen) return
               tiled = true
               compositeMercatorTileOntoEquirect(ctx, img, z, tx, ty, baseCanvas.width, baseCanvas.height)
               baseTexture.needsUpdate = true
+              requestFrame()
             }
             img.src = tileUrl(ESRI_TOPO_URL, z, tx, ty)
           }
@@ -3455,9 +3496,18 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
             const localEntry = entry
             const img = new Image()
+            localEntry.pendingImage = img
             img.crossOrigin = 'anonymous'
+            img.decoding = 'async'
+            pendingImages.add(img)
+            const finished = () => {
+              pendingImages.delete(img)
+              localEntry.pendingImage = undefined
+            }
+            img.onerror = finished
             img.onload = () => {
-              if (isDisposed || !patchCache.has(key)) return
+              finished()
+              if (isDisposed || patchCache.get(key) !== localEntry) return
               const ctx = localEntry.canvas.getContext('2d')
               if (!ctx) return
               ctx.clearRect(0, 0, 256, 256)
@@ -3470,6 +3520,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
                 lastPatchKeySig.slice(prefix.length).split('|').includes(`${tx},${ty}`)
               ) {
                 localEntry.mesh.visible = true
+                requestFrame()
               }
             }
             img.src = tileUrl(ESRI_TOPO_URL, tileZ, tx, ty)
@@ -3486,17 +3537,19 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
             entry.mesh.visible = false
           }
         }
-        if (patchCache.size > MAX_CACHED_PATCH_TILES) {
+        if (patchCache.size > patchLimit) {
           const evictable = Array.from(patchCache.values())
             .filter((e) => !activeKeys.has(e.key))
             .sort((a, b) => a.lastUsedMs - b.lastUsedMs)
-          let toDrop = patchCache.size - MAX_CACHED_PATCH_TILES
+          let toDrop = patchCache.size - patchLimit
           for (const victim of evictable) {
             if (toDrop <= 0) break
+            if (victim.pendingImage) cancelImage(victim.pendingImage)
             patchGroup.remove(victim.mesh)
             victim.geometry.dispose()
             victim.material.dispose()
             victim.texture.dispose()
+            victim.canvas.width = victim.canvas.height = 1
             patchCache.delete(victim.key)
             toDrop -= 1
           }
@@ -3888,6 +3941,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         hoveredAsteroidKey: null,
         hoveredBodyId: null,
         orbitClockSec: 0,
+        requestFrame,
         scheduleViewportEmit,
         reloadBaseTiles,
         updatePatchTiles,
@@ -3897,12 +3951,18 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       }
 
       reloadBaseTiles(initialTileKind)
-      rebuildSolarSystem(initBodyId, new Date())
 
-      // Refresh live Solar System ephemeris positions every 30s
-      const sunTimer = window.setInterval(() => {
-        if (!isDisposed) updateSolarPositions(new Date())
-      }, SUN_REFRESH_INTERVAL_MS)
+      const refreshSun = () => {
+        if (isDisposed || document.hidden) return
+        updateSolarPositions(new Date())
+        requestFrame()
+      }
+      const sunTimer = window.setInterval(refreshSun, SUN_REFRESH_INTERVAL_MS)
+      const onVisibilityChange = () => {
+        if (document.hidden) stopFrames()
+        else refreshSun()
+      }
+      document.addEventListener('visibilitychange', onVisibilityChange)
 
       // ---------------------------------------------------------------------
       // Pointer, Touch Pinch-Zoom, Wheel Zoom & Priority Raycast Controller
@@ -4192,6 +4252,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
 
         // Desktop hover readout + curved hover highlight / asteroid / Solar body highlight
         if (!isTouchOnly && e.pointerType === 'mouse' && activePointers.size === 0) {
+          requestFrame()
           const hit = raycastScene(e.clientX, e.clientY)
           const sr = sceneRefs.current
           if (!sr) return
@@ -4274,6 +4335,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       }
 
       const finishPointer = (e: PointerEvent) => {
+        requestFrame()
         activePointers.delete(e.pointerId)
         try {
           if (canvas.hasPointerCapture(e.pointerId)) {
@@ -4387,6 +4449,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       }
 
       const onPointerLeave = () => {
+        requestFrame()
         if (sceneRefs.current) {
           if (sceneRefs.current.hoveredGeohash !== null) {
             sceneRefs.current.hoveredGeohash = null
@@ -4512,14 +4575,13 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
       ro.observe(wrap)
 
       // ---------------------------------------------------------------------
-      // Main 60fps rAF Loop: Camera + Solar System + Pin Scaling + Asteroids + Exact Projection
+      // Render after input, scene changes and texture loads. Only moving objects need another frame.
       // ---------------------------------------------------------------------
       const tmpVec = new THREE.Vector3()
       const tipVec = new THREE.Vector3()
       const camDir = new THREE.Vector3()
       let lastFrameMs = performance.now()
       let lastPatchCheckMs = 0
-      let rafId = 0
 
       const projectWorldVecToScreen = (
         worldVec: THREE.Vector3,
@@ -4585,9 +4647,9 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         }
       }
 
-      const tick = (nowMs: number) => {
-        if (isDisposed) return
-        rafId = window.requestAnimationFrame(tick)
+      function tick(nowMs: number) {
+        rafId = null
+        if (isDisposed || document.hidden) return
 
         const dt = clamp((nowMs - lastFrameMs) / 1000, 0.004, 0.064)
         lastFrameMs = nowMs
@@ -4596,7 +4658,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         if (sr) sr.orbitClockSec += dt
 
         const cam = cameraStateRef.current
-        let cameraMoved = false
 
         if (cam.isFlying) {
           const alpha = 1 - Math.exp(-dt * 11.5)
@@ -4649,7 +4710,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
               cam.zoom += dZoom * alpha
             }
           }
-          cameraMoved = true
         } else if (!cam.dragging && (Math.abs(cam.velLat) > 0.02 || Math.abs(cam.velLon) > 0.02)) {
           cam.lat = clamp(cam.lat + cam.velLat * dt, -82, 82)
           cam.lon += cam.velLon * dt
@@ -4661,7 +4721,6 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
             cam.velLon = 0
             scheduleViewportEmit()
           }
-          cameraMoved = true
         }
 
         const dist = zoomToDistance(cam.zoom)
@@ -4791,22 +4850,26 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           }
         }
 
-        if (nowMs - lastPatchCheckMs > 160 || cameraMoved) {
-          if (nowMs - lastPatchCheckMs > 160) {
-            lastPatchCheckMs = nowMs
-            updatePatchTiles()
-          }
+        const moving = cam.isFlying ||
+          (!cam.dragging && (Math.abs(cam.velLat) > 0.02 || Math.abs(cam.velLon) > 0.02))
+        const settled = !moving && !cam.dragging
+        // Check the final camera position even when movement stops between tile updates.
+        const checkFinalTiles = settled && tilesDirty
+        if (settled) tilesDirty = false
+        if (isEarthFocused && (checkFinalTiles || (!settled && nowMs - lastPatchCheckMs > 160))) {
+          lastPatchCheckMs = nowMs
+          updatePatchTiles()
         }
 
         if (!isEarthFocused) {
           surfaceTiles.update(nowMs, cam.lat * Math.PI / 180, cam.lon * Math.PI / 180, alt,
-            camera.fov * Math.PI / 180, camera.aspect, lastH * Math.min(1.5, renderer.getPixelRatio()))
+            camera.fov * Math.PI / 180, camera.aspect, lastH * Math.min(1.5, renderer.getPixelRatio()), checkFinalTiles)
         }
         try {
           renderer.render(scene, camera)
         } catch {
           isDisposed = true
-          window.cancelAnimationFrame(rafId)
+          stopFrames()
           reportWebglFailure()
           return
         }
@@ -5388,16 +5451,26 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           }
           hideEl(cand.el)
         }
+
+        if (moving) {
+          requestFrame()
+        } else if (isEarthFocused && asteroidEntries.size > 0) {
+          // Touch input can request the next frame immediately, even during a slower idle orbit.
+          if (mobile && !cam.dragging && rafId === null) orbitTimer = window.setTimeout(requestFrame, 24)
+          else requestFrame()
+        }
       }
 
-      rafId = window.requestAnimationFrame(tick)
+      requestFrame()
       emitViewport()
       updatePatchTiles()
 
       return () => {
         isDisposed = true
-        window.cancelAnimationFrame(rafId)
+        stopFrames()
+        document.removeEventListener('visibilitychange', onVisibilityChange)
         window.clearInterval(sunTimer)
+        for (const img of pendingImages) cancelImage(img)
         if (viewportDebounceTimer !== null) {
           window.clearTimeout(viewportDebounceTimer)
         }
@@ -5435,8 +5508,10 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
           entry.geometry.dispose()
           entry.material.dispose()
           entry.texture.dispose()
+          entry.canvas.width = entry.canvas.height = 1
         }
         patchCache.clear()
+        baseCanvas.width = baseCanvas.height = 1
         pinEntries.clear()
         asteroidEntries.clear()
         bodyEntries.clear()
@@ -5457,6 +5532,7 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         disposeObject3D(asteroidGroup)
 
         renderer.dispose()
+        renderer.forceContextLoss()
         if (canvas.parentElement === wrap) {
           wrap.removeChild(canvas)
         }
@@ -6191,6 +6267,15 @@ export const TacticalGeohashMap = forwardRef<TacticalGeohashMapHandle, TacticalG
         })
       }
     }, [topicAsteroidItems, theme])
+
+    useEffect(() => {
+      sceneRefs.current?.requestFrame()
+    }, [
+      activeBodyId, activeGeohashOnBody, selectedGeohashOnBody, effectiveActiveKey, effectiveSelectedKey,
+      theme, mode, precisionMode, viewportTick, showSubZones, showConstellations, showPulse, showBubbles,
+      bitchatEnabled, displayPulseRooms, bubbleStacks, bubbleNowMs, pinnedEarthItems, topicAsteroidItems,
+      userCoords, isTeleported,
+    ])
 
     // Ref callbacks for projected DOM layers
     const setBubbleStackEl = useCallback((key: string, node: HTMLDivElement | null) => {
