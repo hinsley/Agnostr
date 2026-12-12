@@ -1,5 +1,6 @@
 //! The host owns the tray, not the web client. The tray is optional and has
 //! no control socket, HTTP endpoint, or access to remote signaling commands.
+use crate::cloud::CloudConfig;
 use crate::config::{normalize_relays, HostConfig};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -24,14 +25,16 @@ enum Action {
     Status,
     Rename,
     Relays,
+    Cloud,
     Disconnect,
     OpenClient,
 }
 
-const ACTIONS: [(Action, &str); 5] = [
+const ACTIONS: [(Action, &str); 6] = [
     (Action::Status, "Host Status…"),
     (Action::Rename, "Change Device Name…"),
     (Action::Relays, "Change Signaling Relays…"),
+    (Action::Cloud, "Cloud Storage…"),
     (Action::Disconnect, "Disconnect Remote Session…"),
     (Action::OpenClient, "Open Agnostr"),
 ];
@@ -110,7 +113,7 @@ impl Controller {
                 };
                 dialogs::alert(&message)
             }
-            Action::Rename | Action::Relays => {
+            Action::Rename | Action::Relays | Action::Cloud => {
                 let before = HostConfig::load(&self.path)?;
                 let edit = match action {
                     Action::Rename => dialogs::input("Device name shown in Agnostr:", &before.device_name)?
@@ -119,6 +122,7 @@ impl Controller {
                         "Enter ws:// or wss:// relay URLs separated by commas. Leave blank to use the default relays.",
                         &before.relays.join(", "),
                     )?.map(|text| relay_list(&text).map(Edit::Relays)).transpose()?,
+                    Action::Cloud => cloud_settings(&before.cloud)?.map(Edit::Cloud),
                     _ => unreachable!(),
                 };
                 let Some(edit) = edit else { return Ok(()) };
@@ -126,7 +130,7 @@ impl Controller {
                     return Ok(());
                 }
                 if !dialogs::confirm(
-                    "Save and reconnect Aggregate Host? This ends any active remote session.",
+                    "Save and reconnect Aggregate Host? This ends remote sessions and stops current cloud transfers.",
                 )? {
                     return Ok(());
                 }
@@ -159,6 +163,7 @@ impl Controller {
 enum Edit {
     Name(String),
     Relays(Vec<String>),
+    Cloud(CloudConfig),
 }
 
 impl Edit {
@@ -166,20 +171,55 @@ impl Edit {
         match self {
             Self::Name(name) => *name != cfg.device_name,
             Self::Relays(relays) => *relays != cfg.relays,
+            Self::Cloud(cloud) => *cloud != cfg.cloud,
         }
     }
     fn field_changed(&self, a: &HostConfig, b: &HostConfig) -> bool {
         match self {
             Self::Name(_) => a.device_name != b.device_name,
             Self::Relays(_) => a.relays != b.relays,
+            Self::Cloud(_) => a.cloud != b.cloud,
         }
     }
     fn apply(self, cfg: &mut HostConfig) {
         match self {
             Self::Name(name) => cfg.device_name = name,
             Self::Relays(relays) => cfg.relays = relays,
+            Self::Cloud(cloud) => cfg.cloud = cloud,
         }
     }
+}
+
+fn cloud_settings(current: &CloudConfig) -> Result<Option<CloudConfig>> {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let Some(input) = dialogs::input(
+        "Storage limit in GiB for encrypted files and shared downloads. Enter 0 to disable hosting and keep existing data.",
+        &(current.quota_bytes as f64 / GIB).to_string(),
+    )? else { return Ok(None) };
+    let bytes = input.trim().parse::<f64>().unwrap_or(f64::NAN) * GIB;
+    if !(0.0..(1u64 << 53) as f64).contains(&bytes) || (bytes > 0.0 && bytes < 1.0) {
+        dialogs::alert("Enter a storage limit in GiB, such as 10 or 0.5.")?;
+        return Ok(None);
+    }
+    let mut next = current.clone();
+    next.quota_bytes = bytes.round() as u64;
+    if next.quota_bytes > 0 {
+        let Some(folder) = dialogs::input(
+            "Enter the full path to an existing private folder on this computer. Leave blank to use the default folder beside config.toml.",
+            current.directory.as_deref().and_then(Path::to_str).unwrap_or(""),
+        )? else { return Ok(None) };
+        next.directory = (!folder.trim().is_empty()).then(|| PathBuf::from(folder.trim()));
+        if next.directory.as_ref().is_some_and(|path| !path.is_absolute() || !path.is_dir()) {
+            dialogs::alert("The cloud folder must exist. Use its full path.")?;
+            return Ok(None);
+        }
+        if next.directory != current.directory && !dialogs::confirm(
+            "Switch storage folders? Existing data stays in the old folder and will be unavailable until you switch back or move it while the host is stopped.",
+        )? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(next))
 }
 
 fn device_name(raw: &str) -> Result<String> {

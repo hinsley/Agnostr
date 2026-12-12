@@ -1,11 +1,11 @@
 # aggregate-host
 
-Native Rust host daemon for **Agnostr Aggregate** — decentralized, end-to-end encrypted, peer-to-peer WebRTC remote desktop control.
+Native Rust daemon for Agnostr Aggregate remote desktop, Personal Cloud storage and encrypted Agmail file pickup.
 
 ## Security Architecture
 
 - **Zero Central Servers**: Signaling uses ephemeral NIP-44 v2 encrypted Nostr events (`kind: 25058`, tag `agnostr-aggregate-v1`) over user-configured Nostr relays.
-- **Strict Owner-Only Authorization**: Every incoming signaling event must pass canonical NIP-01 ID verification, BIP-340 Schnorr signature verification, a 120-second freshness window, and an exact match against the configured `owner_pubkey`. Events from any other key are dropped immediately.
+- Every incoming signal must pass Nostr event and signature checks, recipient checks and a freshness check. Only the configured owner can start a cloud storage session, issue desktop invitations or administer the host. Other identities need a valid invitation for a desktop session or a file token for a shared download.
 - **Double End-to-End Encryption**:
   1. WebRTC **DTLS-SRTP** encrypts media and SCTP DataChannels in transit.
   2. Application-layer **AES-256-GCM** (derived via HKDF-SHA256 from the NIP-44 v2 ECDH conversation key, `sessionId`, `clientNonce`, and `hostNonce` with direction-separated monotonic 64-bit sequence IVs and `sessionId` AAD) encrypts and authenticates every control, pointer, text, clipboard, and fallback frame packet.
@@ -82,6 +82,58 @@ aggregate-host update
 # Remove background service (and ~/Applications/Aggregate Host.app on macOS)
 aggregate-host uninstall-service
 ```
+
+## Personal Cloud and file pickup
+
+Host version 0.3.0 adds the `cloud-v1` capability. For a source install, run
+`cargo install --path aggregate-host --locked` from the repository root.
+Run setup on a new host, then install or refresh the login service as above.
+Authorize the computer in Aggregate and select it in Personal Cloud. The
+computer must be awake, online and running the daemon. The sender's browser
+can be closed, and no screen capture or desktop session is needed. Devices
+need at least one common signaling relay and a working WebRTC route.
+
+The client encrypts files and their index before upload. Keep a separate
+copy of the private cloud key. The daemon stores ciphertext, opaque object
+IDs, sizes, checksums, timestamps and a sharing flag in SQLite. It cannot
+recover a lost key. Its Nostr key authenticates the WebRTC signaling.
+The file bytes travel over a dedicated data channel. Desktop invitations
+grant no cloud storage access.
+
+For Agmail pickup the sender explicitly marks encrypted objects as shared.
+A signed-in recipient must present a 32-byte random token for each object.
+The host checks its SHA-256 digest against the shared object ID and limits
+pickup connections separately from the owner's sessions. The recipient
+cannot browse the database or write to it. Anyone holding a token can
+retrieve its encrypted object until the sender removes that copy. Removing
+the copy does not revoke previously downloaded data.
+
+### Storage settings
+
+Choose **Cloud Storage…** in the native tray menu to set a limit in GiB and
+select a private local folder. The default limit is 10 GiB for the current
+owner. Enter 0 to disable hosting and keep existing files. Reducing the limit
+does not delete files. Available storage accounts for the quota, a 64 MiB
+disk reserve and room for SQLite's write journal. The reported capacity sets
+aside 1% of the quota up to 2 MiB for encrypted index updates. The limit measures stored
+ciphertext and excludes database overhead. The daemon opens the database
+on demand. Use `aggregate-host status` to see the config and data paths.
+
+For a host without a tray, edit the `[cloud]` section of `config.toml`
+and run `aggregate-host restart-service`. A custom folder must already
+exist. Omit `directory` to use the `cloud` folder beside the configuration.
+
+```toml
+[cloud]
+quota_bytes = 10737418240
+directory = "/absolute/path/to/private/folder"
+```
+
+Each owner has a separate subfolder named for the owner's public key.
+Switching the folder or owner leaves the old data in place. To move data,
+stop the daemon and copy the entire owner subfolder, including any SQLite
+journal files, before switching paths. Keep the old copy until downloads
+from the new location have been verified.
 
 ## Desktop Tray
 

@@ -34,6 +34,8 @@ pub struct HostConfig {
     /// Optional custom STUN/TURN ICE servers.
     #[serde(default = "default_stun_servers")]
     pub ice_servers: Vec<String>,
+    #[serde(default)]
+    pub cloud: crate::cloud::CloudConfig,
 }
 
 fn default_relay_vec() -> Vec<String> {
@@ -160,6 +162,7 @@ impl HostConfig {
         let pair_token = normalize_pair_token(pair_token_override)?;
 
         let existing = Self::load(path).ok();
+        let cloud = existing.as_ref().map(|c| c.cloud.clone()).unwrap_or_default();
         let (host_secret_key, host_pubkey, device_id, existing_name, existing_relays, existing_ice) =
             if let Some(prev) = existing {
                 (
@@ -205,6 +208,7 @@ impl HostConfig {
             pair_token,
             relays,
             ice_servers: existing_ice,
+            cloud,
         };
         cfg.save(path)?;
         Ok(cfg)

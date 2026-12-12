@@ -73,6 +73,12 @@ pub enum SignalPayload {
     },
     #[serde(rename = "ping-hosts")]
     PingHosts { v: u8, ts: u64 },
+    #[serde(rename = "cloud-offer", rename_all = "camelCase")]
+    CloudOffer { v: u8, session_id: String, sdp: String, ts: u64 },
+    #[serde(rename = "pickup-offer", rename_all = "camelCase")]
+    PickupOffer { v: u8, session_id: String, sdp: String, token: String, ts: u64 },
+    #[serde(rename = "cloud-answer", rename_all = "camelCase")]
+    CloudAnswer { v: u8, session_id: String, sdp: String, ts: u64 },
     #[serde(rename = "connect-offer")]
     ConnectOffer {
         v: u8,
@@ -347,12 +353,12 @@ impl NostrSignalPool {
     }
 }
 
-/// Only session-level messages are permitted from non-owner (guest) Nostr pubkeys.
-/// Owner-only administrative commands are always dropped if `is_owner == false`.
+/// The host separately checks the desktop invite or file token before accepting a session.
 pub(crate) fn is_payload_allowed_for_non_owner(payload: &SignalPayload) -> bool {
     matches!(
         payload,
         SignalPayload::ConnectOffer { .. }
+            | SignalPayload::PickupOffer { .. }
             | SignalPayload::Ice { .. }
             | SignalPayload::Disconnect { .. }
     )

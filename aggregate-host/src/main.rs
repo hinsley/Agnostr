@@ -1,4 +1,6 @@
 mod capture;
+mod cloud;
+mod cloud_rtc;
 mod config;
 mod crypto;
 mod input;
@@ -245,6 +247,11 @@ fn build_presence_payload(
         "remote-update".to_string(),
         "guest-invite".to_string(),
     ];
+    if cfg.cloud.quota_bytes > 0 {
+        capabilities.push("cloud-v1".to_string());
+    } else {
+        capabilities.push("cloud-disabled".to_string());
+    }
     if virtual_display::is_supported() {
         capabilities.push("virtual-display".to_string());
     }
@@ -354,7 +361,7 @@ async fn terminate_active_session_locally(
 }
 
 async fn run_daemon(
-    cfg: HostConfig,
+    mut cfg: HostConfig,
     cfg_path: &std::path::Path,
     mut controls: Option<&mut tokio::sync::mpsc::Receiver<tray::LocalControl>>,
 ) -> Result<Option<Box<HostConfig>>> {
@@ -377,6 +384,7 @@ async fn run_daemon(
         cfg.owner_pubkey.clone(),
         conversation_key,
     );
+    let mut cloud_sessions = cloud_rtc::Sessions::new(&mut cfg, cfg_path);
 
     let virtual_displays = Arc::new(StdMutex::new(VirtualDisplayManager::default()));
     let (displays_changed_tx, mut displays_changed_rx) =
@@ -480,6 +488,9 @@ async fn run_daemon(
             incoming = inbound_rx.recv() => {
                 let Some(inbound) = incoming else { break };
                 match inbound.payload {
+                    offer @ (SignalPayload::CloudOffer { .. } | SignalPayload::PickupOffer { .. }) => {
+                        cloud_sessions.offer(&cfg, &pool, inbound.sender_pubkey, offer);
+                    }
                     SignalPayload::PingHosts { .. } => {
                         if !inbound.is_owner {
                             continue;
@@ -988,6 +999,7 @@ async fn run_daemon(
                         });
                     }
                     SignalPayload::Presence { .. }
+                    | SignalPayload::CloudAnswer { .. }
                     | SignalPayload::ConnectAnswer { .. }
                     | SignalPayload::UpdateStatus { .. }
                     | SignalPayload::GuestInviteAck { .. }
@@ -1006,6 +1018,7 @@ async fn run_daemon(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove_all();
+    cloud_sessions.shutdown().await;
     // Ensure the previous relay subscriptions cannot survive a settings reload.
     relay_workers.shutdown().await;
     Ok(replacement)
@@ -1175,6 +1188,8 @@ async fn main() -> Result<()> {
                     println!("  Host npub:   {}", cfg.host_npub()?);
                     println!("  Owner npub:  {}", cfg.owner_npub()?);
                     println!("  Relays:      {}", cfg.relays.join(", "));
+                    println!("  Cloud limit: {} bytes (0 disables hosting)", cfg.cloud.quota_bytes);
+                    println!("  Cloud path:  {}", cfg.cloud.directory(&cfg_path).join(&cfg.owner_pubkey).display());
                     let displays = list_display_infos();
                     println!("  Displays:    {}", displays.len());
                     for d in displays {
