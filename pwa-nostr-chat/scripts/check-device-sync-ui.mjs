@@ -1,4 +1,4 @@
-// Against a local production build; use an in-memory Nostr relay and two isolated Chrome profiles.
+// Against a local production build; use an in-memory Nostr relay and three isolated Chrome profiles.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -14,10 +14,12 @@ const peer = getPublicKey(generateSecretKey())
 const id = 'synthetic-local-dm'
 const secret = Buffer.from(secretKey).toString('hex')
 const contexts = [], frames = [], checkpoints = new Map()
+const multipart = process.argv.includes('--multipart')
+const partRequests = new Set()
 let failCheckpoint = true, passCheckpointBacklog = false, isolated = true
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-function fixture({secret, pk, npub, own, id, a, now}) {
+function fixture({secret, pk, npub, own, id, a, now, multipart}) {
   if (location.hostname !== '127.0.0.1') return
   window.fakeRelaySockets = []
   window.WebSocket = class extends EventTarget {
@@ -33,6 +35,14 @@ function fixture({secret, pk, npub, own, id, a, now}) {
   if (sessionStorage.getItem('seeded')) return
   sessionStorage.setItem('seeded','1')
   const set=(key,value)=>localStorage.setItem('agnostr:v2:'+key,value)
+  if (a && multipart) {
+    const notes = {}
+    for (let i = 1; i <= 170; i++) {
+      const bytes = crypto.getRandomValues(new Uint8Array(270))
+      notes[i.toString(16).padStart(64,'0')] = 'Private note ' + btoa(String.fromCharCode(...bytes))
+    }
+    set('peer_notes', JSON.stringify(notes))
+  }
   set('device_seed',secret)
   set('sign_mode','auto')
   set('nickname',a?'Synthetic source':'Synthetic sibling')
@@ -46,6 +56,7 @@ function fixture({secret, pk, npub, own, id, a, now}) {
 }
 
 const matches = (event, filter) => {
+  if (filter.ids && !filter.ids.includes(event.id)) return false
   if (filter.kinds && !filter.kinds.includes(event.kind)) return false
   if (filter.authors && !filter.authors.some(pk=>event.pubkey.startsWith(pk))) return false
   for (const [tag,values] of Object.entries(filter)) {
@@ -58,7 +69,10 @@ async function relay(from, raw) {
   const [socket,[cmd,first,...args]]=JSON.parse(raw)
   if (cmd==='REQ') {
     from.subs.set(socket+':'+first,{socket,id:first,filters:args})
+    const parts = from.side === 'C' && first.includes('devsync-parts-')
+    if (parts) partRequests.add(first)
     if (passCheckpointBacklog) for (const event of checkpoints.values()) {
+      if (parts && partRequests.size === 1 && event.id === args[0].ids[0]) continue
       if (args.some(filter=>matches(event,filter))) await from.send(socket,['EVENT',first,event])
     }
     await from.send(socket,['EOSE',first])
@@ -75,7 +89,7 @@ async function relay(from, raw) {
   await from.send(socket,['OK',event.id,accept,accept?'':'synthetic offline'])
   if (!accept) return
   if (event.kind===30078) {
-    const key = event.pubkey + ':' + deviceCheckpointAddressOf(event)
+    const key = event.pubkey + ':' + event.tags.find(t => t[0] === 'd')?.[1]
     const prior=checkpoints.get(key)
     if (!prior || event.created_at>prior.created_at || (event.created_at===prior.created_at&&event.id<prior.id)) {
       checkpoints.set(key,event)
@@ -120,7 +134,7 @@ async function browser(port, a) {
   await cdp('Runtime.enable');await cdp('Page.enable')
   await cdp('Runtime.addBinding',{name:'relayToTest'})
   const npub=nip19.npubEncode(peer)
-  await cdp('Page.addScriptToEvaluateOnNewDocument',{source:'('+fixture+')('+JSON.stringify({secret,pk:peer,npub,own:pubkey,id,a,now:Math.floor(Date.now()/1000)})+')'})
+  await cdp('Page.addScriptToEvaluateOnNewDocument',{source:'('+fixture+')('+JSON.stringify({secret,pk:peer,npub,own:pubkey,id,a,multipart,now:Math.floor(Date.now()/1000)})+')'})
   await cdp('Page.navigate',{url:url.href+'#dm='+npub+'&name=Synthetic+peer'})
   return state
 }
@@ -148,11 +162,19 @@ try {
     const pins = JSON.parse(localStorage.getItem('agnostr:v2:pinned_channels') ?? '[]').map(x=>x.geohash)
     return pins.includes('topic:desktop-pin') && pins.includes('topic:phone-pin')
   }), 'cold client restored both offline edits')
+  if (multipart) {
+    assert.ok(partRequests.size >= 2)
+    await wait(() => c.run(() => Object.keys(JSON.parse(localStorage.getItem('agnostr:v2:peer_notes') || '{}')).length === 170),
+      'a missing encrypted part was retried and the complete profile restored')
+  }
   passCheckpointBacklog=false
   isolated=false
   await a.run(()=>location.reload())
   await wait(()=>b.run(()=>document.querySelector('#msg-synthetic-local-dm .ag-reaction-pill')?.textContent.includes('🧪')),'the sibling receives reaction metadata for an existing row')
-  assert.equal(await b.run(()=>JSON.parse(localStorage.getItem('agnostr:v2:dm_threads'))[0].messages[0].deliveryStatus),'read')
+  await wait(() => b.run(() => {
+    const local = JSON.parse(localStorage.getItem('agnostr:v2:dm_threads'))
+    return (local.threads ?? local)[0].messages[0].deliveryStatus === 'read'
+  }), 'delivery receipt persisted')
   for (const [context,wanted] of [[a,'opus'],[b,'m2m100']]) assert.equal(await context.run(()=>JSON.parse(localStorage.getItem('agnostr:v2:translator_prefs')).model),wanted)
   const wire=await Promise.all(frames.filter(x=>x.accept).map(x=>decryptSelfPayload(x.event.content,{mode:'auto',pubkey,secretKey})))
   assert.ok(wire.some(raw=>raw?.includes('"dmVersions":true')))
@@ -161,6 +183,7 @@ try {
   passCheckpointBacklog=true
   await b.run(()=>{ localStorage.removeItem('agnostr:v2:dm_threads'); location.reload() })
   await wait(()=>b.run(()=>localStorage.getItem('agnostr:v2:dm_threads')?.includes('shared-wire-id')),'cold restore of the checkpoint tail')
+  if (multipart) console.log('PASS: multipart recovery retried a missing encrypted part')
   console.log('PASS: cold third client merged disjoint offline edits; failed checkpoint retry after restart, live same-ID metadata convergence, offline history restore, device-local model selection.')
 } finally {
   closed = true

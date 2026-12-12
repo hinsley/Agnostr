@@ -62,7 +62,7 @@ export const DEVICE_SYNC_TAG = 'agnostr-device-sync'
 
 /** Replaceable `d` tag for the encrypted multi-device catch-up checkpoint */
 export const DEVICE_SYNC_CHECKPOINT_D_TAG = 'agnostr-device-sync-v1'
-const DEVICE_CHECKPOINT_TOPIC = 'agnostr-device-checkpoint-v2'
+export const DEVICE_CHECKPOINT_TOPIC = 'agnostr-device-checkpoint-v2'
 const DEVICE_CHECKPOINT_PREFIX = 'agnostr-device-sync-v2:'
 
 /** Distinct, pseudonymous addresses prevent relays from replacing one browser's
@@ -73,12 +73,12 @@ export function deviceCheckpointAddress(pubkey: string, deviceId: string): strin
 }
 
 export function deviceCheckpointAddressOf(event: Pick<NostrEvent, 'kind' | 'tags'>): string | undefined {
-  if (event.kind !== KIND_DEVICE_SYNC_CHECKPOINT) return undefined
-  const d = event.tags.find(tag => tag[0] === 'd')?.[1]
+  if (event.kind !== KIND_DEVICE_SYNC_CHECKPOINT || !Array.isArray(event.tags)) return undefined
+  const d = event.tags.find(tag => Array.isArray(tag) && tag[0] === 'd')?.[1]
   if (d === DEVICE_SYNC_CHECKPOINT_D_TAG) return d
-  if (d?.startsWith(DEVICE_CHECKPOINT_PREFIX) &&
+  if (typeof d === 'string' && d.startsWith(DEVICE_CHECKPOINT_PREFIX) &&
       /^[0-9a-f]{32}$/.test(d.slice(DEVICE_CHECKPOINT_PREFIX.length)) &&
-      event.tags.some(tag => tag[0] === 't' && tag[1] === DEVICE_CHECKPOINT_TOPIC)) return d
+      event.tags.some(tag => Array.isArray(tag) && tag[0] === 't' && tag[1] === DEVICE_CHECKPOINT_TOPIC)) return d
 }
 
 export function deviceCheckpointFilters(pubkey: string): Filter[] {
@@ -96,7 +96,9 @@ export function collectDeviceCheckpoint(
   event: NostrEvent
 ): void {
   const address = deviceCheckpointAddressOf(event)
-  if (!address || candidates.get(address)?.some(candidate => candidate.id === event.id)) return
+  if (!address || typeof event.id !== 'string' || typeof event.content !== 'string' ||
+      event.content.length > 100_000 || !Number.isSafeInteger(event.created_at) ||
+      candidates.get(address)?.some(candidate => candidate.id === event.id)) return
   const compare = (a: NostrEvent, b: NostrEvent) => b.created_at - a.created_at || a.id.localeCompare(b.id)
   const copies = [...(candidates.get(address) ?? []), event].sort(compare).slice(0, 2)
   candidates.set(address, copies)
@@ -2054,6 +2056,7 @@ export function computeServerMessageVersion(m: ServerMessage): string {
 export function computeServerScopeDigest(messages: readonly ServerMessage[]): DeviceSyncScopeDigest {
   return {
     ...computeScopeDigest(messages),
+    serverVersions: true,
     versionsHash: sha256ShortHex(messages.map(computeServerMessageVersion).sort().join('|')),
   }
 }
@@ -2319,26 +2322,8 @@ export function fitCheckpointStateWithinBudget(
       return base
     }
 
-    // Progressive 3-stage compaction for oversized v2 group caches so full `v2State` is
-    // preserved whenever possible and encryption keys/epochs are never lost on mobile PWAs.
-    const trimEpochHistoryForBudget = (
-      epochHistory: readonly GroupEpochSecretEntry[],
-      currentEpoch: number,
-      maxEntries: number
-    ): GroupEpochSecretEntry[] => {
-      const sorted = [...epochHistory].sort((x, y) => x.epoch - y.epoch)
-      const currentEntry = sorted.find((entry) => entry.epoch === currentEpoch)
-      if (maxEntries <= 1) {
-        return currentEntry ? [currentEntry] : sorted.slice(-1)
-      }
-      const tail = sorted.slice(-maxEntries)
-      if (currentEntry && !tail.some((entry) => entry.epoch === currentEpoch)) {
-        const replaced = [...tail.slice(1), currentEntry].sort((x, y) => x.epoch - y.epoch)
-        return replaced
-      }
-      return tail
-    }
-
+    // Legacy packets may omit a whole state so the receiver fetches it.
+    // Removing individual tombstones would make deleted messages reappear.
     const resolveV2EpochSecret = (summary: ServerSummary): string | undefined => {
       const state = summary.v2State
       const targetEpoch = state?.epoch ?? summary.v2Epoch
@@ -2352,7 +2337,7 @@ export function fitCheckpointStateWithinBudget(
     }
 
     const compactV2Servers = (
-      stage: 'stageA' | 'stageB' | 'stageC'
+      omitState: boolean
     ): Record<string, SyncedServerRecord> => {
       const out: Record<string, SyncedServerRecord> = {}
       for (const [id, rec] of Object.entries(base.servers)) {
@@ -2362,7 +2347,7 @@ export function fitCheckpointStateWithinBudget(
           const guaranteedEpoch = state.epoch ?? rec.summary.v2Epoch
           const guaranteedStartedAt = state.epochStartedAt ?? rec.summary.v2EpochStartedAt
 
-          if (stage === 'stageA') {
+          if (!omitState) {
             out[id] = {
               ...rec,
               summary: {
@@ -2375,36 +2360,10 @@ export function fitCheckpointStateWithinBudget(
                 v2State: {
                   ...state,
                   auditLog: state.auditLog.slice(-15),
-                  deletedMessageIds: state.deletedMessageIds.slice(-60),
-                  messageEdits: {},
-                  epochHistory: trimEpochHistoryForBudget(state.epochHistory, state.epoch, 8),
-                },
-              },
-            }
-          } else if (stage === 'stageB') {
-            out[id] = {
-              ...rec,
-              summary: {
-                ...rec.summary,
-                encrypted: true,
-                protocolVersion: 2,
-                ...(guaranteedEpoch !== undefined ? { v2Epoch: guaranteedEpoch } : {}),
-                ...(guaranteedStartedAt !== undefined ? { v2EpochStartedAt: guaranteedStartedAt } : {}),
-                ...(resolvedSecret !== undefined ? { v2EpochSecretB64: resolvedSecret } : {}),
-                v2State: {
-                  ...state,
-                  auditLog: [],
-                  deletedMessageIds: [],
-                  messageEdits: {},
-                  invites: state.invites.filter((inv) => !inv.revokedAt),
-                  epochHistory: trimEpochHistoryForBudget(state.epochHistory, state.epoch, 1),
                 },
               },
             }
           } else {
-            // Stage C (true emergency overflow only): strip `v2State` while guaranteeing all
-            // credentials & routing fields remain intact so synced devices can send immediately
-            // and re-hydrate full `v2State` from relays.
             const { v2State: _dropped, ...rest } = rec.summary
             void _dropped
             const guaranteedChannels =
@@ -2419,9 +2378,10 @@ export function fitCheckpointStateWithinBudget(
               ...rec,
               summary: {
                 ...rest,
+                rev: state.rev,
                 encrypted: true,
                 protocolVersion: 2,
-                founderPubkey: rest.founderPubkey || state.founderPubkey,
+                founderPubkey: state.founderPubkey,
                 relays: rest.relays.length > 0 ? rest.relays : state.relays,
                 channels: guaranteedChannels,
                 ...(guaranteedEpoch !== undefined ? { v2Epoch: guaranteedEpoch } : {}),
@@ -2437,10 +2397,10 @@ export function fitCheckpointStateWithinBudget(
       return out
     }
 
-    for (const stage of ['stageA', 'stageB', 'stageC'] as const) {
+    for (const omitState of [false, true]) {
       const compactedBase: DeviceSyncCrdtState = {
         ...base,
-        servers: compactV2Servers(stage),
+        servers: compactV2Servers(omitState),
       }
       if (utf8ByteLength(JSON.stringify(compactedBase)) <= maxBytes) {
         return compactedBase
@@ -2712,7 +2672,7 @@ export async function buildSignedDeviceSyncEphemeralEvent(
   return null
 }
 
-function projectWireState(state: DeviceSyncCrdtState): DeviceSyncCrdtState {
+export function projectWireState(state: DeviceSyncCrdtState): DeviceSyncCrdtState {
   return {
     v: 1, servers: state.servers, serverOrder: state.serverOrder, trusted: state.trusted,
     blocked: state.blocked, pinned: state.pinned, dmClearedAt: state.dmClearedAt,
@@ -2729,7 +2689,8 @@ export async function buildSignedDeviceSyncCheckpointEvent(
   state: DeviceSyncCrdtState,
   material: SigningKeyMaterial,
   allowExtensionPrompt = false,
-  deviceId?: string
+  deviceId?: string,
+  createdAt = Math.floor(Date.now() / 1000)
 ): Promise<VerifiedEvent | null> {
   const plaintext = JSON.stringify(projectWireState(state))
   if (utf8ByteLength(plaintext) > MAX_NIP44_CHUNK_BYTES) return null
@@ -2738,7 +2699,7 @@ export async function buildSignedDeviceSyncCheckpointEvent(
 
   const template: EventTemplate = {
     kind: KIND_DEVICE_SYNC_CHECKPOINT,
-    created_at: Math.floor(Date.now() / 1000),
+    created_at: createdAt,
     tags: [
       ['d', deviceId ? deviceCheckpointAddress(material.pubkey, deviceId) : DEVICE_SYNC_CHECKPOINT_D_TAG],
       ['t', deviceId ? DEVICE_CHECKPOINT_TOPIC : DEVICE_SYNC_TAG],
@@ -3061,6 +3022,7 @@ export async function parseDeviceSyncEphemeralEvent(
           key: s.key,
           knownIds: s.knownIds.filter((id): id is string => typeof id === 'string').slice(0, 250),
           dmVersions: s.kind === 'dm' && s.dmVersions === true,
+          serverVersions: s.kind === 'server' && s.serverVersions === true,
           sinceSec: typeof s.sinceSec === 'number' ? s.sinceSec : undefined,
         })
       }

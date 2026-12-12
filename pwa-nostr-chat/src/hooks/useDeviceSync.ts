@@ -40,8 +40,11 @@ import {
   computeDmScopeDigest,
   computeScopeDigest,
   computeServerScopeDigest,
+  computeServerMessageVersion,
   createEmptyCrdtState,
   detectDeviceLabel,
+  deviceCheckpointAddress,
+  deviceCheckpointAddressOf,
   deviceCheckpointFilters,
   collectDeviceCheckpoint,
   encodeServerKnownToken,
@@ -63,7 +66,6 @@ import {
   MAX_NIP44_CHUNK_BYTES,
   MAX_SYNCED_DEVICES,
   mergeCrdtStates,
-  parseDeviceSyncCheckpointEvent,
   parseDeviceSyncEphemeralEvent,
   parseServerKnownTokens,
   reconcileLocalSnapshotIntoCrdt,
@@ -72,8 +74,17 @@ import {
   utf8ByteLength,
   type LocalSyncSnapshot,
 } from '../lib/deviceSync.ts'
-import type { IdentityManager } from '../lib/identity.ts'
+import {
+  buildCheckpointUpload,
+  fetchCheckpointParts,
+  publishCheckpointUpload,
+  readCheckpoint,
+  rememberCheckpointTime,
+  reserveCheckpointTime,
+} from '../lib/deviceSyncCheckpoint.ts'
+import type { IdentityManager, SigningKeyMaterial } from '../lib/identity.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
+import { watchRelayRead } from '../lib/relayRead.ts'
 import {
   clearDeviceSyncState,
   isEphemeralPendingMessage,
@@ -326,6 +337,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       : null
   )
   const [checkpointIssue, setCheckpointIssue] = useState<DeviceSyncEngine['checkpointIssue']>(null)
+  const [awaitingCheckpoint, setAwaitingCheckpoint] = useState(false)
   const [isSyncing, setIsSyncing] = useState<boolean>(false)
   const [syncedItemsCount, setSyncedItemsCount] = useState<number>(0)
 
@@ -353,7 +365,22 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
   const isApplyingRemoteRef = useRef<boolean>(false)
   const checkpointHydratedRef = useRef<boolean>(false)
   const checkpointDirtyRef = useRef<boolean>(Boolean(initialHealCheckpoint) || hasPendingCheckpoint(masterPubkey.toLowerCase()))
-  const publishingCheckpointRef = useRef(false)
+  const publishingCheckpointRef = useRef<AbortSignal | null>(null)
+  const sessionRef = useRef(new AbortController())
+  const incompleteRef = useRef(new Map<string, NostrEvent>())
+  const restoredRef = useRef(new Map<string, number>())
+  useLayoutEffect(() => {
+    const session = new AbortController()
+    sessionRef.current = session
+    const incomplete = incompleteRef.current
+    const restored = restoredRef.current
+    return () => {
+      session.abort()
+      incomplete.clear()
+      restored.clear()
+      publishingCheckpointRef.current = null
+    }
+  }, [masterPubkey, deviceId, enabled])
   const checkpointTimerRef = useRef<number | null>(null)
   const msgSyncNotifyTimerRef = useRef<number | null>(null)
   const lastHelloSentAtRef = useRef<number>(0)
@@ -789,8 +816,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     }
   }, [])
 
-  const computeLocalMsgDigests = useCallback(async (): Promise<DeviceSyncMsgDigests> => {
-    const { dmMap, serverMap, bitchatMap } = collectLocalMessageBuckets()
+  const computeLocalMsgDigests = useCallback(async (buckets = collectLocalMessageBuckets()): Promise<DeviceSyncMsgDigests> => {
+    const { dmMap, serverMap, bitchatMap } = buckets
     const dm: Record<string, DeviceSyncScopeDigest> = {}
     for (const [pk, entry] of dmMap.entries()) {
       dm[pk] = computeDmScopeDigest(entry.messages)
@@ -880,13 +907,24 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       if (!material.secretKey && !allowExtensionPrompt) return false
       const relays = getSyncRelayUrlsRef.current()
       if (relays.length === 0) return false
+      const session = sessionRef.current
       const signed = await buildSignedDeviceSyncEphemeralEvent(packet, material, allowExtensionPrompt)
-      if (!signed || !enabledRef.current || identityManager.getMasterKeyMaterial().pubkey !== material.pubkey) return false
+      if (!signed || session.signal.aborted || !enabledRef.current || identityManager.getMasterKeyMaterial().pubkey !== material.pubkey) return false
       seenEventIdsRef.current.add(signed.id)
       const res = await relayPool.publish(relays, signed, 3500)
       return res.acceptedRelays.length > 0
     },
     [identityManager, relayPool]
+  )
+
+  const publishPacketBatch = useCallback(
+    async (packets: DeviceSyncWirePacket[]) => {
+      const session = sessionRef.current
+      for (let i = 0; i < packets.length; i += 3) {
+        if (session.signal.aborted || !enabledRef.current) return
+        await Promise.allSettled(packets.slice(i, i + 3).map(packet => publishEphemeralPacket(packet)))
+      }
+    }, [publishEphemeralPacket]
   )
 
   const publishCheckpointNow = useCallback(
@@ -897,44 +935,61 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       const relays = getSyncRelayUrlsRef.current()
       if (relays.length === 0) return false
       const device = deviceIdRef.current
-      const isCurrent = () => enabledRef.current && deviceIdRef.current === device &&
-        identityManager.getMasterKeyMaterial().pubkey === material.pubkey
-      publishingCheckpointRef.current = true
-      // Consume this attempt's dirtiness, not any changes made while we await the relay.
+      const { signal } = sessionRef.current
+      const wipe = identityManager.getWipeGeneration()
+      const isCurrent = () => !signal.aborted && enabledRef.current && deviceIdRef.current === device &&
+        identityManager.getWipeGeneration() === wipe && identityManager.getMasterKeyMaterial().pubkey === material.pubkey
+      publishingCheckpointRef.current = signal
       checkpointDirtyRef.current = false
       savePendingCheckpoint(material.pubkey, true)
       let accepted = false
+      let limited = false
       let issue: DeviceSyncEngine['checkpointIssue'] = 'retry'
       try {
-        const amailInfo = await getAmailExportInfo()
+        const amail = await getAmailExportInfo()
         if (!isCurrent()) return false
-        const callTranscriptsInfo = getCallTranscriptExportInfo()
-        const recentTail = buildRecentMessagesTail()
+        const callTranscripts = getCallTranscriptExportInfo()
+        const recentMessages = buildRecentMessagesTail()
         upsertSelfDeviceRecord(Date.now())
         persistLocalJournal()
-        const bounded = fitCheckpointStateWithinBudget(
-          crdtRef.current,
-          amailInfo,
-          recentTail,
-          MAX_NIP44_CHUNK_BYTES,
-          callTranscriptsInfo
+        const state = crdtRef.current
+        const address = deviceCheckpointAddress(material.pubkey, device)
+        const createdAt = reserveCheckpointTime(address)
+        const legacy = () => fitCheckpointStateWithinBudget(
+          state, amail, recentMessages, MAX_NIP44_CHUNK_BYTES, callTranscripts
         )
-        if (utf8ByteLength(JSON.stringify(bounded)) > MAX_NIP44_CHUNK_BYTES) {
-          issue = 'too-large'
-          return false
-        }
-        const signed = await buildSignedDeviceSyncCheckpointEvent(bounded, material, allowExtensionPrompt, device)
-        if (!signed || !isCurrent()) return false
-        seenEventIdsRef.current.add(signed.id)
-        const res = await relayPool.publish(relays, signed, 4500)
-        if (!isCurrent() || res.acceptedRelays.length === 0) return false
-        accepted = true
-        recordSyncedActivity(0)
-        // Maintain the legacy migration address for local-key clients. Relays
-        // may overwrite this mirror, but the independent addresses remain.
-        // Extension mode never requests a second signing prompt for the mirror.
         if (material.secretKey) {
-          const mirror = await buildSignedDeviceSyncCheckpointEvent(bounded, material)
+          let upload = await buildCheckpointUpload({ ...state, amail, recentMessages, callTranscripts },
+            material, device, createdAt)
+          if (!upload && isCurrent()) {
+            // A large optional archive must not prevent new memberships and deletions from syncing.
+            limited = true
+            upload = await buildCheckpointUpload({ ...state, recentMessages }, material, device, createdAt)
+            if (!upload && isCurrent()) upload = await buildCheckpointUpload(state, material, device, createdAt)
+          }
+          if (!upload) {
+            issue = 'too-large'
+            return false
+          }
+          if (!isCurrent()) return false
+          seenEventIdsRef.current.add(upload.head.id)
+          accepted = await publishCheckpointUpload(relayPool, relays, upload, isCurrent)
+        } else {
+          const bounded = legacy()
+          if (utf8ByteLength(JSON.stringify(bounded)) > MAX_NIP44_CHUNK_BYTES) {
+            issue = 'too-large'
+            return false
+          }
+          const signed = await buildSignedDeviceSyncCheckpointEvent(bounded, material, allowExtensionPrompt, device, createdAt)
+          if (!signed || !isCurrent()) return false
+          seenEventIdsRef.current.add(signed.id)
+          accepted = (await relayPool.publish(relays, signed, 4500)).acceptedRelays.length > 0
+        }
+        if (!isCurrent() || !accepted) return false
+        rememberCheckpointTime(address, createdAt)
+        recordSyncedActivity(0)
+        if (material.secretKey) {
+          const mirror = await buildSignedDeviceSyncCheckpointEvent(legacy(), material, false, undefined, createdAt)
           if (mirror && isCurrent()) {
             seenEventIdsRef.current.add(mirror.id)
             void relayPool.publish(relays, mirror, 3500).catch(() => {})
@@ -944,11 +999,18 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       } catch {
         return false
       } finally {
-        publishingCheckpointRef.current = false
+        if (publishingCheckpointRef.current === signal) publishingCheckpointRef.current = null
         if (isCurrent()) {
-          setCheckpointIssue(accepted ? null : issue)
+          const changedDuringUpload = checkpointDirtyRef.current
+          setCheckpointIssue(accepted ? limited ? 'limited' : null : issue)
           if (!accepted) checkpointDirtyRef.current = true
           savePendingCheckpoint(material.pubkey, checkpointDirtyRef.current)
+          if (changedDuringUpload && checkpointTimerRef.current === null && material.secretKey) {
+            checkpointTimerRef.current = window.setTimeout(() => {
+              checkpointTimerRef.current = null
+              if (isCurrent() && checkpointDirtyRef.current) void publishCheckpointNow()
+            }, DEVICE_SYNC_CHECKPOINT_DEBOUNCE_MS)
+          }
         }
       }
     },
@@ -968,9 +1030,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     if (!checkpointDirtyRef.current) savePendingCheckpoint(ownerPubkeyRef.current ?? '', true)
     checkpointDirtyRef.current = true
     if (!enabledRef.current || !checkpointHydratedRef.current) return
-    if (checkpointTimerRef.current !== null) {
-      window.clearTimeout(checkpointTimerRef.current)
-    }
+    if (checkpointTimerRef.current !== null || publishingCheckpointRef.current) return
     checkpointTimerRef.current = window.setTimeout(() => {
       checkpointTimerRef.current = null
       if (!enabledRef.current || !checkpointDirtyRef.current) return
@@ -983,8 +1043,9 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       if (!enabledRef.current) return false
       const material = identityManager.getMasterKeyMaterial()
       if (!material.secretKey && !allowExtensionPrompt) return false
+      const session = sessionRef.current
       const msgDigests = await computeLocalMsgDigests()
-      if (identityManager.getMasterKeyMaterial().pubkey !== material.pubkey) return false
+      if (session.signal.aborted || identityManager.getMasterKeyMaterial().pubkey !== material.pubkey) return false
       const packet: DeviceSyncHelloPacket = {
         v: 1,
         type: 'sync-hello',
@@ -1018,8 +1079,9 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       lastStateSentToPeerRef.current.set(key, now)
 
       const owner = identityManager.getMasterKeyMaterial().pubkey
+      const session = sessionRef.current
       const amailInfo = await getAmailExportInfo()
-      if (identityManager.getMasterKeyMaterial().pubkey !== owner) return false
+      if (session.signal.aborted || identityManager.getMasterKeyMaterial().pubkey !== owner) return false
       const callTranscriptsInfo = getCallTranscriptExportInfo()
       upsertSelfDeviceRecord(now)
       persistLocalJournal()
@@ -1117,6 +1179,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
   const applyMergedRemoteCrdt = useCallback(
     async (remoteState: DeviceSyncCrdtState): Promise<{ changed: boolean; itemsApplied: number }> => {
       const owner = identityManager.getMasterKeyMaterial().pubkey
+      const { signal } = sessionRef.current
       const { merged, changed, diff } = mergeCrdtStates(crdtRef.current, remoteState)
       let itemsApplied = 0
 
@@ -1194,6 +1257,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
         }
       }
 
+      if (signal.aborted || identityManager.getMasterKeyMaterial().pubkey !== owner) return { changed: false, itemsApplied: 0 }
       if (remoteState.callTranscripts?.payload && callTranscriptProviderRef.current) {
         try {
           const localDigest = callTranscriptProviderRef.current.exportSyncDigest()
@@ -1211,7 +1275,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       }
 
       if (identityManager.getMasterKeyMaterial().pubkey !== owner) return { changed: false, itemsApplied: 0 }
-      syncLinkedDevicesFromCrdt(changed ? merged : crdtRef.current)
+      syncLinkedDevicesFromCrdt(crdtRef.current)
 
       if (itemsApplied > 0 || changed) {
         recordSyncedActivity(itemsApplied)
@@ -1221,6 +1285,44 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     [applyRecentMessagesTail, syncLinkedDevicesFromCrdt, recordSyncedActivity, identityManager]
   )
 
+  const restoreCheckpoint = useCallback(async (
+    event: NostrEvent, material: SigningKeyMaterial, relays: string[], signal: AbortSignal,
+    allowExtensionPrompt = false
+  ) => {
+    const session = sessionRef.current
+    const generation = identityManager.getWipeGeneration()
+    const isCurrent = () => !signal.aborted && !session.signal.aborted && enabledRef.current &&
+      identityManager.getWipeGeneration() === generation && identityManager.getMasterKeyMaterial().pubkey === material.pubkey
+    if (!isCurrent()) return
+    const address = deviceCheckpointAddressOf(event)
+    if (!address || (restoredRef.current.get(address) ?? 0) > event.created_at) return
+    const result = await readCheckpoint(event, material,
+      (ids, accept) => fetchCheckpointParts(relayPool, relays, material.pubkey, ids, accept, signal),
+      allowExtensionPrompt, isCurrent)
+    if (!isCurrent() || (restoredRef.current.get(address) ?? 0) > event.created_at) return
+    const incomplete = incompleteRef.current
+    if (result.status === 'invalid') return
+    if (result.status === 'incomplete') {
+      if ((incomplete.get(address)?.created_at ?? 0) <= event.created_at) {
+        incomplete.delete(address)
+        incomplete.set(address, event)
+        if (incomplete.size > MAX_SYNCED_DEVICES * 2) incomplete.delete(incomplete.keys().next().value!)
+      }
+      setAwaitingCheckpoint(true)
+      return
+    }
+    if (address === deviceCheckpointAddress(material.pubkey, deviceIdRef.current)) {
+      rememberCheckpointTime(address, event.created_at)
+    }
+    if ((incomplete.get(address)?.created_at ?? 0) <= event.created_at) incomplete.delete(address)
+    setAwaitingCheckpoint(incomplete.size > 0)
+    restoredRef.current.set(address, event.created_at)
+    if (restoredRef.current.size > MAX_SYNCED_DEVICES * 2 + 1) {
+      restoredRef.current.delete(restoredRef.current.keys().next().value!)
+    }
+    await applyMergedRemoteCrdt(result.state)
+  }, [identityManager, relayPool, applyMergedRemoteCrdt])
+
   const requestMissingMessagesFromPeer = useCallback(
     async (peerDeviceId: string, remoteDigests: DeviceSyncMsgDigests, bypassCooldown = false) => {
       const owner = identityManager.getMasterKeyMaterial().pubkey
@@ -1228,9 +1330,11 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       const lastReq = lastReqSentToPeerRef.current.get(peerDeviceId) ?? 0
       if (!bypassCooldown && now - lastReq < SIBLING_REQ_COOLDOWN_MS) return
 
-      const { dmMap, serverMap, bitchatMap } = collectLocalMessageBuckets()
-      const localDigests = await computeLocalMsgDigests()
-      if (identityManager.getMasterKeyMaterial().pubkey !== owner) return
+      const session = sessionRef.current
+      const buckets = collectLocalMessageBuckets()
+      const { dmMap, serverMap, bitchatMap } = buckets
+      const localDigests = await computeLocalMsgDigests(buckets)
+      if (session.signal.aborted || identityManager.getMasterKeyMaterial().pubkey !== owner) return
       const blocked = new Set(snapshotRef.current.blockedPubkeys.map((p) => p.toLowerCase()))
       const scopes: DeviceSyncScopeRequest[] = []
 
@@ -1266,10 +1370,11 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
           localDigest.hash !== remoteDigest.hash ||
           (useVersions && localDigest.versionsHash !== remoteDigest.versionsHash)
         ) {
+          const serverVersions = remoteDigest.serverVersions === true
           const knownIds = (serverMap.get(scopeKey) ?? [])
-            .map((m) => (useVersions ? encodeServerKnownToken(m) : m.id))
+            .map(m => serverVersions ? computeServerMessageVersion(m) : useVersions ? encodeServerKnownToken(m) : m.id)
             .slice(-200)
-          scopes.push({ kind: 'server', key: scopeKey, knownIds })
+          scopes.push({ kind: 'server', key: scopeKey, knownIds, serverVersions })
         }
       }
 
@@ -1323,20 +1428,18 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
           ...(wantAmail ? { wantAmail: true } : {}),
           ...(wantCallTranscripts ? { wantCallTranscripts } : {}),
         }
-        for (const packet of buildMessageRequestPackets(req)) {
-          if (identityManager.getMasterKeyMaterial().pubkey !== owner) return
-          await publishEphemeralPacket(packet, false)
-        }
+        if (identityManager.getMasterKeyMaterial().pubkey === owner) await publishPacketBatch(buildMessageRequestPackets(req))
       }
     },
-    [collectLocalMessageBuckets, computeLocalMsgDigests, publishEphemeralPacket, identityManager]
+    [collectLocalMessageBuckets, computeLocalMsgDigests, publishPacketBatch, identityManager]
   )
 
   const handleIncomingWirePacket = useCallback(
     async (packet: DeviceSyncWirePacket) => {
       const own = identityManager.getMasterKeyMaterial().pubkey
       const device = deviceIdRef.current
-      const isCurrent = () => enabledRef.current && deviceIdRef.current === device &&
+      const { signal } = sessionRef.current
+      const isCurrent = () => !signal.aborted && enabledRef.current && deviceIdRef.current === device &&
         identityManager.getMasterKeyMaterial().pubkey === own
       if (!isCurrent()) return
       if (packet.deviceId === deviceIdRef.current) return
@@ -1346,7 +1449,9 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
 
       if (packet.type === 'sync-hello') {
         touchSiblingDevice(packet.deviceId, packet.deviceLabel, packet.nickname)
+        const newlyOnline = !lastPeerDigestsRef.current.has(packet.deviceId)
         lastPeerDigestsRef.current.set(packet.deviceId, packet.msgDigests)
+        if (newlyOnline && Date.now() - lastHelloSentAtRef.current > 1000) void broadcastHello(false)
         const localHash = computeCrdtStateHash(crdtRef.current)
         if (packet.stateHash !== localHash) {
           void sendStateToPeer(packet.deviceId, false)
@@ -1400,17 +1505,15 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
               },
               messages: missing,
             })
-            for (const chunk of chunks) {
-              if (!isCurrent()) return
-              await publishEphemeralPacket(chunk, false)
-            }
+            if (!isCurrent()) return
+            await publishPacketBatch(chunks)
           } else if (req.kind === 'server') {
             const msgs = serverMap.get(req.key)
             if (!msgs) continue
-            const knownEditAt = parseServerKnownTokens(req.knownIds)
-            const missing = msgs.filter(
-              (m) => !knownEditAt.has(m.id) || (m.editedAt ?? 0) > (knownEditAt.get(m.id) ?? 0)
-            )
+            const knownEditAt = req.serverVersions ? null : parseServerKnownTokens(req.knownIds)
+            const missing = msgs.filter(m => knownEditAt
+              ? !knownEditAt.has(m.id) || (m.editedAt ?? 0) > (knownEditAt.get(m.id) ?? 0)
+              : !known.has(computeServerMessageVersion(m)))
             if (missing.length === 0) continue
             const chunks = buildMessageChunkPackets({
               deviceId: deviceIdRef.current,
@@ -1419,10 +1522,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
               scopeKey: req.key,
               messages: missing,
             })
-            for (const chunk of chunks) {
-              if (!isCurrent()) return
-              await publishEphemeralPacket(chunk, false)
-            }
+            if (!isCurrent()) return
+            await publishPacketBatch(chunks)
           } else if (req.kind === 'bitchat') {
             const msgs = bitchatMap.get(req.key)
             if (!msgs) continue
@@ -1435,10 +1536,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
               scopeKey: req.key,
               messages: missing,
             })
-            for (const chunk of chunks) {
-              if (!isCurrent()) return
-              await publishEphemeralPacket(chunk, false)
-            }
+            if (!isCurrent()) return
+            await publishPacketBatch(chunks)
           }
         }
 
@@ -1454,10 +1553,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
               hash: amailInfo.hash,
               payload: amailInfo.payload,
             })
-            for (const chunk of chunks) {
-              if (!isCurrent()) return
-              await publishEphemeralPacket(chunk, false)
-            }
+            if (!isCurrent()) return
+            await publishPacketBatch(chunks)
           }
         }
 
@@ -1479,10 +1576,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
                 hash: computeJsonDigest(deltaPayload),
                 payload: deltaPayload,
               })
-              for (const chunk of chunks) {
-                if (!isCurrent()) return
-                await publishEphemeralPacket(chunk, false)
-              }
+              if (!isCurrent()) return
+              await publishPacketBatch(chunks)
             }
           } catch {
             // Ignore malformed delta transcript request
@@ -1651,10 +1746,11 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     [
       identityManager,
       touchSiblingDevice,
+      broadcastHello,
       sendStateToPeer,
       requestMissingMessagesFromPeer,
       collectLocalMessageBuckets,
-      publishEphemeralPacket,
+      publishPacketBatch,
       applyMergedRemoteCrdt,
       scheduleCheckpointPublish,
       getAmailExportInfo,
@@ -1673,6 +1769,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     stateRevisionRef.current = 0
     checkpointHydratedRef.current = false
     setCheckpointIssue(null)
+    setAwaitingCheckpoint(false)
     checkpointDirtyRef.current = hasPendingCheckpoint(pk)
     seenEventIdsRef.current.clear()
     amailTransfersRef.current.clear()
@@ -1809,13 +1906,11 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       (d) => d.lastSeenAt > 0 && Date.now() - d.lastSeenAt <= DEVICE_SYNC_ONLINE_TTL_MS
     )
     if (!hasOnlineSibling) return
-    if (msgSyncNotifyTimerRef.current !== null) {
-      window.clearTimeout(msgSyncNotifyTimerRef.current)
-    }
+    if (msgSyncNotifyTimerRef.current !== null) return
     msgSyncNotifyTimerRef.current = window.setTimeout(() => {
       msgSyncNotifyTimerRef.current = null
       void broadcastHello(false)
-    }, 1200)
+    }, 450)
   }, [msgActivitySignature, scheduleCheckpointPublish, broadcastHello])
 
   // Main live + offline catch-up subscriptions (kind: 25055 + kind: 30078)
@@ -1832,6 +1927,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     if (relays.length === 0) return
 
     let cancelled = false
+    const controller = new AbortController()
     checkpointHydratedRef.current = false
     const checkpoints = new Map<string, NostrEvent[]>()
     const checkpointEoses = new Set<string>()
@@ -1842,18 +1938,14 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       if (cancelled || checkpointHydratedRef.current || hydrating) return
       hydrating = true
       const events = [...checkpoints.values()].flat().sort((a,b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
-      for (const event of events) {
+      for (let i = 0; i < events.length; i += 3) {
         if (cancelled || identityManager.getMasterKeyMaterial().pubkey !== material.pubkey) return
-        seenEventIdsRef.current.add(event.id)
-        try {
-          const parsed = await parseDeviceSyncCheckpointEvent(event, material, false)
-          if (!cancelled && parsed && identityManager.getMasterKeyMaterial().pubkey === material.pubkey) {
-            await applyMergedRemoteCrdt(parsed)
-          }
-        } catch {
-          // A malformed or incompatible snapshot must not block other devices' recovery.
-        }
+        await Promise.allSettled(events.slice(i, i + 3).map(event => {
+          seenEventIdsRef.current.add(event.id)
+          return restoreCheckpoint(event, material, relays, controller.signal)
+        }))
       }
+      checkpoints.clear()
       if (!cancelled) {
         checkpointHydratedRef.current = true
         const selfId = deviceIdRef.current
@@ -1877,11 +1969,11 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
         checkpointEoseDone = true
         void applyHydratedCheckpoint()
       }
-    }, 2200)
+    }, 1000)
 
     const seq = ++subSeqRef.current
-    const unsubCheckpoint = relayPool.subscribe(
-      `agnostr-devsync-ckpt-${seq}`,
+    const checkpoint = watchRelayRead(
+      relayPool, `agnostr-devsync-ckpt-${seq}`,
       relays,
       deviceCheckpointFilters(pk),
       {
@@ -1893,12 +1985,9 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
             return
           }
           seenEventIdsRef.current.add(ev.id)
-          void parseDeviceSyncCheckpointEvent(ev, material, false).then((parsed) => {
-            if (!cancelled && parsed && identityManager.getMasterKeyMaterial().pubkey === pk) {
-              void applyMergedRemoteCrdt(parsed).catch(() => {})
-            }
-          }).catch(() => {})
+          void restoreCheckpoint(ev, material, relays, controller.signal).catch(() => {})
         },
+        onRelayReset: relay => { checkpointEoses.delete(relay) },
         onEose: (relay) => {
           if (cancelled || checkpointEoseDone) return
           checkpointEoses.add(relay)
@@ -1910,8 +1999,8 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       }
     )
 
-    const unsubLive = relayPool.subscribe(
-      `agnostr-devsync-live-${seq}`,
+    const live = watchRelayRead(
+      relayPool, `agnostr-devsync-live-${seq}`,
       relays,
       [
         {
@@ -1938,29 +2027,51 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       }
     )
 
-    // Initial boot hello (600ms grace for sockets to connect) + 45s periodic heartbeat
+    // Send the first digest promptly and refresh retained records on reconnect.
     const bootTimer = window.setTimeout(() => {
       if (!cancelled) void broadcastHello(false)
-    }, 600)
+    }, 250)
 
+    let retrying = false
     const retryCheckpoint = () => {
-      if (!cancelled && checkpointDirtyRef.current && checkpointHydratedRef.current && !publishingCheckpointRef.current) {
+      if (cancelled || navigator.onLine === false) return
+      if (checkpointDirtyRef.current && checkpointHydratedRef.current && !publishingCheckpointRef.current) {
         scheduleCheckpointPublish()
+      }
+      const pending = [...incompleteRef.current.values()]
+      if (!retrying && pending.length) {
+        retrying = true
+        void Promise.allSettled(pending.slice(0, 3).map(event =>
+          restoreCheckpoint(event, material, relays, controller.signal)
+        )).finally(() => { retrying = false })
       }
     }
     const intervalId = window.setInterval(() => {
-      if (!cancelled) void broadcastHello(false)
+      if (cancelled || document.hidden || navigator.onLine === false) return
+      void broadcastHello(false)
       retryCheckpoint()
     }, DEVICE_SYNC_HELLO_INTERVAL_MS)
 
-    const handleVisibility = () => {
-      if (cancelled || document.visibilityState !== 'visible') return
+    let lastRefresh = Date.now()
+    let hiddenAt = 0
+    const handleResume = () => {
+      if (cancelled || document.hidden || navigator.onLine === false) return
       retryCheckpoint()
-      if (Date.now() - lastHelloSentAtRef.current < 5_000) return
+      if (Date.now() - lastRefresh < 1500) return
+      lastRefresh = Date.now()
       void broadcastHello(false)
     }
-    document.addEventListener('visibilitychange', handleVisibility)
-    window.addEventListener('online', retryCheckpoint)
+    const handleHidden = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now()
+        if (checkpointHydratedRef.current && checkpointDirtyRef.current && !publishingCheckpointRef.current) {
+          void publishCheckpointNow()
+        }
+      } else if (Date.now() - hiddenAt > 15000) handleResume()
+    }
+    document.addEventListener('visibilitychange', handleHidden)
+    window.addEventListener('online', handleResume)
+    window.addEventListener('pageshow', handleResume)
 
     // Periodic 15s refresh of sibling online indicators (120s TTL)
     const onlineTick = window.setInterval(() => {
@@ -1985,16 +2096,18 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
 
     return () => {
       cancelled = true
+      controller.abort()
       window.clearTimeout(checkpointFallback)
       window.clearTimeout(bootTimer)
       window.clearInterval(intervalId)
       window.clearInterval(onlineTick)
       if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibility)
+        document.removeEventListener('visibilitychange', handleHidden)
       }
-      window.removeEventListener('online', retryCheckpoint)
-      unsubCheckpoint()
-      unsubLive()
+      window.removeEventListener('online', handleResume)
+      window.removeEventListener('pageshow', handleResume)
+      checkpoint.stop()
+      live.stop()
     }
   }, [
     enabled,
@@ -2002,7 +2115,9 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     identityManager,
     masterPubkey,
     identityVersion,
-    applyMergedRemoteCrdt,
+    restoreCheckpoint,
+    publishCheckpointNow,
+    deviceId,
     scheduleCheckpointPublish,
     handleIncomingWirePacket,
     broadcastHello,
@@ -2023,6 +2138,10 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
   const setEnabled = useCallback(
     (next: boolean) => {
       enabledRef.current = next
+      if (!next) {
+        sessionRef.current.abort()
+        setAwaitingCheckpoint(false)
+      }
       setEnabledState(next)
       saveDeviceSyncState({
         enabled: next,
@@ -2113,7 +2232,12 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     const relays = getSyncRelayUrlsRef.current()
     if (relays.length === 0) return
 
+    const { signal } = sessionRef.current
+    const wipe = identityManager.getWipeGeneration()
+    const isCurrent = () => !signal.aborted && enabledRef.current && identityManager.getWipeGeneration() === wipe &&
+      identityManager.getMasterKeyMaterial().pubkey === material.pubkey
     setIsSyncing(true)
+    relayPool.ensureRelaysAlive(relays, { staleMs: 15000 })
     try {
       const allowExt = material.mode === 'extension'
       // 1. Pull the retained kind:30078 checkpoints from all devices.
@@ -2126,10 +2250,12 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
           if (settled) return
           settled = true
           window.clearTimeout(timer)
+          signal.removeEventListener('abort', finish)
           unsub?.()
           resolve([...candidates.values()].flat().sort((a,b) => b.created_at - a.created_at || a.id.localeCompare(b.id)))
         }
-        const timer = window.setTimeout(finish, 2500)
+        const timer = window.setTimeout(finish, 4000)
+        signal.addEventListener('abort', finish, { once: true })
         unsub = relayPool.subscribe(
           `agnostr-devsync-manual-${++subSeqRef.current}`,
           relays,
@@ -2148,12 +2274,10 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
         )
       })
 
-      const isCurrent = () => enabledRef.current && identityManager.getMasterKeyMaterial().pubkey === material.pubkey
       for (const event of fetchedCheckpoint) {
         if (!isCurrent()) return
         try {
-          const parsed = await parseDeviceSyncCheckpointEvent(event, material, allowExt)
-          if (parsed && isCurrent()) await applyMergedRemoteCrdt(parsed)
+          await restoreCheckpoint(event, material, relays, signal, allowExt)
         } catch {
           // Ignore an unavailable snapshot but continue merging other devices.
         }
@@ -2161,17 +2285,18 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       if (!isCurrent()) return
       checkpointHydratedRef.current = true
 
-      // 2. Broadcast live hello + state & publish merged checkpoint
-      await broadcastHello(allowExt)
-      await sendStateToPeer(undefined, allowExt)
-      await publishCheckpointNow(allowExt)
+      if (allowExt) {
+        await publishCheckpointNow(true)
+      } else {
+        await Promise.allSettled([broadcastHello(), sendStateToPeer(undefined, false, true), publishCheckpointNow()])
+      }
     } finally {
       setIsSyncing(false)
     }
   }, [
     identityManager,
     relayPool,
-    applyMergedRemoteCrdt,
+    restoreCheckpoint,
     broadcastHello,
     sendStateToPeer,
     publishCheckpointNow,
@@ -2221,6 +2346,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       msgSyncNotifyTimerRef.current = null
     }
 
+    sessionRef.current.abort()
     clearDeviceSyncState()
     saveCustomDeviceLabel(null)
     const freshId = resetDeviceId()
@@ -2237,6 +2363,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
     stateRevisionRef.current = 0
     checkpointHydratedRef.current = false
     setCheckpointIssue(null)
+    setAwaitingCheckpoint(false)
     checkpointDirtyRef.current = false
     savePendingCheckpoint(ownerPubkeyRef.current ?? '', false)
     seenEventIdsRef.current.clear()
@@ -2269,6 +2396,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       onlineSiblingCount,
       lastSyncedAt,
       checkpointIssue,
+      awaitingCheckpoint,
       isSyncing,
       syncedItemsCount,
       syncNow,
@@ -2285,6 +2413,7 @@ export function useDeviceSync(options: UseDeviceSyncOptions): {
       onlineSiblingCount,
       lastSyncedAt,
       checkpointIssue,
+      awaitingCheckpoint,
       isSyncing,
       syncedItemsCount,
       syncNow,

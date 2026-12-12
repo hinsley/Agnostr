@@ -1,29 +1,44 @@
 # Same-profile device sync
 
-Device sync moves a bounded set of records between browsers signed in with the **same Nostr key**. It is not a full backup, a device-pairing protocol, or a way to copy a profile's signing key. Local profile switching and its browser-local vault are separate from this relay protocol.
+Browsers signed in with the **same Nostr key** can catch up at different times. A phone can publish its changes and go offline before the desktop connects. Recovery depends on at least one reachable relay retaining the signed, encrypted records. Keep independent backups of important history and your signing key.
 
-| Data | Behavior |
+| Data | What travels |
 | --- | --- |
-| Profile | Display nickname and Lightning receiving address; no wallet credentials or balances |
-| People | Trusted/blocked peers and labels, private notes, recent real DM nicknames and per-peer clear cutoffs |
-| Communities | Joined servers, custom order and channel metadata. Existing encrypted private communities share the room access material necessary for the same profile to open its joined rooms. |
-| BitChat | Pinned channels merge independently; conflicting reorders are last-writer-wins. Bounded message tails cover active/pinned scopes. Device-local long history is not a portable archive. |
-| DMs | Bounded conversation history; delivery status, existing reply references and reactions converge without replacing the message body. Older clients can still exchange new message IDs but do not negotiate mutable DM metadata. |
-| Agmail | Bounded mail and draft content including attachments' existing encrypted descriptors, contacts, folders, deletions, and timestamped folder sort preference. No relay/vault limits or read-receipt defaults copied. |
-| Device list | Display label and last synchronization/online timestamps. “Forget” removes a list entry, **not** cryptographic access. A device still possessing the profile key can reappear. |
+| Profile | Display nickname and public Lightning receiving address |
+| People | Trusted and blocked peers, private notes, labels, recent DM nicknames, read markers, and clear cutoffs |
+| Groups | Joined groups, order, channels, membership, access keys, and recent group messages. Current clients compare edits and reactions even on previously received messages. |
+| BitChat | Pinned channels, unpin records, order, and recent messages in active or pinned channels |
+| DMs | Recent conversations, delivery status, reply references, and reactions. Merging an existing ID preserves the original message body. |
+| Agmail | Up to 200 recent messages and drafts, attachment descriptors, contacts, folders, deletion records, and timestamped folder order preferences |
+| Calls | Finalized recent call transcripts when available |
+| Device list | Label and last seen and sync times. Forgetting a device removes the list entry. A device with the signing key can come back. |
 
-**Device-local by design:** translation/transcription model selections, runtime/accelerator, downloaded models and caches, automatic AI and language preferences, content filter preferences, appearance, active views/drafts outside Agmail, unread badges, permissions, audio/video devices, notification preferences, push endpoint and credentials, relay overrides, and provider/endpoint credentials. Wallet seeds, mint/Lightning signing or recovery material, proofs, and spending state must not enter sync; a public Lightning receiving address is separate from custody. Other independently synchronized Nostr applications/features aren't part of this protocol.
+Signing keys, wallet custody material, balances, provider credentials, push endpoints, AI and language preferences, model files, permissions, appearance, active views, unread badges, and relay overrides stay local. Sync never grants or revokes cryptographic access for a particular browser.
 
-## Transport, conflicts and practical limits
+## How changes reach another device
 
-- Relay events are signed by the profile key; content is NIP-44 encrypted back to that same key. Relays can still see the public key, sync kind, timing, sizes, and that the account is using sync. Nothing in the protocol authorizes just one device; withdraw access to the signing key if a device is lost. A conventional NIP-07 extension must support NIP-44; to avoid background prompts, extension mode is manual checkpoint sync only.
-- Devices exchange authenticated fingerprints and request bounded chunks when online. Checkpoints carry profile state and as much recent history as fits, preferring data without discarding core deletion records. Relay rejections leave a dirty checkpoint queued for the next successful reconnect/heartbeat. A checkpoint can be accepted by one relay and absent or stale on another. Startup checks multiple relay copies when available. Checkpoints use separate, pseudonymous relay addresses per device so one offline sibling cannot overwrite another sibling's recovery snapshot. New clients still read the old shared address; local-key clients also publish a best-effort mirror there for older clients. Legacy clients cannot publish durable independent snapshots until updated.
-- Most ordered lists/scalars are last-writer-wins, not field-by-field merges of simultaneous reorderings. BitChat pins separately retain membership and unpin tombstones; older apps only know about the projected list, so unpin on a current build when you need that operation to converge across devices. Meaningful clock skew can still distort the winner. Per-entry deletion cutoffs protect against stale histories; Agmail retains only a bounded tombstone history. Server and BitChat history is still primarily deduplicated by message ID; reactions not available directly from their relays are not fully reconciled as DM reactions are.
-- Recovery is **recent/best-effort**, not guaranteed: message scopes are capped, individual oversized records cannot be sent through current packets, and a large Agmail mailbox can exceed live transfer limits or fall outside the checkpoint. If even core state cannot fit in the encryption envelope it will not be published; it is not truncated silently. The next design milestone for full offline recovery is durable, independently replaceable shards with a manifest and explicit restore coverage/status. Do not solve capacity by silently dropping deletion records, private-room requirements or splitting wallet custody across devices.
-- Apple/browser permissions, physical devices, and real relay retention vary and are not asserted by offline tests. Regression tests cover encrypted same-key exchange, other-key rejection, bounded Unicode packet sizes, timestamp conflicts, and DM metadata. The browser test uses three isolated browsers signed in with one throwaway key, and a mock relay that replaces snapshots according to their address. Two browsers make different offline changes; a third restores both before live reconciliation. The test does not use production relays or existing identities.
+- Live devices exchange encrypted fingerprints and request missing records in bounded batches. The first greeting prompts a reply so a new sibling can catch up without waiting for the next 45-second heartbeat. The heartbeat pauses when the tab is hidden or offline.
+- Each local-key device publishes a replaceable kind 30078 checkpoint at its own pseudonymous address. Updates are grouped for 2.5 seconds and a pending update is attempted on hide. A failed write leaves a retry marker for reconnect, the next heartbeat, or a later launch.
+- A checkpoint that fits in 45,000 plaintext bytes stays in the original format. Larger states are compressed before NIP-44 encryption. Up to 32 KiB of compressed bytes fit inline. Larger snapshots use at most 12 signed encrypted parts and a signed encrypted index listing their event IDs. The receiver checks each signature, owner, address, timestamp, ID and final SHA-256 digest before applying the assembled snapshot.
+- Multipart uploads try four relay replicas at a time. A relay receives the index only after accepting every part. Each device alternates two sets of replaceable addresses so a failed upload leaves the last committed set intact. The receiver asks for missing pieces again, then retries incomplete transfers on reconnect or heartbeat. **Sync Now** also pulls the retained records.
+- Older clients can read a bounded compatibility copy at the shared address when it fits. That copy can omit whole group states while retaining the founder, current revision, keys, and routing details for relay recovery. Individual deletion records remain intact in any included group state.
+- Events are signed and encrypted to the same profile. Relays see the public key, event kinds, tags, sizes, and timing. NIP-07 extensions need NIP-44 support. They use manual sync and single-packet publication to avoid background prompts. Reading a large checkpoint may prompt once for each encrypted part.
+
+## Coverage and recovery limits
+
+Recent offline history covers up to 15 messages in each of 10 DMs, 12 messages in each of 10 group channels, and 10 messages in each of 6 BitChat channels. Live queries can exchange up to 150 recent messages in a scope. This leaves long-term device history local.
+
+The expanded checkpoint limit is 2 MiB and the compressed limit is 384 KiB. If optional archives exceed either bound, the app tries a smaller copy with profile, group, and recent-message records, then the core records alone. Settings reports reduced coverage, failed publication, and incomplete restores. If the core alone exceeds the bounds the device keeps the previous relay checkpoint and reports the issue.
+
+Most order and preference conflicts use timestamps. Clock skew can affect the winner. Channel pins also keep separate membership and removal timestamps. Per-peer clear cutoffs and bounded Agmail deletion records prevent stale copies from bringing back deleted data.
+
+## Local checks
+
+Run the unit suite with `npm run test:device-sync`. After building and starting a local preview, run the following checks in a second terminal.
 
 ```sh
-node --experimental-strip-types --test scripts/check-device-sync.mjs
-# In a second terminal, with npm run build and npm run preview already running:
 node --experimental-strip-types scripts/check-device-sync-ui.mjs http://127.0.0.1:4173/
+node --experimental-strip-types scripts/check-device-sync-ui.mjs http://127.0.0.1:4173/ --multipart
 ```
+
+The browser checks use three temporary Chrome profiles, a throwaway signing key, and a simulated relay. They exercise disjoint offline edits, rejected publication and restart, cold recovery, a dropped part, live metadata updates, and device-local model preferences. They leave real identities and production relays untouched.

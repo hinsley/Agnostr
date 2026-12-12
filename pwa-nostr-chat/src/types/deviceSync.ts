@@ -40,7 +40,8 @@ export interface DeviceSyncEngine {
   linkedDevices: LinkedDeviceInfo[]
   onlineSiblingCount: number
   lastSyncedAt: number | null
-  checkpointIssue: 'retry' | 'too-large' | null
+  checkpointIssue: 'retry' | 'too-large' | 'limited' | null
+  awaitingCheckpoint: boolean
   isSyncing: boolean
   syncedItemsCount: number
   syncNow: () => Promise<void>
@@ -193,7 +194,8 @@ export interface DeviceSyncScopeDigest {
   count: number
   latestTs: number
   hash: string
-  versionsHash?: string // mutable DM metadata, independent of the legacy ID digest
+  versionsHash?: string
+  serverVersions?: boolean
 }
 
 export interface DeviceSyncMsgDigests {
@@ -209,6 +211,7 @@ export interface DeviceSyncScopeRequest {
   key: string
   knownIds: string[]
   dmVersions?: boolean
+  serverVersions?: boolean
   sinceSec?: number
 }
 

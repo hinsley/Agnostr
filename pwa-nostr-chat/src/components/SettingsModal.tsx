@@ -2074,7 +2074,7 @@ export function SettingsModal({
                   <span>Encrypted Background Sync</span>
                 </span>
                 <span className="ag-set-toggle-desc">
-                  Sync groups, friends, notes, pins, Agmail, and recent messages. AI models, device settings, and Agwallet stay on this device.
+                  Encrypted copies let your other devices catch up later on groups, friends, notes, pins, Agmail, and recent messages. AI models, device settings, and Agwallet stay on this device.
                 </span>
               </div>
               <input
@@ -2217,11 +2217,18 @@ export function SettingsModal({
               )}
             </div>
 
+            {engine.deviceSync.enabled && engine.deviceSync.awaitingCheckpoint && (
+              <p className="ag-set-sync-empty" role="status">
+                Part of a device’s encrypted sync is missing. Agnostr will retry when it reconnects.
+              </p>
+            )}
             {engine.deviceSync.enabled && engine.deviceSync.checkpointIssue && (
               <p className="ag-set-sync-empty" role="status">
                 {engine.deviceSync.checkpointIssue === 'too-large'
                   ? 'This profile is too large for a relay checkpoint. Full offline recovery is unavailable.'
-                  : 'A relay didn’t accept the latest checkpoint. Agnostr will retry.'}
+                  : engine.deviceSync.checkpointIssue === 'limited'
+                    ? 'The latest relay copy includes profile and group records. Recent history exceeded the size limit.'
+                    : 'The relay copy is incomplete. Agnostr will retry.'}
               </p>
             )}
             {engine.deviceSync.linkedDevices.length > 0 && (
