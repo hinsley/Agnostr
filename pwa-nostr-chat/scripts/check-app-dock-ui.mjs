@@ -93,7 +93,9 @@ try {
   await wait(mobile => Boolean(document.querySelector(mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="apps"]')), mobile)
   await wait(() => document.querySelector('[data-selected-geohash]')?.dataset.selectedGeohash === '9q')
   const before = await run(inspect, mobile)
-  assert.deepEqual(before.map(b => b.label), ['Globe', 'People', 'Groups', 'Agora', 'Apps'])
+  assert.deepEqual(before.map(b => b.label), mobile
+    ? ['Globe', 'People', 'Groups', 'Agora', 'Apps'] : ['Globe', 'People', 'Agora', 'Apps'])
+  if (!mobile) assert.ok(await run(() => !!document.querySelector('[aria-label="Joined groups"] .ag-rail-add')))
   assert.ok(before.every(b => b.width >= 44 && b.height >= 43 && b.x >= 0 && b.end <= (mobile ? 320 : 1280)), JSON.stringify(before))
   const trigger = mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="apps"]'
   const opener = () => run(selector => {
@@ -135,6 +137,13 @@ try {
   await run(selector => document.querySelector(selector).click(), mobile ? '[data-mtab-id="dms"]' : '[data-rail-nav="people"]')
   await wait(() => location.hash === '#people')
   assert.deepEqual(await run(inspect, mobile), before)
+  if (!mobile) {
+    for (const width of [867, 868]) {
+      await cdp('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: false })
+      await wait(phone => Boolean(document.querySelector(phone ? '[data-mtab-id="apps"]' : '.ag-rail-add')), width === 867)
+      assert.equal((await run(inspect, width === 867)).some(b => b.label === 'Groups'), width === 867)
+    }
+  }
   console.log(`PASS ${mobile ? '320px phone' : 'desktop'}: stable order and positions, focus, preserved view, and workspace navigation`)
 } finally {
   ws?.close()

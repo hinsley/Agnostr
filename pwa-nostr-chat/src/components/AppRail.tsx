@@ -14,7 +14,6 @@ import {
   Plus,
   Search,
   Settings,
-  Users,
 } from 'lucide-react'
 import type { AgnostrEngine } from '../types/protocol'
 import type { ServerSummary } from '../types/servers'
@@ -44,7 +43,6 @@ export interface AppRailProps {
   aggregateUpdates?: number
   onSelectWorkspace: (workspace: ActiveWorkspace) => void
   onSelectChatTab: (tab: ListTab) => void
-  onSelectGroups?: () => void
   onSelectServer: (serverId: string) => void
   onOpenServerHub: (tab?: ServerHubTab) => void
   onOpenServerSettings: (serverId: string, tab?: ServerSettingsTab) => void
@@ -90,7 +88,6 @@ export const AppRail: React.FC<AppRailProps> = ({
   aggregateUpdates,
   onSelectWorkspace,
   onSelectChatTab,
-  onSelectGroups,
   onSelectServer,
   onOpenServerHub,
   onOpenServerSettings,
@@ -192,9 +189,6 @@ export const AppRail: React.FC<AppRailProps> = ({
   const isAgoraActive = workspace === 'agora'
   const isBitchatActive = workspace === 'chat' && listTab === 'bitchat'
   const isPeopleActive = workspace === 'chat' && listTab === 'dms'
-  const isGroupsActive = workspace === 'chat' && listTab === 'servers'
-  const groupUnread = engine.servers.totalServerUnread
-  const groupMentions = engine.servers.totalServerMentions
 
   const bitchatEnabled = bitchatEnabledProp ?? engine.bitchatEnabled
   const bitchatMentions = bitchatEnabled ? engine.totalGeoMentions : 0
@@ -427,30 +421,7 @@ export const AppRail: React.FC<AppRailProps> = ({
           </button>
         </div>
 
-        <div className="ag-rail-slot" role="listitem">
-          <button
-            type="button"
-            data-rail-nav="groups"
-            className={`ag-rail-app-tile ${isGroupsActive ? 'active' : ''}`}
-            onClick={() => {
-              onPlaySound?.('click')
-              if (onSelectGroups) onSelectGroups()
-              else onSelectChatTab('servers')
-            }}
-            aria-label="Groups"
-            aria-current={isGroupsActive ? 'page' : undefined}
-          >
-            <span className="ag-rail-indicator" aria-hidden="true" />
-            <Users size={18} strokeWidth={isGroupsActive ? 2.15 : 1.8} aria-hidden="true" />
-            <span className="ag-rail-app-label">Groups</span>
-            {groupMentions > 0 ? (
-              <span className="ag-rail-badge ping tabular" aria-label={`${groupMentions} group pings`}>{formatBadgeCount(groupMentions)}</span>
-            ) : groupUnread > 0 ? (
-              <span className="ag-rail-badge unread tabular" aria-label={`${groupUnread} unread group messages`}>{formatBadgeCount(groupUnread)}</span>
-            ) : null}
-          </button>
-        </div>
-        {/* 4. Agora */}
+        {/* 3. Agora */}
         <div className="ag-rail-slot" role="listitem">
           <button
             type="button"

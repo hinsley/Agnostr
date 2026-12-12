@@ -3319,7 +3319,6 @@ export function App() {
             aggregateUpdates={engine.aggregate.outdatedHostCount}
             onSelectWorkspace={handleSelectWorkspace}
             onSelectChatTab={handleSelectChatTab}
-            onSelectGroups={handleSelectGroups}
             onSelectServer={handleSelectServer}
             onOpenServerHub={handleOpenServerHub}
             onOpenServerSettings={handleOpenServerSettings}
