@@ -196,21 +196,36 @@ enum Commands {
     #[cfg(unix)]
     SshHostKey,
 
-    /// Carry SSH over an authenticated Aggregate connection (OpenSSH ProxyCommand).
+    /// Allow the owner to approve SSH clients on this host. Restart to apply.
     #[cfg(unix)]
-    SshProxy {
-        /// Destination Aggregate host npub or hexadecimal pubkey.
+    SshEnable,
+
+    /// Disable SSH and invalidate approved clients. Restart to apply.
+    #[cfg(unix)]
+    SshDisable,
+
+    /// Request approval in Aggregate and install a pinned OpenSSH alias.
+    #[cfg(unix)]
+    SshEnroll {
         #[arg(long)]
         host: String,
-        /// Mode-0600 file containing the owner’s Nostr nsec or hex secret.
+        #[arg(long, default_value = "my-aggregate")]
+        alias: String,
+        /// Verify the SSH fingerprint shown by Aggregate or the destination.
         #[arg(long)]
-        owner_key_file: PathBuf,
-        /// Signaling relays; use the same relays as the host.
+        fingerprint: String,
+        /// Store a new device key in a private file on a headless client without a keychain.
+        #[arg(long)]
+        file_store: bool,
         #[arg(long = "relay")]
         relays: Vec<String>,
-        /// Optional STUN/TURN URLs, matching the host setup.
-        #[arg(long = "ice-server")]
-        ice_servers: Vec<String>,
+    },
+
+    /// Carry SSH over an approved Aggregate connection (OpenSSH ProxyCommand).
+    #[cfg(unix)]
+    SshProxy {
+        #[arg(long)]
+        host: String,
     },
 
     /// Install and start aggregate-host as a background OS login service
@@ -273,6 +288,10 @@ fn build_presence_payload(
         "locality-v1".to_string(),
         "guest-invite".to_string(),
     ];
+    #[cfg(unix)]
+    if cfg.ssh.is_some() {
+        capabilities.push("ssh-v1".to_string());
+    }
     if cfg.cloud.quota_bytes > 0 {
         capabilities.push("cloud-v1".to_string());
     } else {
@@ -339,7 +358,7 @@ fn should_accept_disconnect_signal(
 }
 
 #[cfg(unix)]
-async fn recv_sigusr1(sig: &mut Option<tokio::signal::unix::Signal>) {
+async fn recv_unix_signal(sig: &mut Option<tokio::signal::unix::Signal>) {
     match sig {
         Some(s) => {
             s.recv().await;
@@ -349,7 +368,7 @@ async fn recv_sigusr1(sig: &mut Option<tokio::signal::unix::Signal>) {
 }
 
 #[cfg(not(unix))]
-async fn recv_sigusr1(_sig: &mut Option<()>) {
+async fn recv_unix_signal(_sig: &mut Option<()>) {
     std::future::pending::<()>().await;
 }
 
@@ -413,6 +432,10 @@ async fn run_daemon(
     let mut cloud_sessions = cloud_rtc::Sessions::new(&mut cfg, cfg_path);
     #[cfg(unix)]
     let mut ssh_sessions = ssh::Sessions::new(&cfg, cfg_path);
+    #[cfg(unix)]
+    if !ssh_sessions.enabled() {
+        cfg.ssh = None;
+    }
 
     let virtual_displays = Arc::new(StdMutex::new(VirtualDisplayManager::default()));
     let (displays_changed_tx, mut displays_changed_rx) =
@@ -438,6 +461,12 @@ async fn run_daemon(
     let mut active_session: Option<ActiveRtcSession> = None;
     let mut guest_invites = GuestInviteStore::default();
 
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(not(unix))]
+    let mut sigterm: Option<()> = None;
+    #[allow(unused_mut)]
+    let mut last_ssh: Option<String> = None;
     let mut replacement = None;
     loop {
         tokio::select! {
@@ -463,11 +492,12 @@ async fn run_daemon(
                     None => controls = None, // Failed UI must never stop hosting.
                 }
             }
+            _ = recv_unix_signal(&mut sigterm) => break,
             _ = tokio::signal::ctrl_c() => {
                 info!("Received shutdown signal, closing Aggregate host");
                 break;
             }
-            _ = recv_sigusr1(&mut sigusr1) => {
+            _ = recv_unix_signal(&mut sigusr1) => {
                 let _ = service::consume_local_disconnect_request(cfg_path);
                 #[cfg(unix)]
                 ssh_sessions.disconnect();
@@ -482,6 +512,11 @@ async fn run_daemon(
                 .await;
             }
             _ = disconnect_poll.tick() => {
+                #[cfg(unix)]
+                if ssh_sessions.connected() != last_ssh.as_deref() {
+                    last_ssh = ssh_sessions.connected().map(str::to_owned);
+                    service::write_status(cfg_path, active_session.is_some(), last_ssh.as_deref());
+                }
                 if service::consume_local_disconnect_request(cfg_path) {
                     #[cfg(unix)]
                     ssh_sessions.disconnect();
@@ -502,7 +537,7 @@ async fn run_daemon(
                         sess.notify_guest_ended_once("ended");
                         sess.close().await;
                         active_session = None;
-                        service::write_daemon_status(cfg_path, false);
+                        service::write_status(cfg_path, false, last_ssh.as_deref());
                     }
                 }
                 publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
@@ -516,19 +551,21 @@ async fn run_daemon(
                         active_session = None;
                     }
                 }
-                service::write_daemon_status(cfg_path, active_session.is_some());
+                service::write_status(cfg_path, active_session.is_some(), last_ssh.as_deref());
                 publish_presence(&pool, &cfg, active_session.is_some(), &virtual_displays);
             }
             incoming = inbound_rx.recv() => {
                 let Some(inbound) = incoming else { break };
                 match inbound.payload {
-                    SignalPayload::SshOffer { v, session_id, sdp, ts } => {
+                    SignalPayload::SshOffer { .. } => {
                         #[cfg(unix)]
-                        if inbound.is_owner {
-                            ssh_sessions.offer(&cfg, &pool, v, session_id, sdp, ts);
-                        }
+                        ssh_sessions.offer(&cfg, &pool, inbound);
+                    }
+                    control @ (SignalPayload::SshEnroll { .. } | SignalPayload::SshManage { .. }) => {
+                        #[cfg(unix)]
+                        ssh_sessions.control(&pool, &inbound.sender_pubkey, control).await;
                         #[cfg(not(unix))]
-                        let _ = (v, session_id, sdp, ts);
+                        let _ = control;
                     }
                     offer @ (SignalPayload::CloudOffer { .. } | SignalPayload::PickupOffer { .. }) => {
                         cloud_sessions.offer(&cfg, &pool, inbound.sender_pubkey, offer);
@@ -603,7 +640,7 @@ async fn run_daemon(
                                         );
                                         prev_guest.notify_guest_ended_once("ended");
                                         prev_guest.close().await;
-                                        service::write_daemon_status(cfg_path, false);
+                                        service::write_status(cfg_path, false, last_ssh.as_deref());
                                         publish_presence(&pool, &cfg, false, &virtual_displays);
                                     }
                                 }
@@ -666,7 +703,7 @@ async fn run_daemon(
                                 sess.close().await;
                                 active_session = None;
                                 terminated_active = true;
-                                service::write_daemon_status(cfg_path, false);
+                                service::write_status(cfg_path, false, last_ssh.as_deref());
                                 publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
@@ -699,7 +736,7 @@ async fn run_daemon(
                         create_virtual_display,
                         ..
                     } => {
-                        service::write_daemon_status(cfg_path, active_session.is_some());
+                        service::write_status(cfg_path, active_session.is_some(), last_ssh.as_deref());
                         let (view_only, claimed_invite_id) = if inbound.is_owner {
                             info!(
                                 session_id = %session_id,
@@ -865,7 +902,7 @@ async fn run_daemon(
                                     );
                                 }
                                 active_session = Some(sess);
-                                service::write_daemon_status(cfg_path, true);
+                                service::write_status(cfg_path, true, last_ssh.as_deref());
                                 publish_presence(&pool, &cfg, true, &virtual_displays);
                             }
                             Err(err) => {
@@ -903,7 +940,7 @@ async fn run_daemon(
                                         vec![],
                                     );
                                 }
-                                service::write_daemon_status(cfg_path, false);
+                                service::write_status(cfg_path, false, last_ssh.as_deref());
                                 publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         }
@@ -964,11 +1001,11 @@ async fn run_daemon(
                                 sess.notify_guest_ended_once("ended");
                                 sess.close().await;
                                 active_session = None;
-                                service::write_daemon_status(cfg_path, false);
+                                service::write_status(cfg_path, false, last_ssh.as_deref());
                                 publish_presence(&pool, &cfg, false, &virtual_displays);
                             }
                         } else if is_wildcard {
-                            service::write_daemon_status(cfg_path, false);
+                            service::write_status(cfg_path, false, last_ssh.as_deref());
                             publish_presence(&pool, &cfg, false, &virtual_displays);
                         }
                     }
@@ -1041,6 +1078,9 @@ async fn run_daemon(
                         });
                     }
                     SignalPayload::Presence { .. }
+                    | SignalPayload::SshEnrollment { .. }
+                    | SignalPayload::SshAccess { .. }
+                    | SignalPayload::SshBusy { .. }
                     | SignalPayload::SshAnswer { .. }
                     | SignalPayload::CloudAnswer { .. }
                     | SignalPayload::ConnectAnswer { .. }
@@ -1073,8 +1113,17 @@ async fn run_daemon(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let default_level = if cli.verbose { "debug" } else { "info" };
+    #[cfg(unix)]
+    let quiet_client = !cli.verbose && matches!(cli.command.as_ref(),
+        Some(Commands::SshProxy { .. } | Commands::SshEnroll { .. }));
+    #[cfg(not(unix))]
+    let quiet_client = false;
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("aggregate_host={default_level},warn")));
+        .unwrap_or_else(|_| if quiet_client {
+            EnvFilter::new("error")
+        } else {
+            EnvFilter::new(format!("aggregate_host={default_level},warn"))
+        });
     tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(filter).init();
 
     let cfg_path = match cli.config {
@@ -1119,9 +1168,35 @@ async fn main() -> Result<()> {
         #[cfg(unix)]
         Commands::SshHostKey => ssh::print_host_key(&cfg_path),
         #[cfg(unix)]
-        Commands::SshProxy { host, owner_key_file, relays, ice_servers } => {
-            ssh::proxy(host, &owner_key_file, relays, ice_servers).await
+        action @ (Commands::SshEnable | Commands::SshDisable) => {
+            let enable = matches!(action, Commands::SshEnable);
+            let mut cfg = HostConfig::load(&cfg_path)?;
+            if enable {
+                anyhow::ensure!(cfg.ssh.is_none(), "SSH already enabled");
+                ssh::enable(&mut cfg, &cfg_path)?;
+            } else {
+                cfg.ssh = None;
+            }
+            cfg.save(&cfg_path)?;
+            println!(
+                "SSH {} in configuration. Restart Aggregate Host to apply.",
+                if enable { "enabled" } else { "disabled" }
+            );
+            if enable {
+                ssh::print_host_key(&cfg_path)?;
+            }
+            Ok(())
         }
+        #[cfg(unix)]
+        Commands::SshEnroll {
+            host,
+            alias,
+            fingerprint,
+            file_store,
+            relays,
+        } => ssh::enroll(&cfg_path, host, alias, fingerprint, file_store, relays).await,
+        #[cfg(unix)]
+        Commands::SshProxy { host } => ssh::proxy(host).await,
         Commands::InstallService => {
             let _ = HostConfig::load(&cfg_path)?;
             let msg = service::install_service(&cfg_path)?;
@@ -1176,12 +1251,15 @@ async fn main() -> Result<()> {
             println!("  Service:     {}", service::service_status());
             let live_daemon = service::read_live_daemon_permission_status(&cfg_path);
             if let Some(ref live) = live_daemon {
+                if let Some(client) = &live.ssh_client {
+                    println!("  SSH client:  {client}");
+                }
                 println!(
-                    "  Session:     {} (daemon pid {})",
+                    "  Desktop:     {} (daemon pid {})",
                     if live.active_session {
                         "Active remote session"
                     } else {
-                        "Idle (no active remote session)"
+                        "Idle"
                     },
                     live.pid
                 );
@@ -1238,6 +1316,15 @@ async fn main() -> Result<()> {
                     println!("  Device ID:   {}", cfg.device_id);
                     println!("  Host npub:   {}", cfg.host_npub()?);
                     println!("  Owner npub:  {}", cfg.owner_npub()?);
+                    #[cfg(unix)]
+                    println!(
+                        "  SSH config:  {}",
+                        if cfg.ssh.is_some() {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        }
+                    );
                     println!("  Relays:      {}", cfg.relays.join(", "));
                     println!(
                         "  Cloud limit: {} bytes (0 disables hosting)",

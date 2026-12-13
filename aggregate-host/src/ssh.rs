@@ -1,18 +1,24 @@
-//! Owner-only SSH over authenticated Aggregate signaling and a dedicated data channel.
-use crate::cloud_rtc::create_peer;
-use crate::config::{default_stun_servers, normalize_relays, HostConfig};
-use crate::crypto::{
-    generate_random_hex, nip44_conversation_key, parse_pubkey_hex, pubkey_hex_from_secret,
-};
+//! Only a device approved by the host owner can open an SSH session.
+mod access;
+mod client;
+mod network;
+use crate::cloud::is_hex;
+use crate::config::HostConfig;
+use crate::crypto::generate_random_hex;
+use crate::nostr_signal::InboundSignal;
 use crate::nostr_signal::{now_unix_ms, NostrSignalPool, SignalPayload};
+pub use access::enable;
+use access::Access;
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
+pub use client::{enroll, proxy};
+use network::{Network, Relay};
 use russh::keys::{ssh_key::LineEnding, Algorithm, PrivateKey};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -48,7 +54,9 @@ fn private_file(path: &Path) -> Result<File> {
         .open(path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+        meta.is_file()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.permissions().mode() & 0o077 == 0,
         "key file must be private (chmod 600)"
     );
     Ok(file)
@@ -62,13 +70,22 @@ fn secret_text(path: &Path, max: u64) -> Result<Zeroizing<String>> {
 }
 
 pub(crate) fn unprivileged() -> bool {
-    // SAFETY: these calls return process IDs and do not dereference pointers.
     unsafe { libc::getuid() != 0 && libc::geteuid() != 0 && libc::getuid() == libc::geteuid() }
 }
 
 pub fn print_host_key(cfg_path: &Path) -> Result<()> {
     ensure!(unprivileged(), "run as the ordinary Aggregate Host account");
     let cfg = HostConfig::load(cfg_path)?;
+    let key = ensure_host_key(cfg_path)?;
+    println!(
+        "aggregate-{} {}",
+        cfg.host_pubkey,
+        key.public_key().to_openssh()?
+    );
+    Ok(())
+}
+
+fn ensure_host_key(cfg_path: &Path) -> Result<PrivateKey> {
     let path = key_path(cfg_path);
     if !path.exists() {
         let key = PrivateKey::random(&mut ssh_rand::rng(), Algorithm::Ed25519)?;
@@ -85,13 +102,7 @@ pub fn print_host_key(cfg_path: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    let key = load_host_key(&path)?;
-    println!(
-        "aggregate-{} {}",
-        cfg.host_pubkey,
-        key.public_key().to_openssh()?
-    );
-    Ok(())
+    load_host_key(&path)
 }
 
 fn load_host_key(path: &Path) -> Result<PrivateKey> {
@@ -117,101 +128,6 @@ fn data_only(sdp: &str) -> bool {
         .next()
         .is_some_and(|l| l.starts_with("m=application "))
         && lines.next().is_none()
-}
-
-pub struct Sessions {
-    config: Option<Arc<russh::server::Config>>,
-    attempted: HashMap<String, u64>,
-    active: Option<JoinHandle<()>>,
-    stop: watch::Sender<()>,
-}
-
-impl Sessions {
-    pub fn new(host: &HostConfig, path: &Path) -> Self {
-        let config = host
-            .ssh_enabled
-            .then(|| -> Result<_> {
-                ensure!(unprivileged(), "SSH cannot run in a privileged daemon");
-                Ok(crate::ssh_shell::config(load_host_key(&key_path(path))?))
-            })
-            .and_then(|result| match result {
-                Ok(cfg) => Some(cfg),
-                Err(err) => {
-                    tracing::warn!("Aggregate SSH disabled: {err}");
-                    None
-                }
-            });
-        Self {
-            config,
-            attempted: HashMap::new(),
-            active: None,
-            stop: watch::channel(()).0,
-        }
-    }
-
-    pub fn offer(
-        &mut self,
-        host: &HostConfig,
-        pool: &NostrSignalPool,
-        v: u8,
-        sid: String,
-        sdp: String,
-        ts: u64,
-    ) {
-        let Some(config) = self.config.clone() else {
-            return;
-        };
-        if v != 1 || !fresh(ts) || !crate::cloud::is_hex(&sid, 32) || !data_only(&sdp) {
-            return;
-        }
-        self.attempted.retain(|_, expiry| now_unix_ms() <= *expiry);
-        if self.attempted.len() >= 64
-            || self.attempted.contains_key(&sid)
-            || self.active.as_ref().is_some_and(|task| !task.is_finished())
-        {
-            return;
-        }
-        self.attempted
-            .insert(sid.clone(), ts.saturating_add(WINDOW_MS));
-        let owner = host.owner_pubkey.clone();
-        let ice = host.ice_servers.clone();
-        let pool = pool.clone();
-        let mut stop = self.stop.subscribe();
-        self.active = Some(tokio::spawn(async move {
-            let Ok(pc) = create_peer(ice).await else {
-                return;
-            };
-            let result = tokio::select! {
-                _ = stop.changed() => Ok(()),
-                res = timeout(MAX_SESSION, async {
-                    let wire = timeout(CONNECT, host_handshake(&pc, &pool, &owner, sid, sdp)).await??;
-                    tracing::info!(%owner, "Authenticated Aggregate SSH transport opened");
-                    let (stream, bridge) = tokio::io::duplex(64 * 1024);
-                    let (r, w) = io::split(bridge);
-                    let run = async {
-                        let (_, session) = russh::server::start_stream(config, stream, crate::ssh_shell::Shell::default()).await?;
-                        session.await?;
-                        Ok::<(), anyhow::Error>(())
-                    };
-                    tokio::try_join!(wire.pump(r, w), run).map(|_| ())
-                }) => res.unwrap_or_else(|e| Err(e.into())),
-            };
-            let _ = timeout(Duration::from_secs(2), pc.close()).await;
-            if let Err(e) = result {
-                tracing::debug!("Aggregate SSH session ended: {e}");
-            }
-        }));
-    }
-
-    pub fn disconnect(&self) {
-        self.stop.send_replace(());
-    }
-    pub async fn shutdown(self) {
-        self.disconnect();
-        if let Some(task) = self.active {
-            let _ = task.await;
-        }
-    }
 }
 
 struct Wire {
@@ -295,22 +211,271 @@ impl Wire {
             Ok(())
         };
         tokio::select! {
-            result = async { tokio::try_join!(outgoing, incoming).map(|_| ()) } => result,
+            result = outgoing => result,
+            result = incoming => result,
             _ = self.closed.changed() => Ok(()),
         }
     }
 }
 
-async fn host_handshake(
-    pc: &RTCPeerConnection,
-    pool: &NostrSignalPool,
-    owner: &str,
-    sid: String,
-    sdp: String,
-) -> Result<Wire> {
-    // SDP and its ephemeral DTLS fingerprint came from the owner’s signed,
-    // encrypted Nostr offer. WebRTC verifies possession of that DTLS key.
-    let (tx, mut rx) = mpsc::channel(1);
+async fn gather(pc: &RTCPeerConnection, desc: RTCSessionDescription) -> Result<String> {
+    let mut done = pc.gathering_complete_promise().await;
+    pc.set_local_description(desc).await?;
+    let _ = timeout(Duration::from_secs(6), done.recv()).await;
+    let desc = pc.local_description().await.context("missing local SDP")?;
+    ensure!(data_only(&desc.sdp), "invalid SSH SDP");
+    Ok(desc.sdp)
+}
+
+enum Transport {
+    Direct(Wire),
+    Relayed(Box<Relay>),
+}
+
+impl Transport {
+    async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        self,
+        pc: Option<&RTCPeerConnection>,
+        read: R,
+        write: W,
+    ) -> Result<()> {
+        match self {
+            Self::Direct(wire) => {
+                use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
+                let pc = pc.context("missing SSH connection")?;
+                let lost = async {
+                    loop {
+                        if matches!(
+                            pc.connection_state(),
+                            State::Disconnected | State::Failed | State::Closed
+                        ) {
+                            return;
+                        }
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                };
+                tokio::select! {
+                    result = wire.pump(read, write) => result,
+                    _ = lost => bail!("SSH connection lost"),
+                }
+            }
+            Self::Relayed(relay) => relay.pump(read, write).await,
+        }
+    }
+}
+
+struct Active {
+    client: String,
+    task: JoinHandle<()>,
+    connected: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub struct Sessions {
+    access: Option<Access>,
+    attempted: HashMap<String, u64>,
+    active: Option<Active>,
+    stop: watch::Sender<()>,
+}
+
+impl Sessions {
+    pub fn new(host: &HostConfig, path: &Path) -> Self {
+        let access =
+            host.ssh
+                .as_ref()
+                .and_then(|settings| match Access::load(host, path, settings) {
+                    Ok(access) => Some(access),
+                    Err(err) => {
+                        tracing::warn!("Aggregate SSH disabled: {err}");
+                        None
+                    }
+                });
+        Self {
+            access,
+            attempted: HashMap::new(),
+            active: None,
+            stop: watch::channel(()).0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.access.is_some()
+    }
+
+    fn active_client(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .filter(|a| !a.task.is_finished())
+            .map(|a| a.client.as_str())
+    }
+
+    pub fn connected(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .filter(|a| a.connected.load(std::sync::atomic::Ordering::Acquire))?;
+        self.active_client()
+    }
+
+    pub fn offer(&mut self, host: &HostConfig, pool: &NostrSignalPool, inbound: InboundSignal) {
+        let Some(access) = self.access.as_ref() else {
+            return;
+        };
+        let SignalPayload::SshOffer {
+            v: 1,
+            session_id: sid,
+            grant_id,
+            relay,
+            sdp,
+            ts,
+        } = inbound.payload
+        else {
+            return;
+        };
+        let client = inbound.sender_pubkey;
+        if !access.permits(&client, &grant_id) || !fresh(ts) || !is_hex(&sid, 32) {
+            return;
+        }
+        let network = access.network.clone();
+        let fallback = relay.is_some() && relay == network.relay_id();
+        if !(data_only(&sdp) || sdp.is_empty() && fallback) || network.relay_only && !fallback {
+            return;
+        }
+        self.attempted.retain(|_, expiry| now_unix_ms() <= *expiry);
+        if self.attempted.len() >= 64 || self.attempted.contains_key(&sid) {
+            return;
+        }
+        if self.active_client().is_some() {
+            if self.connected().is_some() {
+                let _ = pool.publish_payload_to(
+                    &client,
+                    &SignalPayload::SshBusy {
+                        v: 1,
+                        session_id: sid,
+                        ts: now_unix_ms(),
+                    },
+                    vec![],
+                );
+            }
+            return;
+        }
+        self.attempted
+            .insert(sid.clone(), ts.saturating_add(WINDOW_MS));
+        let config = access.config.clone();
+        let pool = pool.clone();
+        let host = host.host_pubkey.clone();
+        let mut stop = self.stop.subscribe();
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = connected.clone();
+        let peer = client.clone();
+        let task = tokio::spawn(async move {
+            let mut pc = None;
+            let run = async {
+                let wire = timeout(CONNECT, async {
+                    let mut incoming = None;
+                    let mut answer = String::new();
+                    if !network.relay_only && !sdp.is_empty() {
+                        pc = Some(network.peer().await?);
+                        let rtc = pc.as_ref().unwrap();
+                        incoming = Some(accept_channel(rtc));
+                        rtc.set_remote_description(RTCSessionDescription::offer(sdp)?)
+                            .await?;
+                        answer = gather(rtc, rtc.create_answer(None).await?).await?;
+                    }
+                    let nonce = fallback.then(|| generate_random_hex(32));
+                    let reply = SignalPayload::SshAnswer {
+                        v: 1,
+                        session_id: sid.clone(),
+                        relay_nonce: nonce.clone(),
+                        sdp: answer,
+                        ts: now_unix_ms(),
+                    };
+                    pool.publish_payload_to(&peer, &reply, vec![])?;
+                    let direct = async {
+                        let Some(mut rx) = incoming else {
+                            return std::future::pending().await;
+                        };
+                        let mut wire = rx.recv().await.context("missing SSH channel")?;
+                        wire.open().await?;
+                        let ready = wire.frames.recv().await.context("SSH peer closed")?;
+                        ensure!(ready.as_ref() == [2], "invalid SSH channel preface");
+                        Ok::<_, anyhow::Error>(Transport::Direct(wire))
+                    };
+                    let relay = async {
+                        let Some(nonce) = nonce else {
+                            return std::future::pending().await;
+                        };
+                        if pc.is_some() {
+                            sleep(Duration::from_secs(7)).await;
+                        }
+                        let stream = Relay::connect(
+                            &network,
+                            &inbound.conversation_key,
+                            &peer,
+                            &host,
+                            &sid,
+                            &nonce,
+                            true,
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>(Transport::Relayed(Box::new(stream)))
+                    };
+                    tokio::pin!(direct, relay);
+                    let mut retry = tokio::time::interval(Duration::from_secs(2));
+                    retry.tick().await;
+                    loop {
+                        tokio::select! {
+                            wire = &mut direct => break wire,
+                            wire = &mut relay => break wire,
+                            _ = retry.tick() => pool.publish_payload_to(&peer, &reply, vec![])?,
+                        }
+                    }
+                })
+                .await??;
+                tracing::info!(client=%peer, "Authenticated Aggregate SSH transport opened");
+                let (stream, bridge) = io::duplex(64 * 1024);
+                let (r, w) = io::split(bridge);
+                let ssh = async {
+                    let handler = crate::ssh_shell::Shell::new(status);
+                    let (_, session) = russh::server::start_stream(config, stream, handler).await?;
+                    session.await?;
+                    Ok::<(), anyhow::Error>(())
+                };
+                tokio::try_join!(wire.pump(pc.as_ref(), r, w), ssh).map(|_| ())
+            };
+            let result = tokio::select! {
+                _ = stop.changed() => Ok(()),
+                res = timeout(MAX_SESSION, run) => res.unwrap_or_else(|e| Err(e.into())),
+            };
+            if let Some(pc) = pc {
+                let _ = timeout(Duration::from_secs(2), pc.close()).await;
+            }
+            if let Err(err) = result {
+                tracing::debug!("Aggregate SSH session ended: {err}");
+            }
+        });
+        self.active = Some(Active {
+            client,
+            task,
+            connected,
+        });
+    }
+
+    pub fn disconnect(&self) {
+        self.stop.send_replace(());
+    }
+    pub async fn shutdown(mut self) {
+        self.end_session().await;
+    }
+
+    async fn end_session(&mut self) {
+        self.disconnect();
+        if let Some(active) = self.active.take() {
+            let _ = active.task.await;
+        }
+    }
+}
+
+fn accept_channel(pc: &RTCPeerConnection) -> mpsc::Receiver<Wire> {
+    let (tx, rx) = mpsc::channel(1);
     let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
     pc.on_data_channel(Box::new(move |dc| {
         let tx = tx.clone();
@@ -328,106 +493,7 @@ async fn host_handshake(
             let _ = tx.send(Wire::attach(dc).await).await;
         })
     }));
-    pc.set_remote_description(RTCSessionDescription::offer(sdp)?)
-        .await?;
-    let answer = pc.create_answer(None).await?;
-    let sdp = gather(pc, answer).await?;
-    pool.publish_payload_to(
-        owner,
-        &SignalPayload::SshAnswer {
-            v: 1,
-            session_id: sid,
-            sdp,
-            ts: now_unix_ms(),
-        },
-        vec![],
-    )?;
-    let wire = rx.recv().await.context("missing SSH channel")?;
-    wire.open().await?;
-    Ok(wire)
-}
-
-async fn gather(pc: &RTCPeerConnection, desc: RTCSessionDescription) -> Result<String> {
-    let mut done = pc.gathering_complete_promise().await;
-    pc.set_local_description(desc).await?;
-    let _ = timeout(Duration::from_secs(6), done.recv()).await;
-    let desc = pc.local_description().await.context("missing local SDP")?;
-    ensure!(data_only(&desc.sdp), "invalid SSH SDP");
-    Ok(desc.sdp)
-}
-
-pub async fn proxy(
-    host: String,
-    owner_file: &Path,
-    relays: Vec<String>,
-    ice: Vec<String>,
-) -> Result<()> {
-    let host = parse_pubkey_hex(&host)?;
-    let input = secret_text(owner_file, 512)?;
-    let secret = if input.trim().to_ascii_lowercase().starts_with("nsec1") {
-        let (hrp, key) = bech32::decode(input.trim()).context("invalid nsec")?;
-        let key = Zeroizing::new(key);
-        ensure!(hrp.as_str() == "nsec" && key.len() == 32, "invalid nsec");
-        Zeroizing::new(hex::encode(&*key))
-    } else {
-        Zeroizing::new(input.trim().to_string())
-    };
-    let owner = pubkey_hex_from_secret(&secret)?;
-    ensure!(host != owner, "the owner key is not the Aggregate host key");
-    let key = nip44_conversation_key(&secret, &host)?;
-    let (pool, mut inbound, _workers) = NostrSignalPool::start(
-        normalize_relays(&relays),
-        secret.to_string(),
-        owner,
-        host.clone(),
-        key,
-    );
-    let pc = create_peer(if ice.is_empty() {
-        default_stun_servers()
-    } else {
-        ice
-    })
-    .await?;
-    let result = async {
-        let dc = pc.create_data_channel(LABEL, None).await?;
-        let wire = Wire::attach(dc).await;
-        let sid = generate_random_hex(16);
-        let offer = gather(&pc, pc.create_offer(None).await?).await?;
-        let payload = SignalPayload::SshOffer { v: 1, session_id: sid.clone(), sdp: offer, ts: now_unix_ms() };
-        let answer = timeout(CONNECT, async {
-            let mut resends = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                tokio::select! {
-                    _ = resends.tick() => pool.publish_payload(&payload, vec![])?,
-                    msg = inbound.recv() => {
-                        let signal = msg.context("no signaling relays")?;
-                        if signal.is_owner && signal.sender_pubkey == host {
-                            if let SignalPayload::SshAnswer { v: 1, session_id, sdp, ts } = signal.payload {
-                                if session_id == sid && fresh(ts) && data_only(&sdp) { break Ok::<_, anyhow::Error>(sdp); }
-                            }
-                        }
-                    }
-                }
-            }
-        }).await.context("SSH host did not answer; check opt-in, host key and relays")??;
-        pc.set_remote_description(RTCSessionDescription::answer(answer)?).await?;
-        timeout(CONNECT, wire.open()).await.context("SSH data channel did not open")??;
-        drop(pool);
-        // tokio's stdin uses an uncancellable blocking runtime job. A detached
-        // OS thread lets the ProxyCommand exit promptly on a remote close.
-        let (reader, mut writer) = io::duplex(CHUNK * 2);
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
-            let mut src = std::io::stdin().lock();
-            let mut buf = [0; CHUNK];
-            while let Ok(n) = src.read(&mut buf) {
-                if n == 0 || runtime.block_on(writer.write_all(&buf[..n])).is_err() { break; }
-            }
-        });
-        wire.pump(reader, io::stdout()).await
-    }.await;
-    let _ = timeout(Duration::from_secs(2), pc.close()).await;
-    result
+    rx
 }
 
 #[cfg(test)]
@@ -444,13 +510,5 @@ mod tests {
         ));
         assert!(fresh(now_unix_ms()));
         assert!(!fresh(now_unix_ms() - WINDOW_MS - 1));
-        assert!(!crate::nostr_signal::is_payload_allowed_for_non_owner(
-            &SignalPayload::SshOffer {
-                v: 1,
-                session_id: "x".into(),
-                sdp: String::new(),
-                ts: now_unix_ms()
-            }
-        ));
     }
 }

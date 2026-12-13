@@ -53,7 +53,7 @@ pub(super) async fn show(
                     let menu = Menu::new();
                     menu.append(&MenuItem::new(TITLE, false, None))?;
                     menu.append(&PredefinedMenuItem::separator())?;
-                    for (action, label) in ACTIONS {
+                    for &(action, label) in ACTIONS {
                         let item = MenuItem::new(label, true, None);
                         menu.append(&item)?;
                         ids.push((item.id().clone(), action));

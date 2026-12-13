@@ -1,11 +1,13 @@
-//! SSH session handler. Only constructed behind an owner-authenticated WebRTC
-//! connection. There is deliberately no socket listener or fallback login.
+//! The host creates this handler only after authenticating an approved device on the same stream.
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use russh::{keys::PrivateKey, server, Channel, ChannelId, MethodKind, Pty};
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -22,37 +24,56 @@ pub(super) fn config(key: PrivateKey) -> Arc<server::Config> {
     })
 }
 
-#[derive(Default)]
 pub(super) struct Shell {
+    connected: Arc<AtomicBool>,
     channel: Option<ChannelId>,
     terminal: Option<(String, PtySize)>,
     running: Option<Running>,
 }
 
+impl Shell {
+    pub(super) fn new(connected: Arc<AtomicBool>) -> Self {
+        Self {
+            connected,
+            channel: None,
+            terminal: None,
+            running: None,
+        }
+    }
+}
+
 struct Running {
     input: Option<mpsc::Sender<Vec<u8>>>,
     master: Box<dyn MasterPty + Send>,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
+    connected: Arc<AtomicBool>,
+    reaper: Option<std::thread::JoinHandle<()>>,
     output: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.output.abort();
-        // Dropping _stop wakes the reaper, which kills and waits on the child.
+        self.stop.take();
+        // Wait for the child before allowing a new session to claim the terminal.
+        if let Some(thread) = self.reaper.take() {
+            let _ = thread.join();
+        }
+        self.connected.store(false, Ordering::Release);
     }
 }
 
 fn size(cols: u32, rows: u32, w: u32, h: u32) -> PtySize {
     PtySize {
-        rows: rows.clamp(1, 1024) as u16,
-        cols: cols.clamp(1, 1024) as u16,
+        rows: if rows == 0 { 24 } else { rows.min(1024) as u16 },
+        cols: if cols == 0 { 80 } else { cols.min(1024) as u16 },
         pixel_width: w.min(u16::MAX.into()) as u16,
         pixel_height: h.min(u16::MAX.into()) as u16,
     }
 }
 
 fn start(
+    connected: Arc<AtomicBool>,
     id: ChannelId,
     session: server::Handle,
     term: String,
@@ -106,11 +127,16 @@ fn start(
             }
         }
     });
-    std::thread::spawn(move || {
+    let reaper = std::thread::spawn(move || {
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.exit_code(),
-                Err(_) => break 255,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 255;
+                }
                 Ok(None) => {}
             }
             if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -163,10 +189,13 @@ fn start(
         let _ = session.eof(id).await;
         let _ = session.close(id).await;
     });
+    connected.store(true, Ordering::Release);
     Ok(Running {
         input: Some(input),
         master: pair.master,
-        _stop: stop,
+        stop: Some(stop),
+        reaper: Some(reaper),
+        connected,
         output,
     })
 }
@@ -175,7 +204,7 @@ impl server::Handler for Shell {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, user: &str) -> Result<server::Auth, Self::Error> {
-        // "aggregate" is a protocol name; it never selects an OS account.
+        // The fixed username never selects an OS account.
         Ok(if user == "aggregate" && crate::ssh::unprivileged() {
             server::Auth::Accept
         } else {
@@ -236,7 +265,7 @@ impl server::Handler for Shell {
         let Some((term, size)) = self.terminal.take() else {
             return session.channel_failure(id);
         };
-        match start(id, session.handle(), term, size) {
+        match start(self.connected.clone(), id, session.handle(), term, size) {
             Ok(running) => {
                 self.running = Some(running);
                 session.channel_success(id)
@@ -301,10 +330,11 @@ impl server::Handler for Shell {
     async fn channel_close(
         &mut self,
         id: ChannelId,
-        _: &mut server::Session,
+        session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         if self.channel == Some(id) {
             self.running.take();
+            session.disconnect(russh::Disconnect::ByApplication, "Terminal closed", "")?;
         }
         Ok(())
     }

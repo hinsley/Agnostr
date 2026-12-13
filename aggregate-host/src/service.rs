@@ -162,6 +162,8 @@ pub struct DaemonPermissionStatus {
     pub accessibility: bool,
     #[serde(default)]
     pub active_session: bool,
+    #[serde(default)]
+    pub ssh_client: Option<String>,
     pub updated_at: i64,
 }
 
@@ -180,6 +182,10 @@ pub fn disconnect_request_path(config_path: &Path) -> PathBuf {
 }
 
 pub fn write_daemon_status(config_path: &Path, active_session: bool) {
+    write_status(config_path, active_session, None)
+}
+
+pub fn write_status(config_path: &Path, active_session: bool, client: Option<&str>) {
     let (screen_recording, accessibility) = check_os_permissions();
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -190,6 +196,7 @@ pub fn write_daemon_status(config_path: &Path, active_session: bool) {
         screen_recording,
         accessibility,
         active_session,
+        ssh_client: client.map(str::to_owned),
         updated_at,
     };
     let path = daemon_status_path(config_path);

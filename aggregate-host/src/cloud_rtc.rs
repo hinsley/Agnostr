@@ -158,7 +158,7 @@ impl Sessions {
     }
 }
 
-pub(crate) async fn create_peer(servers: Vec<String>) -> Result<RTCPeerConnection> {
+async fn create_peer(servers: Vec<String>) -> Result<RTCPeerConnection> {
     let ice_servers = if servers.is_empty() {
         Vec::new()
     } else {

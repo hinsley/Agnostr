@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AggregateSsh } from './AggregateSsh.tsx'
 import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
@@ -3625,6 +3626,8 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   const [copiedNpubPk, setCopiedNpubPk] = useState<string | null>(null)
   const [manualUpgradeHost, setManualUpgradeHost] = useState<AggregateHostDevice | null>(null)
   const [copiedManualUpgrade, setCopiedManualUpgrade] = useState(false)
+  const [sshHostPk, setSshHostPk] = useState<string | null>(null)
+  const sshHost = aggregate.hosts.find(host => host.hostPubkey === sshHostPk && host.authorized)
   const [guestInviteHostPk, setGuestInviteHostPk] = useState<string | null>(null)
   const [joinLinkOpen, setJoinLinkOpen] = useState(false)
   const [joinLinkDraft, setJoinLinkDraft] = useState('')
@@ -4713,6 +4716,13 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                             </button>
                           )}
 
+                          {host.capabilities.includes('ssh-v1') && (
+                            <button type="button" className="ag-agg-btn sm" disabled={!host.online}
+                              aria-label={`Manage SSH access to ${displayName}`} onClick={() => setSshHostPk(host.hostPubkey)}>
+                              <Terminal size={13} aria-hidden="true" /> SSH
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             className="ag-agg-btn sm ag-agg-share-link-btn"
@@ -4877,6 +4887,9 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
         onConnectHost={handleConnect}
         onPlaySound={onPlaySound}
       />
+
+      {sshHost && <AggregateSsh key={aggregate.myPubkey + sshHost.hostPubkey}
+        host={sshHost} manage={aggregate.manageSsh} onClose={() => setSshHostPk(null)} />}
 
       {/* One-Time Guest Access Link Modal */}
       <GuestInviteModal

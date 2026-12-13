@@ -33,7 +33,7 @@ impl Tray for Indicator {
             .into(),
             MenuItem::Separator,
         ];
-        for (action, label) in ACTIONS {
+        for &(action, label) in ACTIONS {
             items.push(
                 StandardItem {
                     label: label.into(),

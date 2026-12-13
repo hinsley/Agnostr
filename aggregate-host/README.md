@@ -1,14 +1,14 @@
 # aggregate-host
 
-Native Rust daemon for Agnostr Aggregate remote desktop, Personal Cloud storage and encrypted Agmail file pickup.
+Native Rust daemon for Agnostr Aggregate remote desktop, Personal Cloud storage, encrypted Agmail file pickup and optional SSH access.
 
 ## Security Architecture
 
-- **Zero Central Servers**: Signaling uses ephemeral NIP-44 v2 encrypted Nostr events (`kind: 25058`, tag `agnostr-aggregate-v1`) over user-configured Nostr relays.
+- **Signaling**: Signaling uses ephemeral NIP-44 v2 encrypted Nostr events (`kind: 25058`, tag `agnostr-aggregate-v1`) over user-configured Nostr relays.
 - Every incoming signal must pass Nostr event and signature checks, recipient checks and a freshness check. Only the configured owner can start a cloud storage session, issue desktop invitations or administer the host. Other identities need a valid invitation for a desktop session or a file token for a shared download.
 - **Double End-to-End Encryption**:
-  1. WebRTC **DTLS-SRTP** encrypts media and SCTP DataChannels in transit.
-  2. Application-layer **AES-256-GCM** (derived via HKDF-SHA256 from the NIP-44 v2 ECDH conversation key, `sessionId`, `clientNonce`, and `hostNonce` with direction-separated monotonic 64-bit sequence IVs and `sessionId` AAD) encrypts and authenticates every control, pointer, text, clipboard, and fallback frame packet.
+  1. WebRTC uses DTLS-SRTP for media and SCTP over DTLS for data channels.
+  2. For remote desktop, application-layer **AES-256-GCM** (derived via HKDF-SHA256 from the NIP-44 v2 ECDH conversation key, `sessionId`, `clientNonce`, and `hostNonce` with direction-separated monotonic 64-bit sequence IVs and `sessionId` AAD) encrypts and authenticates every control, pointer, text, clipboard, and fallback frame packet.
 - **Persistent Least-Privilege Keypair**: On setup, `aggregate-host` generates its own dedicated Nostr keypair stored in the OS user config directory (`0600` on Unix). Your master secret key never touches the remote host.
 
 ## Quick Start
@@ -185,57 +185,60 @@ Starting in `v0.2.0`, `aggregate-host` advertises the `remote-update` capability
 - **Linux**: Works directly on X11; on Wayland, approve the desktop portal prompt when connecting.
 - **Windows**: `install-service` installs a zero-admin hidden Startup folder launcher (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\AgnostrAggregateHost.vbs`) and starts the daemon detached with no console window—no Administrator rights or Rust toolchain required when using the prebuilt Windows installer (`install-agnostr-aggregate.cmd` or PowerShell 1-liner). Allow peer-to-peer WebRTC traffic through Windows Defender Firewall if prompted.
 
-## Aggregate SSH (experimental, macOS/Linux)
+## Aggregate SSH (experimental, macOS and Linux)
 
-This is a standard OpenSSH-compatible interactive terminal over Aggregate,
-separate from screen sharing, guest invitations, and Personal Cloud. It is
-off by default. Aggregate Host never opens a TCP SSH listener or modifies the
-system's SSH service. The terminal runs as the **existing daemon account**;
-`aggregate` is the SSH protocol username, not a new system account. Do not
-run Aggregate Host as root. Anyone with the authorized Nostr private key can
-act as that account, so only enable this for an owner key you trust with shell
-access. Changing the configured owner via setup disables this feature until
-you explicitly re-enable it.
+After enrollment, run `ssh my-aggregate` with stock OpenSSH. The destination must be awake, online and running this build of Aggregate Host under an ordinary user account. It needs no static IP address, inbound SSH port or changes to the system SSH service. A login service may require a local login after reboot.
 
-1. On the destination machine, with Aggregate Host already configured, run
-   `aggregate-host ssh-host-key` locally (use `--config PATH` if applicable).
-   Transfer the printed line to the connecting machine over a trusted
-   channel and append it to `~/.ssh/known_hosts`. Keep the host key file
-   private; it is separate from the host's Nostr key.
-2. On the destination, set the top-level `ssh_enabled = true` in the host's
-   config file (above any TOML table headings), then restart Aggregate Host.
-   To revoke access, set it back to `false` and restart. A local
-   `aggregate-host disconnect` terminates a running session.
-3. On the client, use a trusted device with a mode-0600 file containing the
-   existing owner key (nsec or hex, never passed on the command line or
-   uploaded to a relay). Add a block like this to `~/.ssh/config` with the
-   destination's Aggregate **host** public key in hexadecimal, not the owner
-   key:
+**An approved computer gets full terminal access as the account running Aggregate Host.** Keep SSH off on machines where that is inappropriate. The server accepts one interactive terminal at a time, with an eight-hour session limit. It rejects SSH exec and subsystem requests and offers no forwarding, OS account selection, file transfer subsystem or browser terminal. The shell itself can run programs, read files and use the network with the account's permissions.
 
-   ```sshconfig
-   Host my-aggregate
-       HostName aggregate-<host-hex>
-       HostKeyAlias aggregate-<host-hex>
-       User aggregate
-       StrictHostKeyChecking yes
-       RequestTTY force
-       ProxyCommand /absolute/path/aggregate-host ssh-proxy --host <host-hex> --owner-key-file ~/.config/aggregate-owner.key
-   ```
+### Enable SSH once on the destination
 
-   Run `ssh my-aggregate`. For custom signaling relays, add the same `--relay`
-   flags to the proxy command; it also accepts `--ice-server` for ICE setup.
-   Direct or relayed WebRTC connectivity is required just as for other
-   Aggregate connections. Nostr relays carry encrypted signaling only.
+1. Build from this checkout on both machines. From the repository root, run `cargo install --path aggregate-host --locked`. The connecting computer only needs the executable and OpenSSH. It does not need a running host or a signed-in Agnostr profile.
+2. Configure the destination with your owner npub and save it in **Aggregate → Computers**. The usual desktop pairing and guest invitations grant no SSH permission.
+3. In the destination's tray, choose **SSH Access…** and confirm. This reconnects the daemon and ends active sessions. For a headless destination, use `aggregate-host ssh-enable` and restart the daemon. Use `--config PATH` consistently for custom installations.
 
-The signed, time-limited offer authenticates the owner and binds their
-ephemeral DTLS fingerprint to this connection. The host verifies the
-fingerprint during WebRTC setup. OpenSSH separately verifies the pinned SSH
-host key. An SSH session is only created after the owner's authorized
-DataChannel opens. There is no SSH user-key or password prompt and no
-alternate unauthenticated network path.
+### Approve a connecting computer remotely
 
-This first version supports an interactive PTY only. Noninteractive exec,
-SFTP/SCP, port or agent forwarding, browser/mobile signers, Windows,
-and switching OS users are outside this implementation. Tests use an
-isolated loopback relay and throwaway identities:
-`cargo test --locked --test ssh_roundtrip`.
+1. On **any computer signed in to the same Agnostr owner identity**, open **Aggregate → Computers → SSH** on the destination card. The saved computer list syncs across the owner's devices. The destination holds the authoritative approvals. It must be online. Extension signers need NIP-44 encryption and decryption as well as event signing.
+2. Choose an unused SSH alias. Copy the displayed `aggregate-host ssh-enroll` command to the connecting computer and run it. The command includes the destination's public Nostr key and SSH fingerprint. For custom signaling relays, append matching `--relay wss://…` options. The command prints a 12-character code and waits up to five minutes.
+3. On any of your signed-in computers, open the SSH panel for that destination. Enter the code shown by **your own connecting computer**, give it a recognizable name, and select **Approve SSH access**. Never approve a code sent by someone else. The command finishes after it receives the destination's signed confirmation.
+4. On the connecting computer, run `ssh my-aggregate` or use the alias you chose. To set up another computer or another destination, repeat the enrollment.
+
+The client generates a separate Nostr device key for each destination. It uses macOS Keychain or Linux Secret Service (`libsecret-tools` on Ubuntu). If a headless client has no keychain, explicitly add `--file-store` to enrollment to store a generated device key in a mode-0600 file in `~/.ssh/aggregate/`. There is no automatic fallback to a key file. Keep these files private. Never supply your Agnostr private key to the proxy or the destination.
+
+Enrollment adds an Include line to `~/.ssh/config` and writes a per-alias configuration, client profile and pinned known-hosts file under `~/.ssh/aggregate/`. It refuses symlinked or unsafe configuration files and refuses to overwrite a different pin. Keep the executable at the installed path. Inspect the effective configuration with `ssh -G my-aggregate`. To verify the fingerprint independently, run `aggregate-host ssh-host-key | ssh-keygen -lf -` locally on the destination. If a host key changes, investigate and verify it locally before deliberately replacing the corresponding pin and enrolling again. Never turn off strict checking.
+
+### Disconnect or revoke
+
+- In **Computers → SSH**, choose **Refresh** to see the current list and connected client. **End session** allows the device to reconnect. **Revoke** removes that device's permission and closes its current session. Changes are effective when acknowledged by the destination. Refresh after a timeout or if another owner device changed the list.
+- Locally, the tray status and `aggregate-host status` show a live SSH session. **Disconnect Remote Session…** or `aggregate-host disconnect` ends SSH and any remote desktop session. Disconnecting reaps the shell. Programs that deliberately detach from its process group may survive, as with a local terminal.
+- To revoke all clients, disable SSH using **SSH Access…** or run `aggregate-host ssh-disable` and restart. Enabling again starts with an empty list. Changing the owner through `setup` disables SSH. Restart to apply CLI configuration changes. Removing a saved computer from the dashboard only changes the saved computer list. Revoke access before removing a host.
+
+### Connectivity
+
+By default the peers try direct WebRTC using STUN. Both need a common Nostr signaling relay. Nostr carries encrypted, signed setup messages only. Networks that prevent direct connections need additional infrastructure. No traffic relay endpoint is configured by default.
+
+For SSH-specific networking, place a private mode-0600 file called `config.ssh-network.toml` beside `config.toml` on each endpoint. With `--config /path/example.toml`, the network file is `/path/example.ssh-network.toml`. The client remembers the config path used at enrollment. Restart the destination after changes. Each setting is optional. Use your own working endpoints and credentials.
+
+```toml
+relay_url = "wss://relay.example.org/aggregate-ssh"
+# relay_only = true
+# turn_only = true
+
+[turn]
+urls = ["turn:turn.example.org:3478?transport=udp"]
+username = "your-turn-username"
+credential = "your-turn-credential"
+```
+
+- ICE prefers direct routes when possible and can use the authenticated UDP TURN server. Use `turn_only = true` to require TURN. The desktop and cloud ICE configuration is unchanged.
+- When both endpoints configure the same `relay_url`, they can fall back to an encrypted WebSocket tunnel over TLS, normally on TCP port 443. Use `relay_only = true` to skip WebRTC. The two forced modes are mutually exclusive.
+- To operate a separate relay, run `cargo run --release --locked --example ssh_relay -- 8788` from `aggregate-host/` on a relay machine. The example listens on localhost. Put a TLS reverse proxy in front of it with WebSocket upgrades, an idle timeout above 150 seconds and appropriate rate and access limits. Anyone able to reach this example can consume its relay bandwidth. It pairs sockets by a temporary room identifier and never runs an SSH server. Both peers require a `wss://` URL. For a private certificate authority, set the top-level `relay_ca_pem` field on each endpoint to a multiline string with its public PEM certificate. This replaces the public trust roots for this relay only.
+
+### Authentication and tests
+
+The owner signs and encrypts approval commands for the particular host. The host issues short-lived enrollment codes bound to the requesting device key and checks a fresh management challenge before applying a change. It rotates the challenge after each change and restart. Grants are scoped to the owner, host and current SSH enablement. Each new connection must carry a fresh, signed device offer with the current grant ID. Host and client check the recipient, sender, session and freshness.
+
+For WebRTC, the authenticated SDP binds the peer's DTLS certificate to the offer. The server accepts a single reliable, ordered SSH data channel. For a WebSocket relay, both peers prove possession of a session key derived from their NIP-44 shared secret, both identities, a random session ID and a fresh host nonce. Each direction authenticates consecutive encrypted frames. Neither relay can approve a computer. Only after the transport authenticates the approved device does the embedded SSH server accept the fixed protocol username `aggregate` without another password or SSH user key. OpenSSH independently checks the destination's Ed25519 host key on every connection.
+
+Run `cargo test --locked` from this directory under an ordinary account with `/usr/bin/ssh` installed. The integration tests use temporary home directories, disposable keys and local signaling, authenticated TURN and TLS WebSocket relays. They skip shell creation as root. In `pwa-nostr-chat/`, run `npm run test:aggregate-ssh` for the owner request and response checks.

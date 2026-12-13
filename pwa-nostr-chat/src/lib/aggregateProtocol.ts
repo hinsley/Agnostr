@@ -1,3 +1,5 @@
+import { parseSshAccess, type ManageRequest } from './aggregateSsh.ts'
+import type { SshAccess } from '../types/aggregate.ts'
 import { sha256 } from '@noble/hashes/sha256'
 import { nip44, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools'
 import type {
@@ -225,6 +227,8 @@ export interface AggregateGuestInviteStatusSignal {
 }
 
 export type AggregateSignalPayload =
+  | ManageRequest
+  | SshAccess
   | { v: 1; type: 'cloud-offer' | 'cloud-answer'; sessionId: string; sdp: string; ts: number }
   | { v: 1; type: 'pickup-offer'; sessionId: string; sdp: string; token: string; ts: number }
   | AggregatePresencePayload
@@ -1049,6 +1053,8 @@ function parseSignalPayload(raw: unknown): AggregateSignalPayload | null {
         ts,
       }
     }
+    case 'ssh-access':
+      return parseSshAccess(r)
     case 'ping-hosts':
       return { v: 1, type: 'ping-hosts', ts }
     case 'cloud-offer':

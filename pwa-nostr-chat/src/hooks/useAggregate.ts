@@ -93,6 +93,7 @@ import {
 } from '../lib/identity.ts'
 import type { RelayPool } from '../lib/relayPool.ts'
 import { buildIceServers } from '../lib/webrtcMesh.ts'
+import { SshAccessRequests } from '../lib/aggregateSsh.ts'
 import { CloudHostTransport } from '../lib/cloudHostTransport.ts'
 
 export interface UseAggregateOptions {
@@ -462,6 +463,16 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     },
     [identityManager, relayPool]
   )
+
+  const sshAccess = useMemo(() => new SshAccessRequests(
+    host => myPubkey === myPubkeyRef.current &&
+      authorizedRecordsRef.current.some(record => record.hostPubkey === host),
+    async (host, payload) => {
+      const material = identityManager.getMasterKeyMaterial()
+      return material.pubkey === myPubkey && signAndPublishSignal(host, payload, undefined, undefined, material)
+    }
+  ), [identityManager, myPubkey, signAndPublishSignal])
+  useEffect(() => () => sshAccess.close(), [sshAccess])
 
   const getProfileCloudKey = useCallback(async () => {
     const { deriveProfileCloudKey } = await import('../lib/cloudVault.ts')
@@ -2644,6 +2655,10 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   const handleParsedSignal = useCallback(
     async (senderPubkey: string, payload: AggregateSignalPayload) => {
+      if (payload.type === 'ssh-access') {
+        sshAccess.receive(senderPubkey, payload)
+        return
+      }
       if (payload.type === 'cloud-answer') {
         cloud.acceptAnswer(senderPubkey, payload.sessionId, payload.sdp)
         return
@@ -3086,6 +3101,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
     [
       armHostUpdateTimeout,
       authorizeHostInternal,
+      sshAccess,
       cloud,
       clearGuestInviteAckTimer,
       clearHostUpdateState,
@@ -3919,6 +3935,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
 
   return useMemo<AggregateEngine>(
     () => ({
+      manageSsh: sshAccess.request,
       cloud,
       getProfileCloudKey,
       active,
@@ -3983,6 +4000,7 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
       resetAll,
     }),
     [
+      sshAccess,
       cloud,
       getProfileCloudKey,
       active,

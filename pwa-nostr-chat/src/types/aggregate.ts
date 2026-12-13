@@ -225,7 +225,25 @@ export interface CloudHostClient {
   pickup(host: string, token: string): Promise<Uint8Array>
 }
 
+export type SshAction =
+  | { action: 'list' }
+  | { action: 'approve'; code: string; name: string; challenge: string }
+  | { action: 'revoke' | 'disconnect'; client: string; challenge: string }
+
+export interface SshAccess {
+  type: 'ssh-access'
+  v: 1
+  requestId: string
+  ts: number
+  challenge: string
+  fingerprint: string
+  clients: { name: string; pubkey: string }[]
+  active: string | null
+  error: string | null
+}
+
 export interface AggregateEngine {
+  manageSsh: (host: string, action: SshAction) => Promise<SshAccess>
   cloud: CloudHostClient
   getProfileCloudKey: () => Promise<CryptoKey>
   active: boolean

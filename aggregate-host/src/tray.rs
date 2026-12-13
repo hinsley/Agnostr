@@ -26,15 +26,19 @@ enum Action {
     Rename,
     Relays,
     Cloud,
+    #[cfg(unix)]
+    Ssh,
     Disconnect,
     OpenClient,
 }
 
-const ACTIONS: [(Action, &str); 6] = [
+const ACTIONS: &[(Action, &str)] = &[
     (Action::Status, "Host Status…"),
     (Action::Rename, "Change Device Name…"),
     (Action::Relays, "Change Signaling Relays…"),
     (Action::Cloud, "Cloud Storage…"),
+    #[cfg(unix)]
+    (Action::Ssh, "SSH Access…"),
     (Action::Disconnect, "Disconnect Remote Session…"),
     (Action::OpenClient, "Open Agnostr"),
 ];
@@ -82,12 +86,48 @@ impl Controller {
                 }
                 Ok(())
             }
+            #[cfg(unix)]
+            Action::Ssh => {
+                let before = HostConfig::load(&self.path)?;
+                let enable = before.ssh.is_none();
+                let message = if enable {
+                    "Enable SSH? Your Agnostr owner can approve computers for full terminal access as this user. Aggregate Host will reconnect and end active sessions."
+                } else {
+                    "Disable SSH and revoke all approved computers? Aggregate Host will reconnect and end active sessions."
+                };
+                if !dialogs::confirm(message)? {
+                    return Ok(());
+                }
+                let mut cfg = HostConfig::load(&self.path)?;
+                if cfg.host_pubkey != before.host_pubkey
+                    || cfg.owner_pubkey != before.owner_pubkey
+                    || cfg.ssh != before.ssh
+                {
+                    bail!("Host or SSH settings changed");
+                }
+                if enable {
+                    crate::ssh::enable(&mut cfg, &self.path)?;
+                } else {
+                    cfg.ssh = None;
+                }
+                let slot = self
+                    .controls
+                    .try_reserve()
+                    .context("Host is not ready to apply settings")?;
+                cfg.save(&self.path)?;
+                slot.send(LocalControl::Reload(Box::new(cfg)));
+                Ok(())
+            }
             Action::Status => {
                 let cfg = HostConfig::load(&self.path)?;
                 let session = match crate::service::read_daemon_status(&self.path)
                     .filter(|s| s.pid == std::process::id())
                 {
-                    Some(s) if s.active_session => "Remote session active",
+                    Some(s) if s.ssh_client.is_some() && s.active_session => {
+                        "SSH and remote desktop active"
+                    }
+                    Some(s) if s.ssh_client.is_some() => "SSH session active",
+                    Some(s) if s.active_session => "Remote desktop active",
                     Some(_) => "No remote session",
                     None => "Starting up",
                 };

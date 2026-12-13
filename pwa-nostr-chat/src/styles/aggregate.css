@@ -2576,3 +2576,24 @@
     transition: none;
   }
 }
+
+.ag-agg-ssh .ag-agg-modal-body {
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ag-agg-ssh .ag-agg-modal-body > * { flex-shrink: 0; }
+.ag-agg-ssh p { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.ag-agg-ssh code { font-size: 12px; user-select: all; }
+.ag-agg-ssh-row, .ag-agg-ssh-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+.ag-agg-ssh-row:has(.ag-agg-field) { align-items: flex-end; }
+.ag-agg-ssh .ag-agg-field { flex-basis: 150px; }
+.ag-agg-ssh .ag-agg-input { min-width: 0; width: 100%; }

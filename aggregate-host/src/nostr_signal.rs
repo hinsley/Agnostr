@@ -73,17 +73,55 @@ pub enum SignalPayload {
     },
     #[serde(rename = "ping-hosts")]
     PingHosts { v: u8, ts: u64 },
-    #[serde(rename = "ssh-offer", rename_all = "camelCase")]
+    #[serde(rename = "ssh-enroll", rename_all = "camelCase")]
+    SshEnroll { v: u8, request_id: String, ts: u64 },
+    #[serde(rename = "ssh-enrollment", rename_all = "camelCase")]
+    SshEnrollment {
+        v: u8,
+        request_id: String,
+        code: String,
+        host_key: String,
+        grant_id: Option<String>,
+        ts: u64,
+    },
+    #[serde(rename = "ssh-manage", rename_all = "camelCase")]
+    SshManage {
+        v: u8,
+        request_id: String,
+        challenge: Option<String>,
+        action: String,
+        code: Option<String>,
+        name: Option<String>,
+        client: Option<String>,
+        ts: u64,
+    },
+    #[serde(rename = "ssh-access", rename_all = "camelCase")]
+    SshAccess {
+        v: u8,
+        request_id: String,
+        challenge: String,
+        fingerprint: String,
+        clients: Vec<SshClient>,
+        active: Option<String>,
+        error: Option<String>,
+        ts: u64,
+    },
+    #[serde(rename = "ssh-device-offer", rename_all = "camelCase")]
     SshOffer {
         v: u8,
         session_id: String,
+        grant_id: String,
+        relay: Option<String>,
         sdp: String,
         ts: u64,
     },
+    #[serde(rename = "ssh-busy", rename_all = "camelCase")]
+    SshBusy { v: u8, session_id: String, ts: u64 },
     #[serde(rename = "ssh-answer", rename_all = "camelCase")]
     SshAnswer {
         v: u8,
         session_id: String,
+        relay_nonce: Option<String>,
         sdp: String,
         ts: u64,
     },
@@ -227,6 +265,12 @@ pub enum SignalPayload {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshClient {
+    pub pubkey: String,
+    pub name: String,
+}
+
 /// Verified & decrypted inbound signaling message together with its authenticated sender identity.
 #[derive(Debug, Clone)]
 pub struct InboundSignal {
@@ -288,7 +332,7 @@ impl SeenDeduper {
 #[derive(Clone)]
 pub struct NostrSignalPool {
     owner_pubkey: String,
-    host_secret_key: String,
+    host_secret_key: Arc<zeroize::Zeroizing<String>>,
     conversation_key: [u8; 32],
     outbound_tx: broadcast::Sender<String>,
 }
@@ -305,6 +349,7 @@ impl NostrSignalPool {
         let (inbound_tx, inbound_rx) = mpsc::channel::<InboundSignal>(128);
         let seen = Arc::new(Mutex::new(SeenDeduper::new()));
 
+        let host_secret_key = Arc::new(zeroize::Zeroizing::new(host_secret_key));
         let mut workers = tokio::task::JoinSet::new();
         for url in relays {
             let sub_outbound = outbound_tx.subscribe();
@@ -383,11 +428,13 @@ impl NostrSignalPool {
     }
 }
 
-/// The host separately checks the desktop invite or file token before accepting a session.
+/// The host checks the desktop invite, file token or SSH device grant before opening a session.
 pub(crate) fn is_payload_allowed_for_non_owner(payload: &SignalPayload) -> bool {
     matches!(
         payload,
         SignalPayload::ConnectOffer { .. }
+            | SignalPayload::SshEnroll { .. }
+            | SignalPayload::SshOffer { .. }
             | SignalPayload::PickupOffer { .. }
             | SignalPayload::Ice { .. }
             | SignalPayload::Disconnect { .. }
@@ -397,7 +444,7 @@ pub(crate) fn is_payload_allowed_for_non_owner(payload: &SignalPayload) -> bool 
 #[allow(clippy::too_many_arguments)]
 async fn relay_worker_loop(
     url: String,
-    host_secret_key: String,
+    host_secret_key: Arc<zeroize::Zeroizing<String>>,
     host_pubkey: String,
     owner_pubkey: String,
     owner_conversation_key: [u8; 32],
@@ -536,7 +583,7 @@ async fn handle_relay_text(
     if !addressed_to_host {
         return;
     }
-    if (now_unix_sec() - ev.created_at).abs() > MAX_SIGNAL_AGE_SEC {
+    if now_unix_sec().abs_diff(ev.created_at) > MAX_SIGNAL_AGE_SEC as u64 {
         debug!(relay = %relay_url, event_id = %ev.id, "Dropped stale signaling event");
         return;
     }
@@ -576,6 +623,27 @@ async fn handle_relay_text(
     };
     match serde_json::from_str::<SignalPayload>(&plaintext) {
         Ok(payload) => {
+            if matches!(
+                payload,
+                SignalPayload::SshEnroll { .. }
+                    | SignalPayload::SshEnrollment { .. }
+                    | SignalPayload::SshManage { .. }
+                    | SignalPayload::SshAccess { .. }
+                    | SignalPayload::SshOffer { .. }
+                    | SignalPayload::SshBusy { .. }
+                    | SignalPayload::SshAnswer { .. }
+            ) && (!ev.tags.iter().any(|t| {
+                t.first().is_some_and(|s| s == "t")
+                    && t.get(1).is_some_and(|s| s == AGGREGATE_SIGNAL_TAG)
+            }) || ev
+                .tags
+                .iter()
+                .filter(|t| t.first().is_some_and(|s| s == "p"))
+                .count()
+                != 1)
+            {
+                return;
+            }
             if !is_owner && !is_payload_allowed_for_non_owner(&payload) {
                 warn!(
                     relay = %relay_url,
@@ -604,7 +672,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ssh_offer_accepts_owner_only_and_drops_replayed_event() {
+    async fn ssh_management_accepts_owner_only_and_drops_replayed_event() {
         use crate::crypto::{generate_secret_key_hex, pubkey_hex_from_secret};
         let host_sk = generate_secret_key_hex();
         let owner_sk = generate_secret_key_hex();
@@ -612,25 +680,72 @@ mod tests {
         let host = pubkey_hex_from_secret(&host_sk).unwrap();
         let owner = pubkey_hex_from_secret(&owner_sk).unwrap();
         let owner_key = nip44_conversation_key(&host_sk, &owner).unwrap();
-        let plaintext = serde_json::to_string(&SignalPayload::SshOffer {
-            v: 1, session_id: generate_random_hex(16), sdp: "fixture".into(), ts: now_unix_ms(),
-        }).unwrap();
+        let plaintext = serde_json::to_string(&SignalPayload::SshManage {
+            v: 1,
+            request_id: generate_random_hex(16),
+            challenge: None,
+            action: "list".into(),
+            code: None,
+            name: None,
+            client: None,
+            ts: now_unix_ms(),
+        })
+        .unwrap();
         let make_frame = |secret: &str| {
             let key = nip44_conversation_key(secret, &host).unwrap();
-            let tags = vec![vec!["p".into(), host.clone()], vec!["t".into(), AGGREGATE_SIGNAL_TAG.into()]];
+            let tags = vec![
+                vec!["p".into(), host.clone()],
+                vec!["t".into(), AGGREGATE_SIGNAL_TAG.into()],
+            ];
             let content = nip44_encrypt(&plaintext, &key).unwrap();
-            json!(["EVENT", "test", sign_nostr_event(secret, KIND_AGGREGATE_SIGNAL, tags, content, now_unix_sec()).unwrap()]).to_string()
+            json!([
+                "EVENT",
+                "test",
+                sign_nostr_event(secret, KIND_AGGREGATE_SIGNAL, tags, content, now_unix_sec())
+                    .unwrap()
+            ])
+            .to_string()
         };
         let seen = Arc::new(Mutex::new(SeenDeduper::new()));
         let (tx, mut rx) = mpsc::channel(4);
         let guest_frame = make_frame(&guest_sk);
-        handle_relay_text("test", &guest_frame, &host_sk, &host, &owner, &owner_key, &tx, &seen).await;
+        handle_relay_text(
+            "test",
+            &guest_frame,
+            &host_sk,
+            &host,
+            &owner,
+            &owner_key,
+            &tx,
+            &seen,
+        )
+        .await;
         assert!(rx.try_recv().is_err());
         let owner_frame = make_frame(&owner_sk);
-        handle_relay_text("test", &owner_frame, &host_sk, &host, &owner, &owner_key, &tx, &seen).await;
+        handle_relay_text(
+            "test",
+            &owner_frame,
+            &host_sk,
+            &host,
+            &owner,
+            &owner_key,
+            &tx,
+            &seen,
+        )
+        .await;
         let signal = rx.try_recv().unwrap();
-        assert!(signal.is_owner && matches!(signal.payload, SignalPayload::SshOffer { .. }));
-        handle_relay_text("test", &owner_frame, &host_sk, &host, &owner, &owner_key, &tx, &seen).await;
+        assert!(signal.is_owner && matches!(signal.payload, SignalPayload::SshManage { .. }));
+        handle_relay_text(
+            "test",
+            &owner_frame,
+            &host_sk,
+            &host,
+            &owner,
+            &owner_key,
+            &tx,
+            &seen,
+        )
+        .await;
         assert!(rx.try_recv().is_err());
     }
 
