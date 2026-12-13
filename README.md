@@ -26,6 +26,17 @@ encrypted copy on each end and for the recipient’s saved file. Keep the
 sender online or choose an Aggregate Host for pickup.
 [Storage, sharing, privacy and recovery details](pwa-nostr-chat/docs/personal-cloud.md).
 
+## Aggregate SSH
+
+With [Aggregate Host 0.3.4](https://github.com/hinsley/Agnostr/releases/tag/aggregate-host-v0.3.4)
+on macOS or Linux, you can use `ssh my-aggregate` without a static IP or an
+inbound SSH port. SSH is off by default. Enable **SSH Access…** on the
+destination, then open **Apps → Aggregate → Computers → SSH** on any computer
+signed in with the same Agnostr owner key. Run the enrollment command on
+the connecting computer and approve its code. Approval grants a full shell
+as the user running Aggregate Host.
+[Setup, remote revocation and relay options](aggregate-host/README.md#aggregate-ssh-experimental-macos-and-linux).
+
 ## Message delivery and recovery
 
 Use the clock beside the chat composer to inspect queued DMs, group messages

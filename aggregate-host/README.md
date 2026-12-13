@@ -193,7 +193,7 @@ After enrollment, run `ssh my-aggregate` with stock OpenSSH. The destination mus
 
 ### Enable SSH once on the destination
 
-1. Build from this checkout on both machines. From the repository root, run `cargo install --path aggregate-host --locked`. The connecting computer only needs the executable and OpenSSH. It does not need a running host or a signed-in Agnostr profile.
+1. Install [Aggregate Host 0.3.4](https://github.com/hinsley/Agnostr/releases/tag/aggregate-host-v0.3.4) or later on both machines. For a source build, run `cargo install --path aggregate-host --locked` from the repository root. The connecting computer only needs the executable on its PATH and OpenSSH. It does not need a running host or a signed-in Agnostr profile.
 2. Configure the destination with your owner npub and save it in **Aggregate → Computers**. The usual desktop pairing and guest invitations grant no SSH permission.
 3. In the destination's tray, choose **SSH Access…** and confirm. This reconnects the daemon and ends active sessions. For a headless destination, use `aggregate-host ssh-enable` and restart the daemon. Use `--config PATH` consistently for custom installations.
 

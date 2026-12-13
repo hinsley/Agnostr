@@ -333,8 +333,10 @@ impl Fixture {
     async fn roundtrip(&self) {
         let mut client = self.ssh().spawn().unwrap();
         let mut stdin = client.stdin.take().unwrap();
+        // Some shells print the first prompt after the PTY has echoed the input.
+        // Start the result on a new line so it stays separate from that prompt.
         stdin
-            .write_all(b"printf 'AGGREGATE_%s\\n' 'SSH_OK'; exit 17\n")
+            .write_all(b"printf '\\nAGGREGATE_%s\\n' 'SSH_OK'; exit 17\n")
             .await
             .unwrap();
         let result = timeout(Duration::from_secs(38), client.wait_with_output())
@@ -349,7 +351,10 @@ impl Fixture {
             "stdout={stdout} stderr={}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(stdout.lines().any(|l| l.trim() == "AGGREGATE_SSH_OK"));
+        assert!(
+            stdout.lines().any(|l| l.trim() == "AGGREGATE_SSH_OK"),
+            "stdout={stdout:?}"
+        );
     }
 
     async fn open(&self) -> (Child, i32) {
@@ -358,7 +363,7 @@ impl Fixture {
             .stdin
             .as_mut()
             .unwrap()
-            .write_all(b"printf 'SHELL_%s=%s\\n' 'PID' \"$$\"\n")
+            .write_all(b"printf '\\nSHELL_%s=%s\\n' 'PID' \"$$\"\n")
             .await
             .unwrap();
         let mut stdout = BufReader::new(client.stdout.take().unwrap()).lines();

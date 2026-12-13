@@ -76,6 +76,10 @@ jobs:
         working-directory: pwa-nostr-chat
         run: npm run test:cloud && npm run test:group-retrieval && npm run test:agmail-torrents
 
+      - name: Aggregate SSH device approval tests
+        working-directory: pwa-nostr-chat
+        run: npm run test:aggregate-ssh
+
       - name: Globe route regression tests
         working-directory: pwa-nostr-chat
         run: node --experimental-strip-types --test scripts/check-globe-routes.mjs
