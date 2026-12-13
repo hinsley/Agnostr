@@ -1,6 +1,10 @@
 mod capture;
 mod cloud;
 mod cloud_rtc;
+#[cfg(unix)]
+mod ssh;
+#[cfg(unix)]
+mod ssh_shell;
 mod config;
 mod crypto;
 mod input;
@@ -186,6 +190,27 @@ enum Commands {
         /// Show the native system tray while the daemon runs
         #[arg(long)]
         tray: bool,
+    },
+
+    /// Create or print the dedicated SSH host key as a known_hosts entry (locally).
+    #[cfg(unix)]
+    SshHostKey,
+
+    /// Carry SSH over an authenticated Aggregate connection (OpenSSH ProxyCommand).
+    #[cfg(unix)]
+    SshProxy {
+        /// Destination Aggregate host npub or hexadecimal pubkey.
+        #[arg(long)]
+        host: String,
+        /// Mode-0600 file containing the owner’s Nostr nsec or hex secret.
+        #[arg(long)]
+        owner_key_file: PathBuf,
+        /// Signaling relays; use the same relays as the host.
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Optional STUN/TURN URLs, matching the host setup.
+        #[arg(long = "ice-server")]
+        ice_servers: Vec<String>,
     },
 
     /// Install and start aggregate-host as a background OS login service
@@ -386,6 +411,8 @@ async fn run_daemon(
         conversation_key,
     );
     let mut cloud_sessions = cloud_rtc::Sessions::new(&mut cfg, cfg_path);
+    #[cfg(unix)]
+    let mut ssh_sessions = ssh::Sessions::new(&cfg, cfg_path);
 
     let virtual_displays = Arc::new(StdMutex::new(VirtualDisplayManager::default()));
     let (displays_changed_tx, mut displays_changed_rx) =
@@ -422,6 +449,8 @@ async fn run_daemon(
             } => {
                 match action {
                     Some(tray::LocalControl::Disconnect) => {
+                        #[cfg(unix)]
+                        ssh_sessions.disconnect();
                         terminate_active_session_locally(
                             &mut active_session, &pool, &cfg, cfg_path, &virtual_displays,
                             "host-local-disconnect",
@@ -440,6 +469,8 @@ async fn run_daemon(
             }
             _ = recv_sigusr1(&mut sigusr1) => {
                 let _ = service::consume_local_disconnect_request(cfg_path);
+                #[cfg(unix)]
+                ssh_sessions.disconnect();
                 terminate_active_session_locally(
                     &mut active_session,
                     &pool,
@@ -452,6 +483,8 @@ async fn run_daemon(
             }
             _ = disconnect_poll.tick() => {
                 if service::consume_local_disconnect_request(cfg_path) {
+                    #[cfg(unix)]
+                    ssh_sessions.disconnect();
                     terminate_active_session_locally(
                         &mut active_session,
                         &pool,
@@ -489,6 +522,14 @@ async fn run_daemon(
             incoming = inbound_rx.recv() => {
                 let Some(inbound) = incoming else { break };
                 match inbound.payload {
+                    SignalPayload::SshOffer { v, session_id, sdp, ts } => {
+                        #[cfg(unix)]
+                        if inbound.is_owner {
+                            ssh_sessions.offer(&cfg, &pool, v, session_id, sdp, ts);
+                        }
+                        #[cfg(not(unix))]
+                        let _ = (v, session_id, sdp, ts);
+                    }
                     offer @ (SignalPayload::CloudOffer { .. } | SignalPayload::PickupOffer { .. }) => {
                         cloud_sessions.offer(&cfg, &pool, inbound.sender_pubkey, offer);
                     }
@@ -1000,6 +1041,7 @@ async fn run_daemon(
                         });
                     }
                     SignalPayload::Presence { .. }
+                    | SignalPayload::SshAnswer { .. }
                     | SignalPayload::CloudAnswer { .. }
                     | SignalPayload::ConnectAnswer { .. }
                     | SignalPayload::UpdateStatus { .. }
@@ -1019,6 +1061,8 @@ async fn run_daemon(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove_all();
+    #[cfg(unix)]
+    ssh_sessions.shutdown().await;
     cloud_sessions.shutdown().await;
     // Ensure the previous relay subscriptions cannot survive a settings reload.
     relay_workers.shutdown().await;
@@ -1031,7 +1075,7 @@ async fn main() -> Result<()> {
     let default_level = if cli.verbose { "debug" } else { "info" };
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(format!("aggregate_host={default_level},warn")));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(filter).init();
 
     let cfg_path = match cli.config {
         Some(p) => p,
@@ -1071,6 +1115,12 @@ async fn main() -> Result<()> {
             } else {
                 run_daemon(cfg, &cfg_path, None).await.map(|_| ())
             }
+        }
+        #[cfg(unix)]
+        Commands::SshHostKey => ssh::print_host_key(&cfg_path),
+        #[cfg(unix)]
+        Commands::SshProxy { host, owner_key_file, relays, ice_servers } => {
+            ssh::proxy(host, &owner_key_file, relays, ice_servers).await
         }
         Commands::InstallService => {
             let _ = HostConfig::load(&cfg_path)?;

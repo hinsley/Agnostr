@@ -184,3 +184,58 @@ Starting in `v0.2.0`, `aggregate-host` advertises the `remote-update` capability
 - **macOS**: `install-service` packages the daemon into `~/Applications/Aggregate Host.app` and signs it with a **stable certificate-pinned Designated Requirement** (pinning `identifier "com.agnostr.aggregate-host"` and the leaf certificate hash, with zero `cdhash`) so Screen Recording and Accessibility permissions persist across `aggregate-host` updates without resetting. By default it uses a dedicated local 20-year `/CN=Agnostr/O=Agnostr` code-signing certificate in your Login Keychain (pinned at `~/Library/Application Support/agnostr/aggregate-host/codesign-identity.txt`) and never auto-picks personal Apple Developer certificates so personal names never appear in macOS Login Items or system notifications (override anytime with `AGGREGATE_CODESIGN_IDENTITY=<40-hex-SHA1-or-name>`, or `AGGREGATE_CODESIGN_IDENTITY=-` for ad-hoc). Run `aggregate-host status` to inspect bundle signing status and active session state, and `aggregate-host request-permissions` to register macOS privacy prompts. Enable **Aggregate Host** in *System Settings -> Privacy & Security -> Screen & System Audio Recording* (click **+** and select `~/Applications/Aggregate Host.app` if not listed yet) and in *Accessibility*, then run `aggregate-host restart-service` once to restart with the new permissions.
 - **Linux**: Works directly on X11; on Wayland, approve the desktop portal prompt when connecting.
 - **Windows**: `install-service` installs a zero-admin hidden Startup folder launcher (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\AgnostrAggregateHost.vbs`) and starts the daemon detached with no console window—no Administrator rights or Rust toolchain required when using the prebuilt Windows installer (`install-agnostr-aggregate.cmd` or PowerShell 1-liner). Allow peer-to-peer WebRTC traffic through Windows Defender Firewall if prompted.
+
+## Aggregate SSH (experimental, macOS/Linux)
+
+This is a standard OpenSSH-compatible interactive terminal over Aggregate,
+separate from screen sharing, guest invitations, and Personal Cloud. It is
+off by default. Aggregate Host never opens a TCP SSH listener or modifies the
+system's SSH service. The terminal runs as the **existing daemon account**;
+`aggregate` is the SSH protocol username, not a new system account. Do not
+run Aggregate Host as root. Anyone with the authorized Nostr private key can
+act as that account, so only enable this for an owner key you trust with shell
+access. Changing the configured owner via setup disables this feature until
+you explicitly re-enable it.
+
+1. On the destination machine, with Aggregate Host already configured, run
+   `aggregate-host ssh-host-key` locally (use `--config PATH` if applicable).
+   Transfer the printed line to the connecting machine over a trusted
+   channel and append it to `~/.ssh/known_hosts`. Keep the host key file
+   private; it is separate from the host's Nostr key.
+2. On the destination, set the top-level `ssh_enabled = true` in the host's
+   config file (above any TOML table headings), then restart Aggregate Host.
+   To revoke access, set it back to `false` and restart. A local
+   `aggregate-host disconnect` terminates a running session.
+3. On the client, use a trusted device with a mode-0600 file containing the
+   existing owner key (nsec or hex, never passed on the command line or
+   uploaded to a relay). Add a block like this to `~/.ssh/config` with the
+   destination's Aggregate **host** public key in hexadecimal, not the owner
+   key:
+
+   ```sshconfig
+   Host my-aggregate
+       HostName aggregate-<host-hex>
+       HostKeyAlias aggregate-<host-hex>
+       User aggregate
+       StrictHostKeyChecking yes
+       RequestTTY force
+       ProxyCommand /absolute/path/aggregate-host ssh-proxy --host <host-hex> --owner-key-file ~/.config/aggregate-owner.key
+   ```
+
+   Run `ssh my-aggregate`. For custom signaling relays, add the same `--relay`
+   flags to the proxy command; it also accepts `--ice-server` for ICE setup.
+   Direct or relayed WebRTC connectivity is required just as for other
+   Aggregate connections. Nostr relays carry encrypted signaling only.
+
+The signed, time-limited offer authenticates the owner and binds their
+ephemeral DTLS fingerprint to this connection. The host verifies the
+fingerprint during WebRTC setup. OpenSSH separately verifies the pinned SSH
+host key. An SSH session is only created after the owner's authorized
+DataChannel opens. There is no SSH user-key or password prompt and no
+alternate unauthenticated network path.
+
+This first version supports an interactive PTY only. Noninteractive exec,
+SFTP/SCP, port or agent forwarding, browser/mobile signers, Windows,
+and switching OS users are outside this implementation. Tests use an
+isolated loopback relay and throwaway identities:
+`cargo test --locked --test ssh_roundtrip`.

@@ -73,6 +73,20 @@ pub enum SignalPayload {
     },
     #[serde(rename = "ping-hosts")]
     PingHosts { v: u8, ts: u64 },
+    #[serde(rename = "ssh-offer", rename_all = "camelCase")]
+    SshOffer {
+        v: u8,
+        session_id: String,
+        sdp: String,
+        ts: u64,
+    },
+    #[serde(rename = "ssh-answer", rename_all = "camelCase")]
+    SshAnswer {
+        v: u8,
+        session_id: String,
+        sdp: String,
+        ts: u64,
+    },
     #[serde(rename = "cloud-offer", rename_all = "camelCase")]
     CloudOffer {
         v: u8,
@@ -588,6 +602,37 @@ async fn handle_relay_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ssh_offer_accepts_owner_only_and_drops_replayed_event() {
+        use crate::crypto::{generate_secret_key_hex, pubkey_hex_from_secret};
+        let host_sk = generate_secret_key_hex();
+        let owner_sk = generate_secret_key_hex();
+        let guest_sk = generate_secret_key_hex();
+        let host = pubkey_hex_from_secret(&host_sk).unwrap();
+        let owner = pubkey_hex_from_secret(&owner_sk).unwrap();
+        let owner_key = nip44_conversation_key(&host_sk, &owner).unwrap();
+        let plaintext = serde_json::to_string(&SignalPayload::SshOffer {
+            v: 1, session_id: generate_random_hex(16), sdp: "fixture".into(), ts: now_unix_ms(),
+        }).unwrap();
+        let make_frame = |secret: &str| {
+            let key = nip44_conversation_key(secret, &host).unwrap();
+            let tags = vec![vec!["p".into(), host.clone()], vec!["t".into(), AGGREGATE_SIGNAL_TAG.into()]];
+            let content = nip44_encrypt(&plaintext, &key).unwrap();
+            json!(["EVENT", "test", sign_nostr_event(secret, KIND_AGGREGATE_SIGNAL, tags, content, now_unix_sec()).unwrap()]).to_string()
+        };
+        let seen = Arc::new(Mutex::new(SeenDeduper::new()));
+        let (tx, mut rx) = mpsc::channel(4);
+        let guest_frame = make_frame(&guest_sk);
+        handle_relay_text("test", &guest_frame, &host_sk, &host, &owner, &owner_key, &tx, &seen).await;
+        assert!(rx.try_recv().is_err());
+        let owner_frame = make_frame(&owner_sk);
+        handle_relay_text("test", &owner_frame, &host_sk, &host, &owner, &owner_key, &tx, &seen).await;
+        let signal = rx.try_recv().unwrap();
+        assert!(signal.is_owner && matches!(signal.payload, SignalPayload::SshOffer { .. }));
+        handle_relay_text("test", &owner_frame, &host_sk, &host, &owner, &owner_key, &tx, &seen).await;
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn update_host_and_update_status_wire_json_round_trip() {

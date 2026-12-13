@@ -36,13 +36,16 @@ pub struct HostConfig {
     pub ice_servers: Vec<String>,
     #[serde(default)]
     pub cloud: crate::cloud::CloudConfig,
+    /// Opt in locally to owner-only SSH as the daemon account.
+    #[serde(default)]
+    pub ssh_enabled: bool,
 }
 
 fn default_relay_vec() -> Vec<String> {
     DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect()
 }
 
-fn default_stun_servers() -> Vec<String> {
+pub(crate) fn default_stun_servers() -> Vec<String> {
     vec![
         "stun:stun.l.google.com:19302".to_string(),
         "stun:stun.cloudflare.com:3478".to_string(),
@@ -162,6 +165,9 @@ impl HostConfig {
         let pair_token = normalize_pair_token(pair_token_override)?;
 
         let existing = Self::load(path).ok();
+        let ssh_enabled = existing
+            .as_ref()
+            .is_some_and(|cfg| cfg.ssh_enabled && cfg.owner_pubkey == owner_pubkey);
         let cloud = existing
             .as_ref()
             .map(|c| c.cloud.clone())
@@ -212,6 +218,7 @@ impl HostConfig {
             relays,
             ice_servers: existing_ice,
             cloud,
+            ssh_enabled,
         };
         cfg.save(path)?;
         Ok(cfg)
