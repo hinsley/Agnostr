@@ -1,15 +1,7 @@
 :root {
-  --rail-w: clamp(192px, 16vw, 244px);
-  --sidebar-w: clamp(286px, 25vw, 396px);
   --ag-vvh: 100dvh;
   --ag-vvt: 0px;
   --ag-mobile-tabbar-h: 64px;
-}
-
-@media (min-width: 868px) and (max-width: 1140px) {
-  :root {
-    --rail-w: 68px;
-  }
 }
 
 html[data-keyboard-open='true'] {

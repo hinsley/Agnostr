@@ -134,6 +134,18 @@ try {
   const outbound=await wait(probe,{selector:'.ag-chat-row.dm',person:'Outbound fixture'})
   assert.equal(outbound.status,'Offline','our outgoing DM falsely marked this peer active')
   assert.equal(outbound.note,'Private note on DM contact')
+  if (!mobile) {
+    await run(() => document.querySelector('[aria-controls="ag-conversations"]').focus())
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await cdp('Input.dispatchKeyEvent', { type, key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 })
+    }
+    await wait(() => document.getElementById('ag-conversations')?.offsetWidth === 64)
+    assert.ok(await run(() => {
+      const row = document.querySelector('.ag-chat-row.dm[title*="Online fixture"]')
+      return row?.getAttribute('aria-label')?.includes('Online fixture') &&
+        row.querySelector('.ag-chat-row-avatar-img').offsetWidth > 0 && !row.querySelector('.ag-chat-row-body').offsetWidth
+    }))
+  }
   // The search result also preserves its trusted subtitle, activity, and note as different fields.
   await run(()=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,cancelable:true})))
   await wait(()=>!!document.querySelector('.ag-cmdk-input'))

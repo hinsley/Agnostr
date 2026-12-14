@@ -1,58 +1,26 @@
 import { useId, useRef, useState } from 'react'
-import { Bell, Check, Radio, LayoutGrid, Mail, Monitor, Search, Settings, Wallet, X } from 'lucide-react'
+import { Bell, Check, LayoutGrid, Search, Settings, X } from 'lucide-react'
 import type { ActiveWorkspace } from './AppRail'
+import { appDestinations, type AppActivity } from './appDestinations'
 
-interface AppLauncherProps {
-  variant: 'mobile' | 'rail'
+interface AppLauncherProps extends AppActivity {
   workspace: ActiveWorkspace
   settingsActive?: boolean
-  agoraUnread: number
-  mailUnread: number
-  walletSats?: number
-  aggregateOnline: number
-  aggregateUpdates: number
-  onOpen: (workspace: 'mail' | 'wallet' | 'aggregate' | 'agora') => void
-  includeAggregate?: boolean
+  onOpen: (workspace: Exclude<ActiveWorkspace, 'chat'>) => void
   onOpenSearch?: () => void
   onOpenSettings?: () => void
   onOpenNotificationOptions?: () => void
 }
 
-export function AppLauncher({
-  variant, workspace, settingsActive, agoraUnread, mailUnread, walletSats, aggregateOnline,
-  aggregateUpdates, onOpen, includeAggregate = true, onOpenSearch, onOpenSettings,
-  onOpenNotificationOptions,
-}: AppLauncherProps) {
+export function AppLauncher(props: AppLauncherProps) {
+  const { workspace, settingsActive, onOpen, onOpenSearch, onOpenSettings, onOpenNotificationOptions } = props
   const [open, setOpen] = useState(false)
   const dialogRef = useRef<HTMLDialogElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const choosingRef = useRef(false)
   const dialogId = useId()
-  const mobile = variant === 'mobile'
-  const active = !settingsActive && (
-    workspace === 'agora' || workspace === 'mail' || workspace === 'wallet' || workspace === 'aggregate'
-  )
-  const rows = [
-    {
-      id: 'mail', label: 'Agmail', Icon: Mail, count: mailUnread,
-      detail: mailUnread > 0 ? `${mailUnread} unread` : 'Inbox and messages',
-    },
-    {
-      id: 'wallet', label: 'Agwallet', Icon: Wallet, count: 0,
-      detail: walletSats ? `${walletSats.toLocaleString()} sats` : 'Wallet and payments',
-    },
-    {
-      id: 'agora', label: 'Agora', Icon: Radio, count: agoraUnread,
-      detail: agoraUnread > 0 ? `${agoraUnread} new notification${agoraUnread === 1 ? '' : 's'}` : 'Public posts and articles',
-    },
-    ...(includeAggregate ? [{
-      id: 'aggregate' as const, label: 'Aggregate', Icon: Monitor, count: aggregateUpdates,
-      detail: [
-        aggregateUpdates > 0 ? `${aggregateUpdates} host update${aggregateUpdates === 1 ? '' : 's'} ready` : '',
-        aggregateOnline > 0 ? `${aggregateOnline} online` : '',
-      ].filter(Boolean).join(' · ') || 'Remote desktop and cloud storage',
-    }] : []),
-  ] as const
+  const rows = appDestinations(props)
+  const active = !settingsActive && rows.some(row => row.id === workspace)
   const alerts = rows.filter(row => row.count > 0)
   const triggerLabel = alerts.length
     ? 'Apps, ' + alerts.map(row => `${row.label} ${row.detail}`).join(', ')
@@ -73,9 +41,8 @@ export function AppLauncher({
       <button
         ref={triggerRef}
         type="button"
-        className={`${mobile ? 'ag-mtab-btn' : 'ag-rail-app-tile'} ${active || open ? 'active' : ''}`}
-        data-mtab-id={mobile ? 'apps' : undefined}
-        data-rail-nav={!mobile ? 'apps' : undefined}
+        className={`ag-mtab-btn ${active || open ? 'active' : ''}`}
+        data-mtab-id="apps"
         aria-label={triggerLabel}
         aria-current={active ? 'page' : undefined}
         aria-haspopup="dialog"
@@ -88,36 +55,17 @@ export function AppLauncher({
           }
         }}
       >
-        {!mobile && <span className="ag-rail-indicator" aria-hidden="true" />}
-        <span className={mobile ? 'ag-mtab-icon-wrap' : 'ag-launcher-icon'}>
-          <LayoutGrid size={mobile ? 19 : 18} strokeWidth={active || open ? 2.15 : 1.8} aria-hidden="true" />
+        <span className="ag-mtab-icon-wrap">
+          <LayoutGrid size={19} strokeWidth={active || open ? 2.15 : 1.8} aria-hidden="true" />
           {alerts.length > 0 && <span className="ag-launcher-dot" aria-hidden="true" />}
         </span>
-        <span className={mobile ? 'ag-mtab-label' : 'ag-rail-app-label'}>Apps</span>
+        <span className="ag-mtab-label">Apps</span>
       </button>
-      {!mobile && (
-        <div className="ag-app-links" role="group" aria-label="Apps">
-          {rows.map(({ id, label, Icon, detail, count }) => (
-            <button
-              type="button"
-              key={id}
-              title={detail}
-              aria-label={count ? `${label}, ${detail}` : label}
-              aria-current={active && workspace === id ? 'page' : undefined}
-              onClick={() => onOpen(id)}
-            >
-              <Icon size={19} aria-hidden="true" />
-              {label}
-              <AppBadge count={count} />
-            </button>
-          ))}
-        </div>
-      )}
       <dialog
         ref={dialogRef}
         id={dialogId}
         aria-labelledby={`${dialogId}-title`}
-        className={`ag-launcher-sheet ag-launcher-${variant}`}
+        className="ag-launcher-sheet ag-launcher-mobile"
         data-no-swipe="true"
         onClose={() => {
           setOpen(false)

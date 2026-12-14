@@ -146,7 +146,6 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
       </button>
 
       <AppLauncher
-        variant="mobile"
         agoraUnread={agoraUnread}
         workspace={workspace}
         settingsActive={settingsActive}

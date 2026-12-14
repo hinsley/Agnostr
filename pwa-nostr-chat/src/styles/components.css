@@ -1898,20 +1898,19 @@ img.ag-avatar-other-client,
   }
 }
 
-/* The launcher is a top-layer overlay, not another workspace. */
 .ag-launcher-sheet {
   position: fixed;
-  inset: 0 auto 0 calc(var(--rail-w, 68px) + 10px);
-  margin: auto 0;
-  width: min(340px, calc(100vw - var(--rail-w, 68px) - 22px));
+  inset: auto 0 0;
+  margin: 0 auto;
+  width: min(100%, 550px);
   max-width: none;
-  max-height: min(570px, calc(100dvh - 24px));
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px);
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 16px;
+  padding: 16px 16px max(16px, env(safe-area-inset-bottom, 0px));
   box-sizing: border-box;
   border: 1px solid var(--border-default);
-  border-radius: 18px;
+  border-radius: 19px 19px 0 0;
   background: var(--bg-surface);
   color: var(--text-primary);
   box-shadow: 0 16px 48px #0006;
@@ -2025,33 +2024,15 @@ img.ag-avatar-other-client,
   font-weight: 700;
 }
 
-.ag-launcher-icon {
-  position: relative;
-  display: inline-flex;
-}
-
 .ag-launcher-dot {
   position: absolute;
-  top: -1px;
-  right: -3px;
+  top: 0;
+  right: 7px;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   border: 1px solid var(--bg-surface);
   background: var(--status-danger, #ef4444);
-}
-
-.ag-mtab-icon-wrap .ag-launcher-dot { top: 0; right: 7px; }
-
-@media (max-width: 867px) {
-  .ag-launcher-sheet.ag-launcher-mobile {
-    inset: auto 0 0;
-    margin: 0 auto;
-    width: min(100%, 550px);
-    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px);
-    padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
-    border-radius: 19px 19px 0 0;
-  }
 }
 
 /* --------------------------------------------------------------------------

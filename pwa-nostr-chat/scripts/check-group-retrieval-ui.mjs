@@ -257,6 +257,17 @@ try {
   assert.ok(!await run(() => document.querySelector('.ag-stream-wrap')?.innerText.includes('Live after retry')))
   await wait(() => window.active('srv-older-').length === 0)
   assert.deepEqual(await run(() => window.saved('other').map(m => m.content)), ['Inactive channel'])
+  if (!mobile) {
+    await run(() => document.querySelector('[aria-controls="ag-conversations"]').focus())
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await cdp('Input.dispatchKeyEvent', { type, key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 })
+    }
+    await wait(() => document.getElementById('ag-conversations')?.offsetWidth === 64)
+    assert.deepEqual(await run(() => Array.from(document.querySelectorAll('.ag-channel-initials'), el => el.innerText)),
+      ['GE', 'OT'])
+    await run(() => document.querySelector('.ag-srv-ch-row[title="#general"]').click())
+    await wait(() => document.querySelector('.ag-srv-ch-row[aria-current="page"]')?.title === '#general')
+  }
   console.log('PASS retry after CLOSED, inactive channel persistence and switch during pagination')
 } finally {
   ws?.close()

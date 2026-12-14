@@ -7,7 +7,6 @@ import {
   Bell,
   Download,
   Globe,
-  Users,
   Link2,
   LogOut,
   MessageCircle,
@@ -24,7 +23,7 @@ import type { ListTab } from './ConversationList'
 import type { ServerHubTab } from './ServerHubModal'
 import type { ServerSettingsTab } from './ServerSettingsModal'
 import type { SettingsTab } from './SettingsModal'
-import { AppLauncher } from './AppLauncher'
+import { appDestinations } from './appDestinations'
 import { AgnostrLogo } from './AgnostrLogo'
 import { useContextMenu, type ContextMenuItem } from './ContextMenu'
 import { UserProfileDock } from './UserProfileDock'
@@ -186,7 +185,6 @@ export const AppRail: React.FC<AppRailProps> = ({
     engine.servers.joinedServers[0]?.id ||
     null
 
-  const isGroupsActive = workspace === 'chat' && listTab === 'servers'
   const isBitchatActive = workspace === 'chat' && listTab === 'bitchat'
   const isPeopleActive = workspace === 'chat' && listTab === 'dms'
 
@@ -194,10 +192,13 @@ export const AppRail: React.FC<AppRailProps> = ({
   const bitchatMentions = bitchatEnabled ? engine.totalGeoMentions : 0
   const bitchatUnread = bitchatEnabled ? engine.totalGeoUnread : 0
   const dmUnread = engine.totalDmUnread
-  const mailUnread = engine.amail.unreadInboxCount
-  const walletSats = engine.wallet.totalBalanceSats
-  const aggregateOnline = engine.aggregate.onlineAuthorizedCount
-  const aggregateUpdateCount = aggregateUpdates ?? engine.aggregate.outdatedHostCount
+  const apps = appDestinations({
+    agoraUnread,
+    mailUnread: engine.amail.unreadInboxCount,
+    walletSats: engine.wallet.totalBalanceSats,
+    aggregateOnline: engine.aggregate.onlineAuthorizedCount,
+    aggregateUpdates: aggregateUpdates ?? engine.aggregate.outdatedHostCount,
+  })
   const activeCall = engine.calls.activeCall
   const otherProfilesUnread = engine.profiles.otherProfilesUnreadCount
   const profileTooltipLabel = `${engine.identity.nickname} · Profiles & Identity`
@@ -334,6 +335,7 @@ export const AppRail: React.FC<AppRailProps> = ({
   return (
     <nav
       ref={appRailRef}
+      id="ag-navigation"
       className="ag-app-rail ag-desktop-only"
       aria-label="Agnostr apps and groups"
       onScroll={hideTooltip}
@@ -422,41 +424,35 @@ export const AppRail: React.FC<AppRailProps> = ({
           </button>
         </div>
 
-        <div className="ag-rail-slot" role="listitem">
-          <button
-            type="button"
-            data-rail-nav="groups"
-            className={`ag-rail-app-tile ${isGroupsActive ? 'active' : ''}`}
-            onClick={() => {
-              onPlaySound?.('click')
-              onSelectChatTab('servers')
-            }}
-            aria-current={isGroupsActive ? 'page' : undefined}
-          >
-            <span className="ag-rail-indicator" aria-hidden="true" />
-            <Users size={19} />
-            <span className="ag-rail-app-label">Groups</span>
-            {engine.servers.totalServerUnread > 0 && (
-              <span className="ag-rail-badge unread tabular">{formatBadgeCount(engine.servers.totalServerUnread)}</span>
-            )}
-          </button>
-        </div>
-        <div className="ag-rail-slot ag-rail-apps" role="listitem">
-          <AppLauncher
-            agoraUnread={agoraUnread}
-            variant="rail"
-            workspace={workspace}
-            settingsActive={settingsActive}
-            mailUnread={mailUnread}
-            walletSats={walletSats}
-            aggregateOnline={aggregateOnline}
-            aggregateUpdates={aggregateUpdateCount}
-            onOpen={(app) => {
-              onPlaySound?.('click')
-              onSelectWorkspace(app)
-            }}
-          />
-        </div>
+        {apps.map(({ id, label, Icon, detail, count }) => {
+          const active = !settingsActive && workspace === id
+          return (
+            <div key={id} className="ag-rail-slot" role="listitem">
+              <button
+                type="button"
+                data-rail-nav={id}
+                className={`ag-rail-app-tile ${active ? 'active' : ''}`}
+                aria-label={count ? `${label}, ${detail}` : label}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => {
+                  onPlaySound?.('click')
+                  onSelectWorkspace(id)
+                }}
+                onMouseEnter={e => showTooltip(e.currentTarget, label, detail)}
+                onMouseLeave={hideTooltip}
+                onFocus={e => showTooltip(e.currentTarget, label, detail)}
+                onBlur={hideTooltip}
+              >
+                <span className="ag-rail-indicator" aria-hidden="true" />
+                <Icon size={19} strokeWidth={active ? 2.15 : 1.8} aria-hidden="true" />
+                <span className="ag-rail-app-label">{label}</span>
+                {count > 0 && (
+                  <span className="ag-rail-badge ping tabular">{formatBadgeCount(count)}</span>
+                )}
+              </button>
+            </div>
+          )
+        })}
       </div>
 
       <div className="ag-rail-divider" aria-hidden="true" />

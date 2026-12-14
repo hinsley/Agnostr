@@ -18,7 +18,7 @@
   --dm-soft: var(--accent-soft);
   --accent-fill: var(--accent);
   --on-accent-fill: var(--text-inverse);
-  --sidebar-w: 256px;
+  --sidebar-w: 240px;
   --users-w: 244px;
   --inspector-w: 380px;
   --sheet-w: 380px;
@@ -263,7 +263,6 @@
 
 @media (min-width: 868px) and (max-width: 1140px) {
   :root {
-    --sidebar-w: 264px;
     --users-w: 212px;
   }
 }

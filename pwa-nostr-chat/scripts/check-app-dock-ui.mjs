@@ -113,72 +113,136 @@ try {
         width: rect.width, height: rect.height, end: rect.right }
     })
   }
-  await wait(mobile => Boolean(document.querySelector(mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="apps"]')), mobile)
+  const trigger = mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="aggregate"]'
+  const labels = phone => phone
+    ? ['Globe', 'People', 'Groups', 'Apps']
+    : ['Globe', 'People', 'Agmail', 'Agwallet', 'Agora', 'Aggregate']
+  await wait(selector => !!document.querySelector(selector), trigger)
   await wait(() => document.querySelector('[data-selected-geohash]')?.dataset.selectedGeohash === '9q')
   const before = await run(inspect, mobile)
-  assert.deepEqual(before.map(b => b.label), ['Globe', 'People', 'Groups', 'Apps'])
+  assert.deepEqual(before.map(b => b.label), labels(mobile))
   if (!mobile) assert.ok(await run(() => !!document.querySelector('[aria-label="Joined groups"] .ag-rail-add')))
   assert.ok(before.every(b => b.width >= 44 && b.height >= 43 && b.x >= 0 && b.end <= (mobile ? 320 : 1280)), JSON.stringify(before))
-  const trigger = mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="apps"]'
-  const opener = () => run(selector => {
-    document.querySelector(selector).click()
-  }, trigger)
-  await run(() => {
-    window.dockTestMap = document.querySelector('[data-selected-geohash]')
-    window.dockTestHash = location.hash
-    window.dockTestHistory = history.length
-  })
-  await opener()
-  await wait(() => Boolean(document.querySelector('.ag-launcher-sheet[open]')))
-  const opened = await run(() => ({
-    unchanged: window.dockTestHash === location.hash && window.dockTestHistory === history.length &&
-      window.dockTestMap === document.querySelector('[data-selected-geohash]'),
-    names: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option strong'), e => e.textContent),
-    focused: document.activeElement.getAttribute('aria-label'),
-    utility: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-utilities button'), e => e.textContent.trim()),
-  }))
-  assert.equal(opened.unchanged, true)
-  assert.deepEqual(opened.names, ['Agmail', 'Agwallet', 'Agora', 'Aggregate'])
-  assert.equal(opened.focused, 'Close Apps')
+  const opener = () => run(() => document.querySelector('[data-mtab-id="apps"]').click())
+  const selectApp = async (id, name) => {
+    if (mobile) {
+      await opener()
+      await run(name => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option'))
+        .find(el => el.querySelector('strong')?.textContent === name).click(), name)
+    } else {
+      await run(id => document.querySelector(`[data-rail-nav="${id}"]`).click(), id)
+    }
+  }
   const alerts = selector => ({
     dot: !!document.querySelector(selector + ' .ag-launcher-dot'),
     counts: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-badge'), badge =>
       [badge.closest('button').querySelector('strong').textContent, badge.textContent]),
     label: document.querySelector(selector).getAttribute('aria-label'),
   })
-  assert.deepEqual(await run(alerts, trigger), {
-    dot: true, counts: [['Aggregate', '1']], label: 'Apps, Aggregate 1 host update ready',
-  })
-  if (mobile) assert.deepEqual(opened.utility.slice(0, 2), ['Search', 'Settings'])
-  else assert.deepEqual(opened.utility, [])
-  assert.deepEqual(await run(inspect, mobile), before)
-  const key = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }
-  await cdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key })
-  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
-  await wait(() => !document.querySelector('.ag-launcher-sheet[open]'))
-  await wait(selector => document.activeElement === document.querySelector(selector), trigger)
-  assert.equal(await run(() => window.dockTestHash === location.hash && window.dockTestMap === document.querySelector('[data-selected-geohash]')), true)
-  await opener()
-  await run(() => document.querySelector('.ag-launcher-sheet[open] .ag-launcher-option').click())
+  if (mobile) {
+    await run(() => {
+      window.dockTestMap = document.querySelector('[data-selected-geohash]')
+      window.dockTestHash = location.hash
+      window.dockTestHistory = history.length
+    })
+    await opener()
+    await wait(() => Boolean(document.querySelector('.ag-launcher-sheet[open]')))
+    const opened = await run(() => ({
+      unchanged: window.dockTestHash === location.hash && window.dockTestHistory === history.length &&
+        window.dockTestMap === document.querySelector('[data-selected-geohash]'),
+      names: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option strong'), e => e.textContent),
+      focused: document.activeElement.getAttribute('aria-label'),
+      utility: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-utilities button'), e => e.textContent.trim()),
+    }))
+    assert.equal(opened.unchanged, true)
+    assert.deepEqual(opened.names, ['Agmail', 'Agwallet', 'Agora', 'Aggregate'])
+    assert.equal(opened.focused, 'Close Apps')
+    assert.deepEqual(await run(alerts, trigger), {
+      dot: true, counts: [['Aggregate', '1']], label: 'Apps, Aggregate 1 host update ready',
+    })
+    assert.deepEqual(opened.utility.slice(0, 2), ['Search', 'Settings'])
+    assert.deepEqual(await run(inspect, mobile), before)
+    const key = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }
+    await cdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key })
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
+    await wait(() => !document.querySelector('.ag-launcher-sheet[open]'))
+    await wait(selector => document.activeElement === document.querySelector(selector), trigger)
+    assert.equal(await run(() => window.dockTestHash === location.hash && window.dockTestMap === document.querySelector('[data-selected-geohash]')), true)
+  } else {
+    assert.equal(await run(() => document.querySelector('.ag-launcher-sheet') === null), true)
+    assert.deepEqual(await run(selector => {
+      const button = document.querySelector(selector)
+      return [button.getAttribute('aria-label'), button.querySelector('.ag-rail-badge').innerText]
+    }, trigger), ['Aggregate, 1 host update ready', '1'])
+  }
+  await selectApp('mail', 'Agmail')
   await wait(() => location.hash === '#mail' && !document.querySelector('.ag-launcher-sheet[open]'))
   assert.deepEqual(await run(inspect, mobile), before)
-  await opener()
-  assert.equal(await run(() => document.querySelector('.ag-launcher-sheet[open] [aria-current="page"] strong')?.textContent), 'Agmail')
-  await run(() => document.querySelector('.ag-launcher-sheet[open] button[aria-label="Close Apps"]').click())
+  if (mobile) {
+    await opener()
+    assert.equal(await run(() => document.querySelector('.ag-launcher-sheet[open] [aria-current="page"] strong')?.textContent), 'Agmail')
+    await run(() => document.querySelector('.ag-launcher-sheet[open] button[aria-label="Close Apps"]').click())
+  } else {
+    assert.ok(await run(() => !!document.querySelector('[data-rail-nav="mail"][aria-current="page"]')))
+  }
   await run(selector => document.querySelector(selector).click(), mobile ? '[data-mtab-id="dms"]' : '[data-rail-nav="people"]')
   await wait(() => location.hash === '#people')
   assert.deepEqual(await run(inspect, mobile), before)
   if (!mobile) {
+    const rail = 'ag-navigation'
+    const list = 'ag-conversations'
+    const checkSizes = (navWidth, listWidth) => wait(sizes => Object.entries(sizes).every(([id, width]) => {
+      const handle = document.querySelector(`[role="separator"][aria-controls="${id}"]`)
+      const pane = document.getElementById(id)
+      return Number(handle?.getAttribute('aria-valuenow')) === width && pane?.offsetWidth === width &&
+        Math.abs(pane.getBoundingClientRect().right - handle.getBoundingClientRect().left - handle.offsetWidth / 2) < 1
+    }), { [rail]: navWidth, [list]: listWidth })
+    const resize = async (id, delta) => {
+      const { x, y } = await run(id => {
+        const rect = document.querySelector(`[aria-controls="${id}"]`).getBoundingClientRect()
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+      }, id)
+      const send = (type, x, buttons) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons, clickCount: 1 })
+      await send('mousePressed', x, 1)
+      await send('mouseMoved', x + delta, 1)
+      await send('mouseReleased', x + delta, 0)
+    }
+    const toggle = async id => {
+      await run(id => document.querySelector(`[aria-controls="${id}"]`).focus(), id)
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await cdp('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+      }
+    }
+    await checkSizes(192, 240)
+    await resize(rail, 24)
+    await checkSizes(216, 240)
+    await resize(list, -30)
+    await checkSizes(216, 210)
+    await resize(list, -112)
+    await checkSizes(216, 64)
+    await resize(rail, -128)
+    await checkSizes(64, 64)
+    await cdp('Page.reload')
+    await checkSizes(64, 64)
+    assert.ok(await run(() => Array.from(document.querySelectorAll('[data-rail-nav]')).every(button =>
+      button.querySelector('svg').clientWidth > 0 && !button.querySelector('.ag-rail-app-label').offsetWidth)))
+    assert.equal(await run(selector => document.querySelector(selector + ' .ag-rail-badge').innerText, trigger), '1')
+    await toggle(rail)
+    await checkSizes(216, 64)
+    await toggle(list)
+    await checkSizes(216, 210)
+    await toggle(rail)
     for (const width of [867, 868]) {
       await cdp('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: false })
       await wait(phone => Boolean(document.querySelector(phone ? '[data-mtab-id="apps"]' : '.ag-rail-add')), width === 867)
-      assert.deepEqual((await run(inspect, width === 867)).map(b => b.label), ['Globe', 'People', 'Groups', 'Apps'])
+      assert.deepEqual((await run(inspect, width === 867)).map(b => b.label), labels(width === 867))
+      assert.equal(await run(() => document.querySelectorAll('.ag-tray-divider').length), width === 867 ? 0 : 2)
     }
+    await checkSizes(64, 210)
   }
-  await opener()
-  await run(() => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option')).find(el => el.querySelector('strong')?.textContent === 'Agora').click())
+  await selectApp('agora', 'Agora')
   await wait(() => location.hash === '#agora' && !!document.querySelector('.ag-agora-shell'))
-  assert.ok(await run(selector => document.querySelector(selector).getAttribute('aria-current') === 'page', trigger))
+  assert.ok(await run(selector => document.querySelector(selector).getAttribute('aria-current') === 'page', mobile ? trigger : '[data-rail-nav="agora"]'))
   assert.ok(await run(() => {
     const tabs = document.querySelector('.ag-agora-tabs')
     return tabs.clientWidth >= tabs.scrollWidth && !!tabs.querySelector('[aria-current="page"]')
@@ -188,9 +252,7 @@ try {
   await wait(() => document.querySelector('.ag-agora-tabs [aria-current="page"]')?.textContent === 'Global')
   await run(() => document.querySelector('.ag-agora-filter-toggle').click())
   await wait(() => !!document.querySelector('.ag-agora-feed-filters'))
-  await opener()
-  await run(() => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option'))
-    .find(el => el.textContent.includes('Aggregate')).click())
+  await selectApp('aggregate', 'Aggregate')
   await wait(() => !!document.querySelector('.ag-agg-device-card.is-offline'))
   const setupCount = () => Array.from(document.querySelectorAll('button'))
     .filter(el => el.textContent.trim() === 'Set Up This Computer').length
@@ -313,9 +375,13 @@ try {
   await cdp('Page.reload')
   await wait(selector => !!document.querySelector(selector) && !document.querySelector('.ag-accent-options'), trigger)
   assert.equal(await run(fill), '#126ABC')
-  await opener()
-  assert.deepEqual(await run(alerts, trigger), { dot: false, counts: [], label: 'Apps' })
-  await run(() => document.querySelector('.ag-launcher-sheet[open] .ag-launcher-close').click())
+  if (mobile) {
+    await opener()
+    assert.deepEqual(await run(alerts, trigger), { dot: false, counts: [], label: 'Apps' })
+    await run(() => document.querySelector('.ag-launcher-sheet[open] .ag-launcher-close').click())
+  } else {
+    assert.equal(await run(selector => !!document.querySelector(selector + ' .ag-rail-badge'), trigger), false)
+  }
   await openAppearance()
   await run(() => document.querySelector('.ag-accent-custom button').click())
   await wait(() => document.documentElement.style.getPropertyValue('--accent-fill') === '#64A5FF')
