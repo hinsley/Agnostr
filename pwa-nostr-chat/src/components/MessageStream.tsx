@@ -349,7 +349,7 @@ interface BlockedRunSender {
 }
 
 type StreamRenderItem =
-  | { kind: 'message'; msg: GeoMessage }
+  | { kind: 'message'; msg: GeoMessage; grouped: boolean }
   | {
       kind: 'blocked-run'
       id: string
@@ -1006,20 +1006,29 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
     lastScrollHeightRef.current = el.scrollHeight
   }, [readingPage])
 
-  // Coalesce consecutive blocked-message placeholders into a single ultra-compact run indicator
+  const unreadDividerId = isDm || isServer ? null : engine.unreadDividerId
   const renderItems: StreamRenderItem[] = useMemo(() => {
     const items: StreamRenderItem[] = []
     for (const msg of visibleMessages) {
+      const prev = items[items.length - 1]
       if (!msg.isBlockedPlaceholder) {
-        items.push({ kind: 'message', msg })
+        const grouped =
+          prev?.kind === 'message' &&
+          prev.msg.pubkey === msg.pubkey &&
+          !prev.msg.isSystem && !msg.isSystem &&
+          !prev.msg.isEmote && !msg.isEmote &&
+          !msg.replyTo && msg.id !== unreadDividerId &&
+          !isUnconfirmed(prev.msg) && !isUnconfirmed(msg) &&
+          msg.createdAt - prev.msg.createdAt <= 180 &&
+          dateDayKey(prev.msg.createdAt) === dateDayKey(msg.createdAt)
+        items.push({ kind: 'message', msg, grouped })
         continue
       }
       const pkKey = msg.pubkey.toLowerCase()
       const handleLabel = (msg.displayHandle || formatHandle(msg.nickname, msg.pubkey).full)
         .trim()
         .replace(/^@+/, '')
-      const prev = items[items.length - 1]
-      if (prev && prev.kind === 'blocked-run') {
+      if (prev?.kind === 'blocked-run') {
         prev.totalCount += 1
         const existingSender = prev.senders.find((s) => s.pubkey.toLowerCase() === pkKey)
         if (existingSender) {
@@ -1038,7 +1047,7 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
       }
     }
     return items
-  }, [visibleMessages])
+  }, [visibleMessages, unreadDividerId])
 
   // Prefetch verified kind: 0 profile pictures for visible authors and active DM peer
   const { ensureProfilePictures } = engine
@@ -2652,26 +2661,8 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
                 }
 
                 const msg = item.msg
-                const prev = prevItem?.kind === 'message' ? prevItem.msg : null
-                const showUnreadDivider =
-                  !isDm &&
-                  !isServer &&
-                  !msg.isBlockedPlaceholder &&
-                  engine.unreadDividerId !== null &&
-                  msg.id === engine.unreadDividerId
-
-                const grouped =
-                  !isUnconfirmed(msg) &&
-                  !showDateDivider &&
-                  !showUnreadDivider &&
-                  !msg.isSystem &&
-                  !msg.isEmote &&
-                  !msg.replyTo &&
-                  prev !== null &&
-                  !prev.isSystem &&
-                  !prev.isEmote &&
-                  prev.pubkey === msg.pubkey &&
-                  msg.createdAt - prev.createdAt <= 180
+                const next = renderItems[idx + 1]
+                const showUnreadDivider = msg.id === unreadDividerId
 
                 const isLive =
                   initialIdsRef.current.key === streamKey && !initialIdsRef.current.ids.has(msg.id)
@@ -2844,7 +2835,8 @@ export const MessageStream: React.FC<MessageStreamProps> = ({
 
                     <MessageItem
                       message={msg}
-                      grouped={grouped}
+                      grouped={item.grouped}
+                      continuesGroup={next?.kind === 'message' && next.grouped}
                       isLive={isLive}
                       isMentioned={isMentioned}
                       isSearchActive={activeSearchMessageId === msg.id}

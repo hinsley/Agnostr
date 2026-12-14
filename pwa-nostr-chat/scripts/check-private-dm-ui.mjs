@@ -66,19 +66,80 @@ try {
     }
     if(sessionStorage.getItem('seeded'))return
     sessionStorage.setItem('seeded','1')
-    const sec=Math.floor(Date.now()/1000)
-    const messages=['Earlier test DM','Selected test DM'].map((content,i)=>({
-      id:'fixture'+i,peerPubkey:pk,senderPubkey:pk,content,createdAt:sec-4+i,isOwn:false,protocol:'nip17',deliveryStatus:'delivered'}))
+    const sec = new Date().setMinutes(0, 0, 0) / 1000
+    const midnight = new Date(sec * 1000).setHours(-24, 0, 0, 0) / 1000
+    const messages = [
+      ['before-midnight', 'Before midnight', midnight - 20],
+      ['after-midnight', 'After midnight', midnight + 20],
+      ['fixture0', 'Earlier test DM', sec - 90],
+      ['fixture1', 'Selected test DM', sec - 10],
+    ].map(([id, content, createdAt]) => ({
+      id, peerPubkey:pk, senderPubkey:pk, content, createdAt, isOwn:false, protocol:'nip17', deliveryStatus:'delivered',
+    }))
     localStorage.setItem('agnostr:v2:dm_threads',JSON.stringify([{peerPubkey:pk,peerNpub:npub,peerNickname:'Fixture',
       peerDisplayHandle:'Fixture',protocol:'nip17',messages,unreadCount:0,lastMessageAt:sec,lastPreview:'Selected test DM'}]))
   }
   const npub=nip19.npubEncode(peer.pubkey)
   await cdp('Page.enable')
   await cdp('Page.addScriptToEvaluateOnNewDocument',{source:'('+setup+')('+JSON.stringify({pk:peer.pubkey,npub})+')'})
-  if(process.argv.includes('--mobile'))await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+  const mobile = process.argv.includes('--mobile')
+  if (mobile) {
+    await cdp('Emulation.setDeviceMetricsOverride', {width:390, height:844, deviceScaleFactor:1, mobile:true})
+    await cdp('Emulation.setTouchEmulationEnabled', {enabled:true, maxTouchPoints:1})
+  }
   base.hash='dm='+npub+'&name=Fixture'
   await cdp('Page.navigate',{url:base.href})
   await wait(()=>!!document.getElementById('msg-fixture1'))
+  const timeVisible = id => {
+    const meta = document.getElementById('msg-' + id)?.querySelector('.ag-dm-meta')
+    return !!meta && meta.offsetHeight > 0 && getComputedStyle(meta).opacity === '1'
+  }
+  for (const id of ['before-midnight', 'after-midnight', 'fixture1']) assert.ok(await run(timeVisible, id), id)
+  const firstCollapsed = () => {
+    const meta = document.querySelector('#msg-fixture0 .ag-dm-meta')
+    return meta?.getBoundingClientRect().height === 0 && !meta.getAnimations().length
+  }
+  assert.ok(await run(firstCollapsed))
+  const gap = () => document.querySelector('#msg-fixture1 .ag-msg-rich').getBoundingClientRect().top -
+    document.querySelector('#msg-fixture0 .ag-msg-rich').getBoundingClientRect().bottom
+  const compactGap = await run(gap)
+  assert.ok(compactGap >= 0 && compactGap <= 6, 'Time still reserves a line between bubbles')
+  const { x, y } = await run(() => {
+    const rect = document.querySelector('#msg-fixture0 .ag-msg-rich').getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+  })
+  if (mobile) {
+    await cdp('Input.dispatchTouchEvent', { type:'touchStart', touchPoints:[{ x, y }] })
+    await cdp('Input.dispatchTouchEvent', { type:'touchEnd', touchPoints:[] })
+  } else {
+    await cdp('Input.dispatchMouseEvent', { type:'mousePressed', x, y, button:'left', clickCount:1 })
+    await cdp('Input.dispatchMouseEvent', { type:'mouseReleased', x, y, button:'left', clickCount:1 })
+  }
+  await wait(timeVisible, 'fixture0')
+  assert.ok(await run(gap) > compactGap)
+  assert.ok(await run(() => {
+    const row = document.querySelector('#msg-fixture0')
+    const bar = row.querySelector('.ag-msg-actions').getBoundingClientRect()
+    const text = row.querySelector('.ag-msg-rich').getBoundingClientRect()
+    const time = row.querySelector('time').getBoundingClientRect()
+    return [time, text].every(r => bar.left >= r.right || bar.right <= r.left ||
+      bar.top >= r.bottom || bar.bottom <= r.top)
+  }), 'Message actions overlap the text or its timestamp')
+  assert.equal(await run(() => new Date(document.querySelector('#msg-fixture1 time').dateTime) -
+    new Date(document.querySelector('#msg-fixture0 time').dateTime)), 80000)
+  await wait(firstCollapsed)
+  assert.equal(await run(gap), compactGap)
+  if (!mobile) {
+    await run(() => document.getElementById('msg-fixture0').focus())
+    const press = async key => {
+      for (const type of ['rawKeyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key, code:key })
+    }
+    await press('Enter')
+    await wait(timeVisible, 'fixture0')
+    await press('Escape')
+    await wait(firstCollapsed)
+  }
+  console.log('PASS compact DMs, separate days, temporary time on ' + (mobile ? 'touch' : 'click and keyboard'))
   await run(()=>document.querySelector('#msg-fixture1').click())
   await wait(()=>getComputedStyle(document.querySelector('#msg-fixture1 .ag-msg-actions')).pointerEvents!=='none')
   await run(()=>document.querySelector('#msg-fixture1 [aria-label="Reply to message"]').click())
@@ -116,6 +177,10 @@ try {
   await releaseAcks(true)
   await wait(()=>window.storedMessages().some(m=>m.content==='Retry this private message'&&m.deliveryStatus==='sent'))
   assert.equal(await run(()=>[...document.querySelectorAll('article')].filter(a=>a.textContent.includes('Retry this private message')).length),1)
+  await wait(() => {
+    const sent = [...document.querySelectorAll('.ag-msg-row.is-own .ag-dm-meta')]
+    return sent.length === 2 && !sent[0].offsetHeight && sent[1].offsetHeight && !!sent[1].querySelector('.ag-msg-delivery.sent')
+  })
   await run(()=>{window.holdTestAcks=true})
   const ownEmoji=await chooseReaction(0)
   await wait(e=>[...document.querySelectorAll('#msg-fixture1 .ag-reaction-pill.mine')].some(p=>p.textContent.includes(e)),ownEmoji)

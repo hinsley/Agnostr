@@ -431,6 +431,7 @@ export interface MessageV2MemberModeration {
 export interface MessageItemProps {
   message: GeoMessage
   grouped: boolean
+  continuesGroup?: boolean
   isLive: boolean
   isMentioned: boolean
   isSearchActive: boolean
@@ -518,6 +519,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
   ({
     message,
     grouped,
+    continuesGroup = false,
     isLive,
     isMentioned,
     isSearchActive,
@@ -628,6 +630,19 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       placement: 'above' | 'below'
     } | null>(null)
     const { openContextMenu } = useContextMenu()
+
+    const [toolbarFocused, setToolbarFocused] = useState(false)
+    const canRevealTime = isDmMode ? continuesGroup : grouped
+    const timeRevealed = canRevealTime && actionsRevealed
+    const toggleActions = () => {
+      setToolbarFocused(false)
+      onToggleActions(actionsRevealed ? null : message.id)
+    }
+    useEffect(() => {
+      if (!timeRevealed || toolbarFocused || pickerOpen || expandedPickerAnchor || confirmDelete) return
+      const timer = window.setTimeout(() => onToggleActions(null), 3000)
+      return () => window.clearTimeout(timer)
+    }, [timeRevealed, toolbarFocused, pickerOpen, expandedPickerAnchor, confirmDelete, onToggleActions])
 
     const warnUntrustedLinks = !message.isOwn && !isSenderTrusted && !allowUntrustedLinks
     const linkPreviewMode = (message.isOwn || isSenderExplicitlyTrusted) && displayContentOverride === undefined
@@ -1160,8 +1175,9 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
     const handleRowClick = (e: React.MouseEvent<HTMLElement>) => {
       const target = e.target as HTMLElement | null
       if (
+        e.defaultPrevented ||
         target?.closest(
-          'button, a, img, audio, video, input, .ag-voice-waveform, .ag-codeblock-copy, .ag-nostr-chip, .ag-post-embed, .ag-msg-fail-details'
+          'button, a, img, audio, video, input, textarea, select, [contenteditable], [role="button"], .ag-voice-waveform, .ag-codeblock-copy, .ag-nostr-chip, .ag-post-embed, .ag-msg-fail-details'
         )
       ) {
         return
@@ -1169,7 +1185,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       const sel = window.getSelection?.()
       if (sel && sel.toString().length > 0) return
 
-      onToggleActions(actionsRevealed ? null : message.id)
+      toggleActions()
     }
 
     const failureInfo =
@@ -1270,6 +1286,8 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       'ag-msg-row',
       message.isOwn ? 'is-own' : 'is-other',
       grouped ? 'grouped' : '',
+      isDmMode && continuesGroup ? 'continues-group' : '',
+      timeRevealed ? 'time-revealed' : '',
       isLive ? 'is-live' : '',
       isEmote ? 'is-emote' : '',
       isMentioned ? 'is-mentioned' : '',
@@ -1825,6 +1843,16 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       interceptMessageLinkClick(e)
     }
 
+    const timestamp = (
+      <time
+        className={`${!isDmMode && grouped ? 'ag-msg-gutter-time' : 'ag-msg-time'} tabular`}
+        dateTime={new Date(message.createdAt * 1000).toISOString()}
+        title={formatFullTimestamp(message.createdAt)}
+      >
+        {formatClock(message.createdAt)}
+      </time>
+    )
+
     const gatewayIndicator = message.viaMeshGateway && (
       <span
         className="ag-mesh-inline-icon"
@@ -1842,6 +1870,15 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
         className={rowClasses}
         onClick={handleRowClick}
         onContextMenu={handleContextMenu}
+        tabIndex={canRevealTime ? 0 : undefined}
+        onKeyDown={event => {
+          if (!canRevealTime || event.target !== event.currentTarget) return
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            if (!event.repeat) toggleActions()
+          }
+          if (event.key === 'Escape') onToggleActions(null)
+        }}
       >
         <div className="ag-msg-gutter">
           {!grouped ? (
@@ -1863,18 +1900,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 loading="lazy"
               />
             </button>
-          ) : (
-            <span
-              className={`ag-msg-gutter-time tabular ${message.deliveryStatus === 'failed' ? 'failed' : ''}`}
-              title={formatFullTimestamp(message.createdAt)}
-            >
-              {message.deliveryStatus === 'failed' ? (
-                <AlertCircle size={12} />
-              ) : (
-                formatClock(message.createdAt)
-              )}
-            </span>
-          )}
+          ) : !isDmMode && timestamp}
         </div>
 
         <div className="ag-msg-content">
@@ -1920,13 +1946,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 </span>
               )}
 
-              <time
-                className="ag-msg-time tabular"
-                dateTime={new Date(message.createdAt * 1000).toISOString()}
-                title={formatFullTimestamp(message.createdAt)}
-              >
-                {formatClock(message.createdAt)}
-              </time>
+              {timestamp}
 
               {editedAt && (
                 <span
@@ -2216,13 +2236,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           {isDmMode && (
             <div className="ag-dm-meta">
               {gatewayIndicator}
-              <time
-                className="ag-msg-time tabular"
-                dateTime={new Date(message.createdAt * 1000).toISOString()}
-                title={formatFullTimestamp(message.createdAt)}
-              >
-                {formatClock(message.createdAt)}
-              </time>
+              {timestamp}
               {editedAt && (
                 <span className="ag-msg-edited" title={formatFullTimestamp(editedAt)}>(edited)</span>
               )}
@@ -2390,6 +2404,8 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           className={`ag-msg-actions ${pickerOpen || expandedPickerAnchor ? 'picker-open' : ''}`}
           role="toolbar"
           aria-label="Message actions"
+          onFocus={event => setToolbarFocused(event.target.matches(':focus-visible'))}
+          onBlur={() => setToolbarFocused(false)}
         >
           {onReact && (
             <div ref={quickPickerWrapRef} style={{ position: 'relative' }}>

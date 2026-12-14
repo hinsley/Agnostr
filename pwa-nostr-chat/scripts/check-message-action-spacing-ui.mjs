@@ -99,6 +99,12 @@ try {
   await wait(()=>document.querySelectorAll('.ag-msg-row .ag-msg-rich').length>=3)
   const toolbarCount = () => document.querySelectorAll('.ag-msg-actions').length
   if (mobile) assert.equal(await run(toolbarCount), 0)
+  const groupedClock = () => getComputedStyle(document.querySelector('.ag-msg-row.grouped .ag-msg-gutter-time')).opacity
+  assert.equal(await run(groupedClock), '0')
+  await run(() => document.querySelector('.ag-msg-row.grouped .ag-msg-rich').click())
+  await wait(() => getComputedStyle(document.querySelector('.ag-msg-row.grouped .ag-msg-gutter-time')).opacity === '1')
+  await wait(() => getComputedStyle(document.querySelector('.ag-msg-row.grouped .ag-msg-gutter-time')).opacity === '0')
+  await run(() => document.querySelector('.ag-stream-scroll').click())
   const measure = prefix => {
     const row = [...document.querySelectorAll('.ag-msg-row')].find(n=>n.querySelector('.ag-msg-rich')?.textContent.startsWith(prefix))
     const toolbar = row.querySelector('.ag-msg-actions')

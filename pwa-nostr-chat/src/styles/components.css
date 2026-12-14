@@ -2885,7 +2885,6 @@ img.ag-avatar-other-client,
   color: var(--text-secondary);
 }
 
-/* Fixed 36px Left Gutter (34px Rounded-Square Avatar OR Hover Timestamp) */
 .ag-msg-gutter {
   width: 36px;
   flex: 0 0 36px;
@@ -2916,25 +2915,28 @@ img.ag-avatar-other-client,
 }
 
 .ag-msg-gutter-time {
+  width: 100%;
+  min-height: 22px;
+  display: grid;
+  place-items: center;
+  text-align: center;
   font-size: 10.5px;
-  line-height: 22px;
-  color: var(--text-muted);
+  line-height: 11px;
+  color: var(--text-secondary);
   opacity: 0;
-  white-space: nowrap;
   user-select: none;
   transition: opacity var(--dur-fast) ease;
 }
 
-.ag-msg-row:hover .ag-msg-gutter-time,
-.ag-msg-row.actions-open .ag-msg-gutter-time,
-.ag-msg-gutter-time.failed {
-  opacity: 1;
+.ag-msg-row.time-revealed .ag-msg-gutter-time { opacity: 1; }
+
+@media (hover: hover) and (pointer: fine) {
+  .ag-msg-gutter-time:hover { opacity: 1; }
 }
 
-.ag-msg-gutter-time.failed {
-  color: var(--status-danger);
-  display: inline-flex;
-  align-items: center;
+.ag-msg-row[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .ag-msg-sys-dot {
@@ -3428,7 +3430,7 @@ img.ag-avatar-other-client,
 }
 
 .ag-msg-row:hover .ag-msg-actions,
-.ag-msg-row:focus-within .ag-msg-actions,
+.ag-msg-row:focus-within:not(:focus) .ag-msg-actions,
 .ag-msg-row.actions-open .ag-msg-actions,
 .ag-msg-actions.picker-open {
   opacity: 1;
