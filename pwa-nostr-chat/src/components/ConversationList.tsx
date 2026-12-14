@@ -71,13 +71,6 @@ import { UserProfileDock } from './UserProfileDock'
 
 export type ListTab = 'bitchat' | 'dms' | 'servers'
 
-function channelInitials(name: string): string {
-  const words = name.toUpperCase().match(/[\p{L}\p{N}]+/gu)
-  if (!words) return Array.from(name)[0] || '#'
-  if (words.length > 1) return Array.from(words[0])[0] + Array.from(words[1])[0]
-  return Array.from(words[0]).slice(0, 2).join('')
-}
-
 function formatBadgeCount(count: number): string {
   return count > 99 ? '99+' : String(count)
 }
@@ -140,14 +133,7 @@ export interface ConversationListProps {
   onPlaySound?: (cue: SoundCue) => void
 }
 
-interface ListProps extends ConversationListProps {
-  compact: boolean
-  onExpand: () => void
-}
-
-export const ConversationList: React.FC<ListProps> = ({
-  compact,
-  onExpand,
+export const ConversationList: React.FC<ConversationListProps> = ({
   engine,
   activeTab,
   collapsed = false,
@@ -921,7 +907,6 @@ export const ConversationList: React.FC<ListProps> = ({
         dividerBefore: true,
         onSelect: () => {
           onPlaySound?.('click')
-          if (compact) onExpand()
           setTextSectionOpen(true)
           setAddingChannelServerId(server.id)
           setChannelNameDraft('')
@@ -1205,7 +1190,7 @@ export const ConversationList: React.FC<ListProps> = ({
       '--srv-accent': server.accentColor || 'var(--accent)',
     } as CSSProperties
 
-    const visibleChannels = compact || textSectionOpen
+    const visibleChannels = textSectionOpen
       ? server.channels
       : server.channels.filter(
           (ch) =>
@@ -1226,12 +1211,9 @@ export const ConversationList: React.FC<ListProps> = ({
           }}
           onContextMenu={(e) => openServerHeaderMenu(e, server, canAddChannel)}
           aria-label={`${server.name} menu`}
-          title={compact ? `${server.name} menu` : undefined}
         >
           <span className="ag-srv-pane-head-left truncate">
-            <span className="ag-srv-pane-name truncate">
-              {compact ? getGroupSpecifier(server.name, server.icon) : server.name}
-            </span>
+            <span className="ag-srv-pane-name truncate">{server.name}</span>
           </span>
           <ChevronDown size={15} className="ag-srv-pane-caret" aria-hidden="true" />
         </button>
@@ -1284,21 +1266,11 @@ export const ConversationList: React.FC<ListProps> = ({
                     }}
                     onContextMenu={(e) => openServerContextMenu(e, server, ch)}
                     aria-current={active ? 'page' : undefined}
-                    title={compact ? `#${ch.name}` : undefined}
-                    aria-label={compact ? [
-                      ch.name,
-                      chUnread > 0 && `${chUnread} unread`,
-                      chMentions > 0 && `${chMentions} mentions`,
-                    ].filter(Boolean).join(', ') : undefined}
                   >
-                    {compact ? (
-                      <span className="ag-channel-initials">{channelInitials(ch.name)}</span>
-                    ) : (
-                      <span className="ag-srv-ch-left truncate">
-                        <Hash size={13} className="ag-srv-ch-icon" />
-                        <span className="truncate">{ch.name}</span>
-                      </span>
-                    )}
+                    <span className="ag-srv-ch-left truncate">
+                      <Hash size={13} className="ag-srv-ch-icon" />
+                      <span className="truncate">{ch.name}</span>
+                    </span>
                     {chMentions > 0 ? (
                       <span
                         className="ag-ping-badge tabular"
@@ -1315,7 +1287,7 @@ export const ConversationList: React.FC<ListProps> = ({
                 )
               })}
 
-              {!compact && canAddChannel && addingChannelServerId === server.id && (
+              {canAddChannel && addingChannelServerId === server.id && (
                 <form
                   className="ag-srv-inline-add-form"
                   onSubmit={(e) => void handleAddChannel(e, server.id)}
@@ -1374,14 +1346,12 @@ export const ConversationList: React.FC<ListProps> = ({
               </button>
             </div>
 
-            {(compact || voiceSectionOpen || isInThisCall || voiceParticipants.length > 0) && (
+            {(voiceSectionOpen || isInThisCall || voiceParticipants.length > 0) && (
               <div className="ag-srv-pane-voice-group">
                 <div className={`ag-srv-pane-voice-row ${isInThisCall ? 'in-call' : ''}`}>
                   <button
                     type="button"
                     className="ag-srv-pane-voice-btn"
-                    title={compact ? `Voice Lounge · ${voiceCount}/${voiceMax}` : undefined}
-                    aria-label={compact ? `Voice Lounge, ${voiceCount} of ${voiceMax} in voice` : undefined}
                     disabled={(!isInThisCall && voiceFull) || joiningVoiceServerId === server.id}
                     onClick={() => {
                       if (isInThisCall) {
@@ -1456,9 +1426,7 @@ export const ConversationList: React.FC<ListProps> = ({
   return (
     <aside
       className={`ag-conv-pane ${collapsed ? 'collapsed' : ''} ${isMobileServersSplit ? 'is-mobile-servers' : ''}`}
-      id="ag-conversations"
       data-list={activeTab}
-      data-compact={compact || undefined}
       aria-label="Conversations"
     >
       {activeTab !== 'servers' && (
@@ -1495,7 +1463,7 @@ export const ConversationList: React.FC<ListProps> = ({
               </>
             )}
 
-            {activeTab === 'dms' && !compact && (
+            {activeTab === 'dms' && (
               <>
                 {onShowQr && (
                   <button
@@ -2365,7 +2333,7 @@ export const ConversationList: React.FC<ListProps> = ({
 
         {/* ================= PEOPLE TAB (Messages + Trusted Friends) ================= */}
         {activeTab === 'dms' && (() => {
-          const filterQuery = compact ? '' : dmDraft.trim().toLowerCase()
+          const filterQuery = dmDraft.trim().toLowerCase()
           const isShareableInput =
             dmDraft.trim().length >= 8 && parseShareTarget(dmDraft.trim()) !== null
           const selfMaster = engine.identity.masterPubkey.toLowerCase()
@@ -2526,12 +2494,8 @@ export const ConversationList: React.FC<ListProps> = ({
                           <button
                             type="button"
                             className="ag-chat-row dm"
-                            onClick={() => onOpenDm(thread.peerPubkey, thread.peerNickname)}
                             aria-current={active ? 'page' : undefined}
-                            title={compact ? thread.peerDisplayHandle : undefined}
-                            aria-label={compact
-                              ? thread.peerDisplayHandle + (hasUnread ? `, ${visibleUnread} unread` : '')
-                              : undefined}
+                            onClick={() => onOpenDm(thread.peerPubkey, thread.peerNickname)}
                           >
                             <div className="ag-chat-row-avatar-img-wrap">
                               <AvatarImg
@@ -2541,9 +2505,6 @@ export const ConversationList: React.FC<ListProps> = ({
                                 height={36}
                                 className="ag-chat-row-avatar-img"
                               />
-                              {compact && hasUnread && (
-                                <span className="ag-ping-badge tabular">{formatBadgeCount(visibleUnread)}</span>
-                              )}
                               {trusted && (
                                 <span className="ag-avatar-trust-badge" title="Trusted friend">
                                   <ShieldCheck size={11} />
@@ -2665,10 +2626,8 @@ export const ConversationList: React.FC<ListProps> = ({
                           <button
                             type="button"
                             className="ag-chat-row dm"
-                            onClick={() => onOpenDm(entry.pubkey, nickname)}
                             aria-current={active ? 'page' : undefined}
-                            title={compact ? displayHandle : undefined}
-                            aria-label={compact ? displayHandle : undefined}
+                            onClick={() => onOpenDm(entry.pubkey, nickname)}
                           >
                             <div className="ag-chat-row-avatar-img-wrap">
                               <AvatarImg

@@ -80,14 +80,13 @@ import type { ServerMessage, ServerSummary } from './types/servers'
 import type { WalletInitialIntent, ZapTarget } from './types/wallet'
 import { bitchatAudio, type SoundCue } from './utils/sound'
 import { shortPubkey } from './utils/identicon'
-import type { ActiveWorkspace } from './components/AppRail'
+import AppRail, { type ActiveWorkspace } from './components/AppRail'
 import { AvatarImg } from './components/AvatarImg'
 import {
   registerInternalAgoraLinkHandler,
   UntrustedLinkModal,
 } from './components/UntrustedLinkModal'
-import type { ListTab } from './components/ConversationList'
-import { ConversationTray, NavigationTray } from './components/DesktopTrays'
+import ConversationList, { type ListTab } from './components/ConversationList'
 import BitchatChannelDrawer from './components/BitchatChannelDrawer'
 import UserListPane from './components/UserListPane'
 import MobileTabBar from './components/MobileTabBar'
@@ -1824,8 +1823,6 @@ export function App() {
   }, [])
 
   const userListCollapsed = isDm ? dmListCollapsed : roomListCollapsed
-  const desktopUsersVisible = workspace === 'chat' && !isBitchatGlobe && !isBitchatMesh &&
-    !isEmptyChatStage && !userListCollapsed && !isMobileViewport
   const handleToggleUserList = useCallback(() => {
     bitchatAudio.play('click')
     if (isMobileViewport) {
@@ -3332,8 +3329,7 @@ export function App() {
         className={`ag-shell-body ${isSwipingLeft ? 'is-swiping-left' : ''} ${isSwipingRight ? 'is-swiping-right' : ''}`}
       >
         {!isMobileViewport && (
-          <NavigationTray
-            userListVisible={desktopUsersVisible}
+          <AppRail
             engine={engine}
             workspace={workspace}
             listTab={listTab}
@@ -3467,49 +3463,51 @@ export function App() {
                   aria-hidden="true"
                 />
 
-                <ConversationTray
-                  mobileOpen={mobileScreen === 'list'}
-                  swiping={isSwipingLeft}
-                  userListVisible={desktopUsersVisible}
-                  engine={engine}
-                  activeTab={listTab}
-                  collapsed={sidebarCollapsed}
-                  isMobileViewport={isMobileViewport}
-                  selectedServerId={selectedServerId}
-                  onSelectServer={handleSelectServer}
-                  onTabChange={handleSelectChatTab}
-                  onTuneChannel={handleTuneChannel}
-                  onOpenDm={handleOpenDm}
-                  onCloseDmThread={handleCloseDmThread}
-                  onSelectServerChannel={handleSelectServerChannel}
-                  onOpenServerHub={handleOpenServerHub}
-                  onOpenServerSettings={handleOpenServerSettings}
-                  onOpenCommandPalette={() => setCmdkOpen(true)}
-                  onExpandRadar={handleExpandRadar}
-                  onOpenSettings={handleOpenSettings}
-                  onOpenOwnAgoraProfile={() => {
-                    handleSelectWorkspace('agora')
-                    engine.agora.openProfile(engine.identity.masterPubkey)
-                  }}
-                  amailOpen={false}
-                  onOpenAmail={handleOpenAmail}
-                  onOpenAmailCompose={handleOpenAmailCompose}
-                  onOpenWallet={handleOpenWallet}
-                  onOpenZap={handleOpenZap}
-                  onLocateMe={() => void handleLocateMe()}
-                  onFocusActiveCall={() => {
-                    setMobileScreen('chat')
-                    setCallExpanded(true)
-                  }}
-                  onInspectPeer={setInspectedPeer}
-                  onEditPeerNote={handleOpenPeerNote}
-                  onShowQr={setQrShareTarget}
-                  onOpenScanner={handleOpenScanner}
-                  onResolvedShareTarget={handleResolvedShareTarget}
-                  pwa={pwa}
-                  onOpenInstall={handleOpenInstall}
-                  onPlaySound={playSound}
-                />
+                <div
+                  className={`ag-conv-col ${mobileScreen === 'list' ? 'open' : ''} ${isSwipingLeft ? 'is-swiping' : ''}`}
+                  inert={isMobileViewport ? mobileScreen !== 'list' && !isSwipingLeft : sidebarCollapsed}
+                >
+                  <ConversationList
+                    engine={engine}
+                    activeTab={listTab}
+                    collapsed={sidebarCollapsed}
+                    isMobileViewport={isMobileViewport}
+                    selectedServerId={selectedServerId}
+                    onSelectServer={handleSelectServer}
+                    onTabChange={handleSelectChatTab}
+                    onTuneChannel={handleTuneChannel}
+                    onOpenDm={handleOpenDm}
+                    onCloseDmThread={handleCloseDmThread}
+                    onSelectServerChannel={handleSelectServerChannel}
+                    onOpenServerHub={handleOpenServerHub}
+                    onOpenServerSettings={handleOpenServerSettings}
+                    onOpenCommandPalette={() => setCmdkOpen(true)}
+                    onExpandRadar={handleExpandRadar}
+                    onOpenSettings={handleOpenSettings}
+                    onOpenOwnAgoraProfile={() => {
+                      handleSelectWorkspace('agora')
+                      engine.agora.openProfile(engine.identity.masterPubkey)
+                    }}
+                    amailOpen={false}
+                    onOpenAmail={handleOpenAmail}
+                    onOpenAmailCompose={handleOpenAmailCompose}
+                    onOpenWallet={handleOpenWallet}
+                    onOpenZap={handleOpenZap}
+                    onLocateMe={() => void handleLocateMe()}
+                    onFocusActiveCall={() => {
+                      setMobileScreen('chat')
+                      setCallExpanded(true)
+                    }}
+                    onInspectPeer={setInspectedPeer}
+                    onEditPeerNote={handleOpenPeerNote}
+                    onShowQr={setQrShareTarget}
+                    onOpenScanner={handleOpenScanner}
+                    onResolvedShareTarget={handleResolvedShareTarget}
+                    pwa={pwa}
+                    onOpenInstall={handleOpenInstall}
+                    onPlaySound={playSound}
+                  />
+                </div>
               </>
             )}
 

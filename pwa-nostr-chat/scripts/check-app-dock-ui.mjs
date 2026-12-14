@@ -94,6 +94,8 @@ try {
     }]))
     localStorage.setItem('agnostr:v2:device_seed', secret)
     localStorage.setItem('agnostr:v2:settings', JSON.stringify({ bitchatEnabled: false }))
+    localStorage.setItem('agnostr:v2:navigation_tray', JSON.stringify({width: 320, compact: true}))
+    localStorage.setItem('agnostr:v2:conversation_tray', JSON.stringify({width: 480, compact: false}))
     localStorage.setItem('agnostr:v2:active_geohash', 'u4pr')
     localStorage.setItem('agnostr_bitchat_radar_mode', 'list')
   }
@@ -189,56 +191,22 @@ try {
   await wait(() => location.hash === '#people')
   assert.deepEqual(await run(inspect, mobile), before)
   if (!mobile) {
-    const rail = 'ag-navigation'
-    const list = 'ag-conversations'
-    const checkSizes = (navWidth, listWidth) => wait(sizes => Object.entries(sizes).every(([id, width]) => {
-      const handle = document.querySelector(`[role="separator"][aria-controls="${id}"]`)
-      const pane = document.getElementById(id)
-      return Number(handle?.getAttribute('aria-valuenow')) === width && pane?.offsetWidth === width &&
-        Math.abs(pane.getBoundingClientRect().right - handle.getBoundingClientRect().left - handle.offsetWidth / 2) < 1
-    }), { [rail]: navWidth, [list]: listWidth })
-    const resize = async (id, delta) => {
-      const { x, y } = await run(id => {
-        const rect = document.querySelector(`[aria-controls="${id}"]`).getBoundingClientRect()
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
-      }, id)
-      const send = (type, x, buttons) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons, clickCount: 1 })
-      await send('mousePressed', x, 1)
-      await send('mouseMoved', x + delta, 1)
-      await send('mouseReleased', x + delta, 0)
+    const checkWidths = async rail => {
+      await wait(() => document.querySelector('.ag-conv-pane')?.offsetWidth === 240)
+      assert.deepEqual(await run(() => ({
+        rail: document.querySelector('.ag-app-rail').offsetWidth,
+        label: !!document.querySelector('[data-rail-nav="people"] .ag-rail-app-label').offsetWidth,
+        handles: document.querySelectorAll('.ag-tray-divider, [role="separator"][aria-orientation="vertical"]').length,
+      })), { rail, label: rail === 192, handles: 0 })
     }
-    const toggle = async id => {
-      await run(id => document.querySelector(`[aria-controls="${id}"]`).focus(), id)
-      for (const type of ['rawKeyDown', 'keyUp']) {
-        await cdp('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-      }
-    }
-    await checkSizes(192, 240)
-    await resize(rail, 24)
-    await checkSizes(216, 240)
-    await resize(list, -30)
-    await checkSizes(216, 210)
-    await resize(list, -112)
-    await checkSizes(216, 64)
-    await resize(rail, -128)
-    await checkSizes(64, 64)
-    await cdp('Page.reload')
-    await checkSizes(64, 64)
-    assert.ok(await run(() => Array.from(document.querySelectorAll('[data-rail-nav]')).every(button =>
-      button.querySelector('svg').clientWidth > 0 && !button.querySelector('.ag-rail-app-label').offsetWidth)))
-    assert.equal(await run(selector => document.querySelector(selector + ' .ag-rail-badge').innerText, trigger), '1')
-    await toggle(rail)
-    await checkSizes(216, 64)
-    await toggle(list)
-    await checkSizes(216, 210)
-    await toggle(rail)
-    for (const width of [867, 868]) {
+    await checkWidths(192)
+    for (const width of [1600, 1141, 1140, 867, 868]) {
       await cdp('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: false })
       await wait(phone => Boolean(document.querySelector(phone ? '[data-mtab-id="apps"]' : '.ag-rail-add')), width === 867)
       assert.deepEqual((await run(inspect, width === 867)).map(b => b.label), labels(width === 867))
-      assert.equal(await run(() => document.querySelectorAll('.ag-tray-divider').length), width === 867 ? 0 : 2)
+      if (width !== 867) await checkWidths(width > 1140 ? 192 : 64)
     }
-    await checkSizes(64, 210)
+    assert.equal(await run(selector => document.querySelector(selector + ' .ag-rail-badge').innerText, trigger), '1')
   }
   await selectApp('agora', 'Agora')
   await wait(() => location.hash === '#agora' && !!document.querySelector('.ag-agora-shell'))

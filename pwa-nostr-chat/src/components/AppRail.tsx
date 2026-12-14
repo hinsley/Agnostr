@@ -335,7 +335,6 @@ export const AppRail: React.FC<AppRailProps> = ({
   return (
     <nav
       ref={appRailRef}
-      id="ag-navigation"
       className="ag-app-rail ag-desktop-only"
       aria-label="Agnostr apps and groups"
       onScroll={hideTooltip}
