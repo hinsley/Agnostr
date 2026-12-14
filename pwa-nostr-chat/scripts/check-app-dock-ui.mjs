@@ -56,10 +56,11 @@ try {
   const ownerKey = generateSecretKey()
   const secretKey = generateSecretKey()
   const host = { mode: 'local', pubkey: getPublicKey(secretKey), secretKey }
-  const setup = ({ secret, hostPubkey }) => {
+  const setup = ({ secret, hostPubkey, globalNotes }) => {
     window.hostSubscriptions = new Map()
     window.hostEvents = new Map()
     window.capturedSubFilters = []
+    window.pendingSearches = new Set()
     window.WebSocket = class extends EventTarget {
       static CONNECTING = 0
       static OPEN = 1
@@ -72,6 +73,12 @@ try {
       send(raw) {
         const [type, id, ...filters] = JSON.parse(raw)
         if (type === 'REQ') window.capturedSubFilters.push(...filters)
+        // Keep search requests open until the client cancels them.
+        if (type === 'REQ' && filters.some(f => f.search || f['#t']?.includes('moon'))) {
+          window.pendingSearches.add(id)
+          return
+        }
+        if (type === 'CLOSE') window.pendingSearches.delete(id)
         if (type === 'REQ' && filters.some(f => f.kinds?.includes(25058))) window.hostSubscriptions.set(id, this)
         if (type === 'CLOSE') window.hostSubscriptions.delete(id)
         if (type === 'EVENT' && id.kind === 25058) {
@@ -93,13 +100,21 @@ try {
       addedAt: Date.now(), capabilities: ['video'],
     }]))
     localStorage.setItem('agnostr:v2:device_seed', secret)
+    localStorage.setItem('agnostr:v1:agora_feed_cache', JSON.stringify({ global: globalNotes }))
     localStorage.setItem('agnostr:v2:settings', JSON.stringify({ bitchatEnabled: false }))
     localStorage.setItem('agnostr:v2:navigation_tray', JSON.stringify({width: 320, compact: true}))
     localStorage.setItem('agnostr:v2:conversation_tray', JSON.stringify({width: 480, compact: false}))
     localStorage.setItem('agnostr:v2:active_geohash', 'u4pr')
     localStorage.setItem('agnostr_bitchat_radar_mode', 'list')
   }
-  const fixture = { secret: Buffer.from(ownerKey).toString('hex'), hostPubkey: host.pubkey }
+  const globalNotes = Array.from({ length: 42 }, (_, i) => ({
+    rawEvent: finalizeEvent({
+      kind: 1, created_at: Math.floor(Date.now() / 1000) - i,
+      content: i < 2 ? `Night photo ${i} #moon` : `Day photo ${i}`,
+      tags: i < 2 ? [['t', 'moon']] : [],
+    }, secretKey),
+  }))
+  const fixture = { secret: Buffer.from(ownerKey).toString('hex'), hostPubkey: host.pubkey, globalNotes }
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setup})(${JSON.stringify(fixture)})` })
   if (mobile) {
     await cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 650, deviceScaleFactor: 1, mobile: true })
@@ -218,6 +233,75 @@ try {
   await run(() => Array.from(document.querySelectorAll('.ag-agora-tabs button'))
     .find(button => button.textContent === 'Global').click())
   await wait(() => document.querySelector('.ag-agora-tabs [aria-current="page"]')?.textContent === 'Global')
+  const openSearch = async () => {
+    if (mobile) {
+      await run(() => document.querySelector('.ag-agora-mobile-discover-btn').click())
+      await wait(() => document.querySelector('.ag-agora-right.open')?.getBoundingClientRect().right <= innerWidth + 1)
+    }
+    await run(() => document.querySelector('.ag-agora-search-input').focus())
+  }
+  const press = async (key, code) => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await cdp('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: code })
+    }
+  }
+  const submitSearch = async text => {
+    await openSearch()
+    await cdp('Input.insertText', { text })
+    await run(() => document.querySelector('.ag-agora-search-form').requestSubmit())
+    await wait(() => window.pendingSearches.size > 0 &&
+      document.querySelectorAll('.ag-agora-stream .ag-agora-card').length === 2 &&
+      document.querySelector('.ag-agora-right').getBoundingClientRect().left >= (innerWidth <= 867 ? innerWidth - 1 : 0))
+  }
+  const assertCleared = async () => {
+    await wait(() => document.querySelector('.ag-agora-tabs [aria-current="page"]')?.textContent === 'Global' &&
+      document.querySelector('.ag-agora-search-input').value === '')
+    assert.equal(await run(() => window.pendingSearches.size), 0)
+    assert.equal(await run(() => document.querySelectorAll('.ag-agora-shell [aria-label="Clear search"]').length), 0)
+  }
+  const countCards = () => document.querySelectorAll('.ag-agora-stream .ag-agora-card').length
+  const initialCount = await run(countCards)
+  assert.ok(initialCount > 2 && initialCount < globalNotes.length)
+  await submitSearch('moon')
+  const clear = await run(() => {
+    const buttons = document.querySelectorAll('.ag-agora-shell [aria-label="Clear search"]')
+    const rect = buttons[0].getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, count: buttons.length,
+      native: document.querySelector('.ag-agora-search-input').type === 'search' }
+  })
+  assert.equal(clear.native, false)
+  assert.equal(clear.count, 1)
+  const { x, y } = clear
+  if (mobile) {
+    await cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    await cdp('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  } else {
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+    }
+  }
+  await assertCleared()
+  assert.equal(await run(countCards), initialCount)
+  const scrollTop = await run(() => {
+    const stream = document.querySelector('.ag-agora-stream')
+    stream.scrollTop = stream.scrollHeight
+    return stream.scrollTop
+  })
+  await wait(count => document.querySelectorAll('.ag-agora-stream .ag-agora-card').length > count, initialCount)
+  await submitSearch('#moon')
+  await openSearch()
+  await press('Escape', 27)
+  await assertCleared()
+  await wait(y => Math.abs(document.querySelector('.ag-agora-stream').scrollTop - y) < 2, scrollTop)
+  await cdp('Input.insertText', { text: 'moon' })
+  await run(() => document.querySelector('.ag-agora-search-form').requestSubmit())
+  await wait(() => window.pendingSearches.size > 0 && !document.querySelector('.ag-agora-tabs'))
+  await openSearch()
+  await run(() => document.querySelector('.ag-agora-search-input').select())
+  await press('Backspace', 8)
+  await assertCleared()
+  if (mobile) await run(() => document.querySelector('.ag-agora-right .ag-agora-drawer-close').click())
+  console.log('PASS Agora search, one clear control, cancellation, keyboard clearing, feed batches and scroll restoration')
   await run(() => document.querySelector('.ag-agora-filter-toggle').click())
   await wait(() => !!document.querySelector('.ag-agora-feed-filters'))
   await selectApp('aggregate', 'Aggregate')

@@ -882,7 +882,6 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
   const threadGenRef = useRef(0)
   const profileViewGenRef = useRef(0)
   const profileRetryTimerRef = useRef<number | null>(null)
-  const searchGenRef = useRef(0)
   const discoveryWarmedRef = useRef(false)
 
   // Resolved read & write relay lists
@@ -4691,20 +4690,32 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
   }, [openArticleInternal, openProfileInternal, openThreadByIdInternal])
 
   // Search & Hashtag explorer
+  const searchRequestRef = useRef<ReturnType<typeof queryOneShot> | null>(null)
+  const cancelSearchRequest = useCallback(() => {
+    searchRequestRef.current?.cancel()
+    searchRequestRef.current = null
+  }, [])
+
+  const startSearchRequest = useCallback((...args: Parameters<typeof queryOneShot>) => {
+    cancelSearchRequest()
+    const request = queryOneShot(...args)
+    searchRequestRef.current = request
+    return request
+  }, [cancelSearchRequest, queryOneShot])
+
   const clearSearch = useCallback(() => {
-    searchGenRef.current += 1
+    cancelSearchRequest()
     setSearchQuery('')
     setActiveHashtag(null)
-    setSearchResults([])
-    setSearchProfiles([])
+    setSearchResults((prev) => prev.length ? [] : prev)
+    setSearchProfiles((prev) => prev.length ? [] : prev)
     setSearchLoading(false)
-  }, [])
+  }, [cancelSearchRequest])
 
   const selectHashtag = useCallback(
     (rawTag: string) => {
       const clean = normalizeHashtag(rawTag)
       if (!clean) return
-      const gen = ++searchGenRef.current
       setSearchQuery('')
       setActiveHashtag(clean)
       setSearchProfiles([])
@@ -4720,7 +4731,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       const byId = new Map<string, AgoraNote>()
       for (const n of localMatches) byId.set(n.id, n)
 
-      const { promise } = queryOneShot(
+      const request = startSearchRequest(
         'hashtag',
         relays,
         [{ kinds: [KIND_AGORA_NOTE], '#t': [clean], limit: 60 }],
@@ -4735,8 +4746,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         }
       )
 
-      void promise.then(() => {
-        if (searchGenRef.current !== gen) return
+      void request.promise.then(() => {
+        if (searchRequestRef.current !== request) return
+        searchRequestRef.current = null
         const sorted = Array.from(byId.values())
           .sort((a, b) => b.createdAt - a.createdAt)
           .slice(0, 100)
@@ -4746,7 +4758,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         setSearchLoading(false)
       })
     },
-    [ingestNotesBatch, queryOneShot, warmDependenciesForNotes]
+    [ingestNotesBatch, startSearchRequest, warmDependenciesForNotes]
   )
 
   const runSearch = useCallback(
@@ -4764,6 +4776,8 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
           selectHashtag(target.tag)
           return
         }
+        cancelSearchRequest()
+        setSearchLoading(false)
         if (target.kind === 'note') {
           void openThreadById(target.eventId, target.relays)
           return
@@ -4781,7 +4795,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
               return
             }
             let matchedNote: AgoraNote | null = null
-            const { promise } = queryOneShot(
+            const request = startSearchRequest(
               'hex-probe',
               socialRelaysRef.current,
               [{ ids: [lowerHex], limit: 1 }],
@@ -4794,7 +4808,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
                 },
               }
             )
-            await promise
+            await request.promise
+            if (searchRequestRef.current !== request) return
+            searchRequestRef.current = null
             if (matchedNote) {
               ingestNotesBatch([matchedNote])
               openThread(lowerHex)
@@ -4808,7 +4824,6 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         }
       }
 
-      const gen = ++searchGenRef.current
       const qLower = trimmed.toLowerCase()
       setActiveHashtag(null)
       setSearchQuery(trimmed)
@@ -4844,7 +4859,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       const profMap = new Map<string, AgoraProfile>()
       for (const p of localProfs) profMap.set(p.pubkey, p)
 
-      const { promise } = queryOneShot(
+      const request = startSearchRequest(
         'search',
         AGORA_SEARCH_RELAYS,
         [
@@ -4872,8 +4887,9 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
         }
       )
 
-      await promise
-      if (searchGenRef.current !== gen) return
+      await request.promise
+      if (searchRequestRef.current !== request) return
+      searchRequestRef.current = null
 
       const finalNotes = Array.from(noteMap.values())
         .sort((a, b) => b.createdAt - a.createdAt)
@@ -4888,14 +4904,15 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       setSearchLoading(false)
     },
     [
+      cancelSearchRequest,
       clearSearch,
       ingestNotesBatch,
       ingestProfilesBatch,
       openProfile,
       openThread,
       openThreadById,
-      queryOneShot,
       selectHashtag,
+      startSearchRequest,
       warmDependenciesForNotes,
     ]
   )
@@ -5060,7 +5077,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     discoveryWarmedRef.current = false
     threadGenRef.current += 1
     profileViewGenRef.current += 1
-    searchGenRef.current += 1
+    cancelSearchRequest()
 
     try {
       localStorage.removeItem(AGORA_PROFILES_STORAGE_KEY)
@@ -5111,12 +5128,13 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
     setSearchResults([])
     setSearchProfiles([])
     setSearchLoading(false)
-  }, [])
+  }, [cancelSearchRequest])
 
   // Unmount cleanup (timers & in-flight one-shot subs; preserves localStorage cache)
   useEffect(() => {
     const cancels = activeCancelsRef.current
     return () => {
+      cancelSearchRequest()
       for (const cancel of Array.from(cancels)) {
         cancel()
       }
@@ -5130,7 +5148,7 @@ export function useAgora(options: UseAgoraOptions): AgoraEngine {
       if (globalCacheTimerRef.current !== null) window.clearTimeout(globalCacheTimerRef.current)
       if (profileRetryTimerRef.current !== null) window.clearTimeout(profileRetryTimerRef.current)
     }
-  }, [])
+  }, [cancelSearchRequest])
 
   const visibleThread = useMemo<AgoraThreadState | null>(() => {
     if (!thread) return null

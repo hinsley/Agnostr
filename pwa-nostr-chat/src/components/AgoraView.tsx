@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { InlineLinkCards } from './InlineLinkCards'
 import { collectPreviewLink } from '../../../link-preview/src/url'
 import type { ChangeEvent, FormEvent } from 'react'
@@ -24,7 +24,6 @@ import {
   EyeOff,
   Flame,
   Globe,
-  Hash,
   Heart,
   Landmark,
   Languages,
@@ -116,6 +115,8 @@ import '../styles/agora.css'
 const AgoraDiscoveryView = React.lazy(
   () => import('../features/agoraDiscovery/AgoraDiscoveryView.tsx')
 )
+
+const NOTES_PER_BATCH = 12
 
 export interface AgoraViewProps {
   engine: AgnostrEngine
@@ -3339,6 +3340,72 @@ const AgoraVoiceRow: React.FC<{
   )
 }
 
+function AgoraSearchForm({ query, inputRef, showClear, onSearch, onClear }: {
+  query: string
+  inputRef: React.RefObject<HTMLInputElement | null>
+  showClear: boolean
+  onSearch: (query: string) => void
+  onClear: () => void
+}) {
+  // Keep keystrokes local so editing the query doesn't rerender the feed.
+  const [draft, setDraft] = useState(query)
+  useEffect(() => setDraft(query), [query])
+
+  const clear = () => {
+    setDraft('')
+    onClear()
+  }
+
+  return (
+    <form
+      className="ag-agora-search-form"
+      onSubmit={(e) => {
+        e.preventDefault()
+        const text = draft.trim()
+        if (text) onSearch(text)
+        else clear()
+      }}
+    >
+      <Search size={14} className="ag-agora-search-icon" aria-hidden="true" />
+      <input
+        ref={inputRef}
+        type="text"
+        role="searchbox"
+        inputMode="search"
+        enterKeyHint="search"
+        className="ag-agora-search-input"
+        value={draft}
+        onChange={(e) => {
+          if (e.target.value) setDraft(e.target.value)
+          else clear()
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape' || e.nativeEvent.isComposing || !draft) return
+          e.preventDefault()
+          e.stopPropagation()
+          clear()
+        }}
+        placeholder="Search notes, #tags, npub, nevent…"
+        aria-label="Search Agora notes, hashtags, or Nostr identifiers"
+      />
+      {showClear && draft && (
+        <button
+          type="button"
+          className="ag-agora-search-clear"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            clear()
+            inputRef.current?.focus({ preventScroll: true })
+          }}
+          aria-label="Clear search"
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      )}
+    </form>
+  )
+}
+
 /* --------------------------------------------------------------------------
    Main AgoraView Component
    -------------------------------------------------------------------------- */
@@ -3376,7 +3443,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
   const [hiddenTrendsOpen, setHiddenTrendsOpen] = useState(false)
   const [leftDrawerOpen, setLeftDrawerOpen] = useState(false)
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false)
-  const [searchDraft, setSearchDraft] = useState(agora.searchQuery)
   const [revealedCwIds, setRevealedCwIds] = useState<Set<string>>(() => new Set())
   const [showOriginalKeys, setShowOriginalKeys] = useState<Set<string>>(() => new Set())
   const [copiedNpub, setCopiedNpub] = useState(false)
@@ -3385,6 +3451,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
   const [ptrRefreshing, setPtrRefreshing] = useState(false)
   const ptrTimerRef = useRef<number | null>(null)
   const scrollPositionsRef = useRef<Map<string, number>>(new Map())
+  const [noteLimits, setNoteLimits] = useState<Record<string, number>>({})
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const hoverOpenTimerRef = useRef<number | null>(null)
   const hoverCloseTimerRef = useRef<number | null>(null)
@@ -3543,7 +3610,9 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
 
   const inThread = agora.thread !== null
   const inProfile = !inThread && agora.profileView !== null
-  const inSearch = !inThread && !inProfile && Boolean(agora.searchQuery || agora.activeHashtag)
+  const searchText = agora.activeHashtag ? `#${agora.activeHashtag}` : agora.searchQuery
+  const inSearch = !inThread && !inProfile && Boolean(searchText)
+  const clearInHeader = isMobileViewport && !rightDrawerOpen
   const inNotifications = !inThread && !inProfile && !inSearch && agora.activeTab === 'notifications'
   const inArticles = !inThread && !inProfile && !inSearch && agora.activeTab === 'articles'
   const inDiscover =
@@ -3567,12 +3636,20 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
     : inProfile
       ? `profile:${agora.profileView?.pubkey ?? ''}`
       : inSearch
-        ? `search:${agora.activeHashtag || agora.searchQuery}`
+        ? `search:${searchText}`
         : `tab:${agora.activeTab}:${agora.activeListId ?? ''}`
 
   const saveCurrentScroll = useCallback(() => {
-    if (streamRef.current) {
-      scrollPositionsRef.current.set(currentViewKey, streamRef.current.scrollTop)
+    if (!streamRef.current) return
+    const top = streamRef.current.scrollTop
+    scrollPositionsRef.current.set(currentViewKey, top)
+    if (top === 0) {
+      setNoteLimits((prev) => {
+        if (!prev[currentViewKey]) return prev
+        const next = { ...prev }
+        delete next[currentViewKey]
+        return next
+      })
     }
   }, [currentViewKey])
 
@@ -3590,18 +3667,13 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
     return () => el.removeEventListener('scroll', onScroll)
   }, [currentViewKey])
 
-  // Restore saved scrollTop cleanly on view transitions & reset keyboard focus
-  useEffect(() => {
+  // Restore the saved position before the first frame so a later scroll isn't overwritten.
+  useLayoutEffect(() => {
     setKbdFocusedIndex(-1)
     dismissHoverCard()
     const savedTop = scrollPositionsRef.current.get(currentViewKey) ?? 0
-    const rafId = window.requestAnimationFrame(() => {
-      if (streamRef.current) {
-        streamRef.current.scrollTop = savedTop
-        setShowScrollTop(savedTop > 600)
-      }
-    })
-    return () => window.cancelAnimationFrame(rafId)
+    if (streamRef.current) streamRef.current.scrollTop = savedTop
+    setShowScrollTop(savedTop > 600)
   }, [currentViewKey, dismissHoverCard])
 
   const handleSelectTab = useCallback(
@@ -3660,20 +3732,13 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       setRightDrawerOpen(false)
       if (agora.thread) agora.closeThread()
       if (agora.profileView) agora.closeProfile()
-      setSearchDraft(`#${tag}`)
       agora.selectHashtag(tag)
     },
     [agora, dismissHoverCard, onPlaySound, saveCurrentScroll]
   )
 
   const handleSearchSubmit = useCallback(
-    (e: FormEvent) => {
-      e.preventDefault()
-      const q = searchDraft.trim()
-      if (!q) {
-        agora.clearSearch()
-        return
-      }
+    (q: string) => {
       saveCurrentScroll()
       dismissHoverCard()
       onPlaySound?.('click')
@@ -3683,13 +3748,8 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       if (agora.profileView) agora.closeProfile()
       void agora.runSearch(q)
     },
-    [agora, dismissHoverCard, onPlaySound, saveCurrentScroll, searchDraft]
+    [agora, dismissHoverCard, onPlaySound, saveCurrentScroll]
   )
-
-  const handleClearSearch = useCallback(() => {
-    setSearchDraft('')
-    agora.clearSearch()
-  }, [agora])
 
   const handleRevealCw = useCallback((noteId: string) => {
     setRevealedCwIds((prev) => {
@@ -4055,23 +4115,51 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
     return groupAgoraNotifications(filtered)
   }, [agora.notifications, notifFilter])
 
-  // Automatic infinite scroll via IntersectionObserver sentinel
+  // Mount cached notes in batches. Keep each view's limit so we can restore its scroll position.
+  const noteCount = inSearch ? agora.searchResults.length : displayedFeedItems.length
+  const noteLimit = noteLimits[currentViewKey] ?? NOTES_PER_BATCH
+  const hasMoreCached = (inStandardFeed || inSearch) && noteLimit < noteCount
+  const canLoadMore = hasMoreCached || (inStandardFeed && agora.hasMore)
+  const loadingMore = !hasMoreCached && inStandardFeed && agora.loadingMore
+  const loadMore = agora.loadMore
+  const showMoreNotes = useCallback(() => {
+    if (hasMoreCached) {
+      setNoteLimits((prev) => ({ ...prev, [currentViewKey]: noteLimit + NOTES_PER_BATCH }))
+    } else if (inStandardFeed) {
+      void loadMore()
+    }
+  }, [currentViewKey, hasMoreCached, inStandardFeed, loadMore, noteLimit])
+
   useEffect(() => {
-    if (!inStandardFeed || !agora.hasMore || agora.loadingMore) return
+    if (!canLoadMore || loadingMore) return
     const sentinel = loadMoreSentinelRef.current
     const root = streamRef.current
     if (!sentinel || !root || typeof IntersectionObserver === 'undefined') return
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          void agora.loadMore()
+          showMoreNotes()
         }
       },
       { root, rootMargin: '280px' }
     )
     io.observe(sentinel)
     return () => io.disconnect()
-  }, [agora, inStandardFeed, displayedFeedItems.length])
+  }, [canLoadMore, loadingMore, noteCount, showMoreNotes])
+
+  const loadMoreButton = canLoadMore && (
+    <div ref={loadMoreSentinelRef} className="ag-agora-load-more-wrap">
+      <button
+        type="button"
+        className="ag-agora-load-more-btn"
+        disabled={loadingMore}
+        onClick={showMoreNotes}
+      >
+        {loadingMore && <Loader2 size={14} className="ag-agora-spin" />}
+        <span>{loadingMore ? 'Loading…' : 'Load more'}</span>
+      </button>
+    </div>
+  )
 
   const profileTarget = agora.profileView
     ? agora.getProfile(agora.profileView.pubkey)
@@ -4361,6 +4449,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
           key === 'j'
             ? Math.min(kbdNotes.length - 1, kbdFocusedIndex + 1)
             : Math.max(0, kbdFocusedIndex <= 0 ? 0 : kbdFocusedIndex - 1)
+        if (hasMoreCached && nextIdx >= noteLimit) showMoreNotes()
         setKbdFocusedIndex(nextIdx)
         window.requestAnimationFrame(() => {
           const cardEl = streamRef.current?.querySelector<HTMLElement>(
@@ -4411,13 +4500,16 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
     engine.zaps,
     handleNavigateBack,
     handleOpenThread,
+    hasMoreCached,
     isMobileViewport,
     kbdFocusedIndex,
     kbdNotes,
     leftDrawerOpen,
+    noteLimit,
     onOpenZap,
     onPlaySound,
     rightDrawerOpen,
+    showMoreNotes,
   ])
 
   const renderNoteCard = (
@@ -4656,31 +4748,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       </button>
     )
   }
-
-  const searchFormEl = (
-    <form className="ag-agora-search-form" onSubmit={handleSearchSubmit}>
-      <Search size={14} className="ag-agora-search-icon" aria-hidden="true" />
-      <input
-        ref={searchInputRef}
-        type="search"
-        className="ag-agora-search-input"
-        value={searchDraft}
-        onChange={(e) => setSearchDraft(e.target.value)}
-        placeholder="Search notes, #tags, npub, nevent…"
-        aria-label="Search Agora notes, hashtags, or Nostr identifiers"
-      />
-      {(searchDraft || agora.searchQuery || agora.activeHashtag) && (
-        <button
-          type="button"
-          className="ag-agora-search-clear"
-          onClick={handleClearSearch}
-          aria-label="Clear search"
-        >
-          <X size={13} />
-        </button>
-      )}
-    </form>
-  )
 
   const composerModalPortal = activeComposerModal
     ? (() => {
@@ -5012,32 +5079,21 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                     )}
                   </button>
 
-                  {agora.activeHashtag ? (
-                    <span className="ag-agora-filter-chip">
-                      <Hash size={12} />
-                      <span className="truncate">{agora.activeHashtag}</span>
-                      <button
-                        type="button"
-                        className="ag-agora-filter-clear"
-                        onClick={handleClearSearch}
-                        aria-label="Clear hashtag filter"
-                      >
-                        <X size={12} />
-                      </button>
-                    </span>
-                  ) : agora.searchQuery ? (
+                  {inSearch ? (
                     <span className="ag-agora-header-title">
-                      <span>Search</span>
+                      {!isMobileViewport && !agora.activeHashtag && <span>Search</span>}
                       <span className="ag-agora-filter-chip">
-                        <span className="truncate">{agora.searchQuery}</span>
-                        <button
-                          type="button"
-                          className="ag-agora-filter-clear"
-                          onClick={handleClearSearch}
-                          aria-label="Clear search"
-                        >
-                          <X size={12} />
-                        </button>
+                        <span className="truncate">{searchText}</span>
+                        {clearInHeader && (
+                          <button
+                            type="button"
+                            className="ag-agora-filter-clear"
+                            onClick={agora.clearSearch}
+                            aria-label="Clear search"
+                          >
+                            <X size={15} aria-hidden="true" />
+                          </button>
+                        )}
                       </span>
                     </span>
                   ) : (
@@ -5716,7 +5772,12 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                     <AgoraSkeletonCard />
                   </div>
                 ) : agora.searchResults.length > 0 ? (
-                  agora.searchResults.map((n, idx) => renderNoteCard(n, { kbdIndex: idx }))
+                  <>
+                    {agora.searchResults.slice(0, noteLimit).map((n, idx) =>
+                      renderNoteCard(n, { kbdIndex: idx })
+                    )}
+                    {loadMoreButton}
+                  </>
                 ) : (
                   <div className="ag-agora-empty">
                     <p className="ag-agora-empty-title">No matching notes</p>
@@ -5984,22 +6045,8 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                   </div>
                 ) : displayedFeedItems.length > 0 ? (
                   <>
-                    {displayedFeedItems.map((item, idx) => renderFeedItem(item, idx))}
-                    {agora.hasMore && (
-                      <div ref={loadMoreSentinelRef} className="ag-agora-load-more-wrap">
-                        <button
-                          type="button"
-                          className="ag-agora-load-more-btn"
-                          disabled={agora.loadingMore}
-                          onClick={() => void agora.loadMore()}
-                        >
-                          {agora.loadingMore ? (
-                            <Loader2 size={14} className="ag-agora-spin" />
-                          ) : null}
-                          <span>{agora.loadingMore ? 'Loading…' : 'Load more'}</span>
-                        </button>
-                      </div>
-                    )}
+                    {displayedFeedItems.slice(0, noteLimit).map(renderFeedItem)}
+                    {loadMoreButton}
                   </>
                 ) : agora.activeTab === 'bookmarks' ? (
                   <div className="ag-agora-empty">
@@ -6078,7 +6125,13 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
               <X size={17} />
             </button>
           </div>
-          {searchFormEl}
+          <AgoraSearchForm
+            query={searchText}
+            inputRef={searchInputRef}
+            showClear={!clearInHeader}
+            onSearch={handleSearchSubmit}
+            onClear={agora.clearSearch}
+          />
           {!isMobileViewport && secondaryNav}
 
           <section className="ag-agora-disc-card" aria-label="Trending topics">
