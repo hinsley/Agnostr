@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ComputerIcon, PersonalCloudIcon } from './AggregateIcons.tsx'
 import { AggregateSsh } from './AggregateSsh.tsx'
 import { createPortal } from 'react-dom'
 import {
@@ -8,7 +9,6 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
-  Cloud,
   Copy,
   CornerDownLeft,
   Download,
@@ -40,7 +40,6 @@ import {
   Square,
   Terminal,
   Trash2,
-  Wifi,
   X,
 } from 'lucide-react'
 import type { AgnostrEngine } from '../types/protocol.ts'
@@ -486,6 +485,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
     }
     if (!startedPairingForOpenRef.current) {
       startedPairingForOpenRef.current = true
+      setNowMs(Date.now())
       if (!aggregate.pairingSession || aggregate.pairingSession.expiresAt <= Date.now()) {
         aggregate.startPairing(
           deviceName.trim() || defaultDeviceNameForOs(selectedOs),
@@ -588,79 +588,24 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
     engine.pushToast('success', `Downloaded ${commands.scriptFilename}`)
   }
 
-  const permissionsSteps: ReadonlyArray<{ key: string; content: React.ReactNode }> =
-    selectedOs === 'macos'
-      ? [
-          {
-            key: 'macos-register',
-            content: (
-              <>
-                The installer automatically prompts macOS to register{' '}
-                <strong>Aggregate Host</strong> (
-                <code className="ag-inline-code">~/Applications/Aggregate Host.app</code>).
-              </>
-            ),
-          },
-          {
-            key: 'macos-screen-recording',
-            content: (
-              <>
-                Open{' '}
-                <strong>
-                  System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording
-                </strong>{' '}
-                and enable <strong>Aggregate Host</strong> (if not listed yet, click{' '}
-                <strong>+</strong> and choose{' '}
-                <code className="ag-inline-code">~/Applications/Aggregate Host.app</code>).
-              </>
-            ),
-          },
-          {
-            key: 'macos-accessibility',
-            content: (
-              <>
-                Open <strong>Privacy &amp; Security → Accessibility</strong> and enable{' '}
-                <strong>Aggregate Host</strong>, then run{' '}
-                <code className="ag-inline-code">aggregate-host restart-service</code> once to
-                restart with the new permissions.
-              </>
-            ),
-          },
-        ]
-      : selectedOs === 'linux'
-        ? [
-            {
-              key: 'linux-portal',
-              content:
-                'On Wayland, approve the desktop screen-sharing portal dialog when connecting; X11 sessions work automatically.',
-            },
-            {
-              key: 'linux-service',
-              content: (
-                <>
-                  Confirm the background user service is active via:{' '}
-                  <code className="ag-inline-code">systemctl --user status aggregate-host</code>
-                </>
-              ),
-            },
-          ]
-        : [
-            {
-              key: 'windows-no-admin',
-              content:
-                'No Administrator privileges or Rust toolchain needed — downloads the prebuilt Windows executable directly.',
-            },
-            {
-              key: 'windows-session',
-              content:
-                'Starts automatically in your standard user Startup folder (hidden, no console window) so screen capture and input control attach to your active desktop.',
-            },
-            {
-              key: 'windows-firewall',
-              content:
-                'Accept the Windows Firewall prompt (Private Networks) if asked so direct P2P WebRTC can connect.',
-            },
-          ]
+  const permissionsSteps = selectedOs === 'macos' ? (
+    <>
+      <li>In <strong>System Settings → Privacy &amp; Security</strong>, allow Aggregate Host in
+        Screen &amp; System Audio Recording and Accessibility.</li>
+      <li>If missing, add <code className="ag-inline-code">~/Applications/Aggregate Host.app</code>.</li>
+      <li>Run <code className="ag-inline-code">aggregate-host restart-service</code>.</li>
+    </>
+  ) : selectedOs === 'linux' ? (
+    <>
+      <li>On Wayland, approve screen sharing when prompted.</li>
+      <li>Check the service with <code className="ag-inline-code">systemctl --user status aggregate-host</code>.</li>
+    </>
+  ) : (
+    <>
+      <li>Aggregate Host starts at sign-in.</li>
+      <li>If prompted, allow private networks in Windows Firewall.</li>
+    </>
+  )
 
   const modalEl = (
     <div
@@ -673,7 +618,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
         className="ag-agg-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Set Up This Computer"
+        aria-label="Set up a computer"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="ag-agg-modal-head">
@@ -682,11 +627,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
               <Monitor size={17} />
             </span>
             <div>
-              <h2 className="ag-agg-modal-title">Set Up a Computer</h2>
-              <p className="ag-agg-modal-sub">
-                Install the lightweight open-source Rust host daemon to control your desktop over
-                encrypted P2P WebRTC.
-              </p>
+              <h2 className="ag-agg-modal-title">Set up a computer</h2>
             </div>
           </div>
           <button
@@ -704,8 +645,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
             <div className="ag-agg-mobile-note" role="note">
               <Laptop size={15} aria-hidden="true" />
               <span>
-                Installing on a computer? Choose macOS, Linux, or Windows below and copy or share the
-                command to your desktop.
+                Run the installer on the computer you want to control.
               </span>
             </div>
           )}
@@ -728,27 +668,19 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
               <div className="ag-agg-pair-status-copy">
                 {matchedPk ? (
                   <>
-                    <strong>Connected &amp; paired!</strong>
-                    <span>
-                      {matchedHost?.isLocalMachine
-                        ? 'Open Agnostr on your phone or another device to control this computer.'
-                        : matchedHost
-                          ? `${matchedHost.customLabel || matchedHost.name} is online and authorized.`
-                          : 'Your computer has paired with your Nostr key.'}
-                    </span>
+                    <strong>{matchedHost?.customLabel || matchedHost?.name || 'Computer'} paired</strong>
+                    {matchedHost?.isLocalMachine && <span>Connect from another device.</span>}
                   </>
                 ) : isExpired ? (
                   <>
                     <strong>Pairing token expired</strong>
-                    <span>Generate a fresh 15-minute pairing token to continue.</span>
                   </>
                 ) : (
                   <>
-                    <strong>Listening for your computer…</strong>
+                    <strong>Waiting for pairing</strong>
                     <span className="tabular">
-                      Auto-authorizes automatically ·{' '}
-                      {effectivePairing ? formatCountdown(effectivePairing.expiresAt, nowMs) : '15:00'}{' '}
-                      remaining
+                      Auto-approval expires in{' '}
+                      {effectivePairing ? formatCountdown(effectivePairing.expiresAt, nowMs) : '15:00'}
                     </span>
                   </>
                 )}
@@ -767,7 +699,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                   }}
                 >
                   <Play size={13} aria-hidden="true" />
-                  <span>Connect Now</span>
+                  <span>Connect</span>
                 </button>
               ) : null
             ) : isExpired ? (
@@ -783,7 +715,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                 }}
               >
                 <RefreshCw size={13} aria-hidden="true" />
-                <span>New Token</span>
+                <span>New token</span>
               </button>
             ) : null}
           </div>
@@ -812,7 +744,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
             </div>
 
             <label className="ag-agg-field">
-              <span className="ag-agg-field-label">Device Name</span>
+              <span className="ag-agg-field-label">Computer name</span>
               <input
                 type="text"
                 className="ag-agg-input"
@@ -828,13 +760,11 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
             <>
               {selectedOs === 'windows' ? (
                 <>
-                  {/* Option 1 (Windows): Download & Double-Click .cmd Installer */}
                   <section className="ag-agg-install-card">
                     <div className="ag-agg-install-head">
                       <div className="ag-agg-install-title-row">
                         <Download size={14} aria-hidden="true" />
-                        <h3>Option 1: Download &amp; Double-Click Installer</h3>
-                        <span className="ag-agg-tag-pill">Easiest</span>
+                        <h3>Windows installer</h3>
                       </div>
                       <button
                         type="button"
@@ -842,23 +772,16 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                         onClick={handleDownloadScript}
                       >
                         <Download size={13} aria-hidden="true" />
-                        <span>Download {commands.scriptFilename}</span>
+                        <span>Download</span>
                       </button>
                     </div>
-                    <p className="ag-agg-install-hint">
-                      Just download and double-click{' '}
-                      <code className="ag-inline-code">{commands.scriptFilename}</code> —
-                      pre-configured with your Nostr public key, pairing token, and relays. No
-                      Administrator rights or PowerShell policy changes needed.
-                    </p>
                   </section>
 
-                  {/* Option 2 (Windows): 1-Line PowerShell Install */}
                   <section className="ag-agg-install-card">
                     <div className="ag-agg-install-head">
                       <div className="ag-agg-install-title-row">
                         <Terminal size={14} aria-hidden="true" />
-                        <h3>Option 2: 1-Line PowerShell Install</h3>
+                        <h3>PowerShell</h3>
                       </div>
                       <div className="ag-agg-install-btns">
                         <button
@@ -867,7 +790,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                           onClick={() => void handleCopy('oneliner', commands.oneLiner)}
                         >
                           {copiedId === 'oneliner' ? <Check size={13} /> : <Copy size={13} />}
-                          <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy PowerShell'}</span>
+                          <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy command'}</span>
                         </button>
                         {typeof navigator !== 'undefined' &&
                           typeof navigator.share === 'function' && (
@@ -886,21 +809,15 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                     <pre className="ag-agg-code mono">
                       <code>{commands.oneLiner}</code>
                     </pre>
-                    <p className="ag-agg-install-hint">
-                      Paste into Windows PowerShell (no Administrator rights required) to install
-                      the prebuilt Windows executable directly.
-                    </p>
                   </section>
                 </>
               ) : (
                 <>
-                  {/* Option 1: Fastest 1-Command Terminal Install */}
                   <section className="ag-agg-install-card">
                     <div className="ag-agg-install-head">
                       <div className="ag-agg-install-title-row">
                         <Terminal size={14} aria-hidden="true" />
-                        <h3>Option 1: 1-Command Terminal Install</h3>
-                        <span className="ag-agg-tag-pill">Fastest</span>
+                        <h3>Terminal</h3>
                       </div>
                       <div className="ag-agg-install-btns">
                         <button
@@ -909,7 +826,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                           onClick={() => void handleCopy('oneliner', commands.oneLiner)}
                         >
                           {copiedId === 'oneliner' ? <Check size={13} /> : <Copy size={13} />}
-                          <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy Command'}</span>
+                          <span>{copiedId === 'oneliner' ? 'Copied' : 'Copy command'}</span>
                         </button>
                         {typeof navigator !== 'undefined' &&
                           typeof navigator.share === 'function' && (
@@ -930,12 +847,11 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                     </pre>
                   </section>
 
-                  {/* Option 2: Download One-Click Installer */}
                   <section className="ag-agg-install-card">
                     <div className="ag-agg-install-head">
                       <div className="ag-agg-install-title-row">
                         <Download size={14} aria-hidden="true" />
-                        <h3>Option 2: Download One-Click Installer</h3>
+                        <h3>Installer</h3>
                       </div>
                       <button
                         type="button"
@@ -943,18 +859,13 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                         onClick={handleDownloadScript}
                       >
                         <Download size={13} aria-hidden="true" />
-                        <span>Download {commands.scriptFilename}</span>
+                        <span>Download</span>
                       </button>
                     </div>
-                    <p className="ag-agg-install-hint">
-                      Pre-configured with your Nostr public key, pairing token, and relays.
-                      Double-click or run it on the target computer.
-                    </p>
                   </section>
                 </>
               )}
 
-              {/* Option 3: Build from Source (Rust Power Users) */}
               <section className="ag-agg-install-card is-collapsible">
                 <button
                   type="button"
@@ -967,7 +878,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                 >
                   <span className="ag-agg-install-title-row">
                     <Terminal size={14} aria-hidden="true" />
-                    <span>Option 3: Build from Source (Rust / Cargo)</span>
+                    <span>Build from source</span>
                   </span>
                   {showSourceBuild ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                 </button>
@@ -982,7 +893,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                       onClick={() => void handleCopy('source', commands.sourceBuildCmd)}
                     >
                       {copiedId === 'source' ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedId === 'source' ? 'Copied' : 'Copy Cargo Command'}</span>
+                      <span>{copiedId === 'source' ? 'Copied' : 'Copy command'}</span>
                     </button>
                   </div>
                 )}
@@ -995,9 +906,7 @@ const SetupInstallerModal: React.FC<SetupInstallerModalProps> = ({
                   <span>{formatOsLabel(selectedOs)} Permissions</span>
                 </div>
                 <ol className="ag-agg-perms-list">
-                  {permissionsSteps.map((step) => (
-                    <li key={step.key}>{step.content}</li>
-                  ))}
+                  {permissionsSteps}
                 </ol>
               </section>
             </>
@@ -3294,6 +3203,7 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
 
   useEffect(() => {
     if (!host) return
+    setNowMs(Date.now())
     const tick = window.setInterval(() => setNowMs(Date.now()), 1000)
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -3402,10 +3312,9 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
               <Link2 size={17} />
             </span>
             <div>
-              <h2 className="ag-agg-modal-title">One-Time Guest Link</h2>
+              <h2 className="ag-agg-modal-title">Guest link</h2>
               <p className="ag-agg-modal-sub">
-                Grant single-use E2EE remote access to <strong>{displayName}</strong> — no account
-                or private key required, burns automatically on first connection.
+                {displayName} · One use
               </p>
             </div>
           </div>
@@ -3424,16 +3333,14 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
             <div className="ag-agg-perm-warn" role="note">
               <AlertTriangle size={14} aria-hidden="true" />
               <span>
-                {displayName} is currently offline. Bring it online to generate a one-time guest
-                link.
+                Bring {displayName} online to create a link.
               </span>
             </div>
           ) : !host.supportsGuestInvite ? (
             <div className="ag-agg-perm-warn" role="note">
               <AlertTriangle size={14} aria-hidden="true" />
               <span>
-                Update {displayName} to Aggregate Host v{aggregate.latestHostVersion} to enable
-                one-time guest access links.
+                Update {displayName} to v{aggregate.latestHostVersion} to share a link.
               </span>
             </div>
           ) : null}
@@ -3466,7 +3373,7 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
                   checked={viewOnly}
                   onChange={(e) => setViewOnly(e.target.checked)}
                 />
-                <span>View Only (disable mouse/keyboard)</span>
+                <span>View only</span>
               </label>
             </div>
 
@@ -3485,13 +3392,13 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
                 {creating
                   ? 'Generating…'
                   : hasLiveInvite
-                    ? 'Replace & Copy New Link'
-                    : 'Generate & Copy One-Time Link'}
+                    ? 'Replace and copy link'
+                    : 'Create and copy link'}
               </span>
             </button>
             <p className="ag-agg-install-hint">
-              Only 1 active one-time link is allowed per host — generating a new link automatically
-              revokes any existing link or guest session.
+              {viewOnly ? 'Guests can only view the screen.' : 'Guests can control this device.'}
+              {hasLiveInvite && ' Replacing the link ends existing guest access.'}
             </p>
           </section>
 
@@ -3537,7 +3444,7 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
                               ) : (
                                 <Copy size={12} />
                               )}
-                              <span>{copiedId === invite.inviteId ? 'Copied' : 'Copy Link'}</span>
+                              <span>{copiedId === invite.inviteId ? 'Copied' : 'Copy link'}</span>
                             </button>
                             {typeof navigator !== 'undefined' &&
                               typeof navigator.share === 'function' && (
@@ -3558,7 +3465,7 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
                                 void aggregate.revokeGuestInvite(host.hostPubkey, invite.inviteId)
                               }}
                             >
-                              Revoke Link
+                              Revoke link
                             </button>
                           </>
                         )}
@@ -3575,7 +3482,7 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
                             }}
                           >
                             <Power size={12} />
-                            <span>End Guest Session</span>
+                            <span>End guest session</span>
                           </button>
                         )}
                       </div>
@@ -3603,9 +3510,37 @@ const GuestInviteModal: React.FC<GuestInviteModalProps> = ({
   return createPortal(modalEl, document.body)
 }
 
-/* ==========================================================================
-   Main Export: AggregateView (Devices Dashboard + Installer + Live Viewer)
-   ========================================================================== */
+function AggregateDialog({ title, children, onClose }: {
+  title: string
+  children: React.ReactNode
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useBackHandler(true, onClose)
+  useEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    dialog.querySelector('input')?.focus()
+    return () => dialog.close()
+  }, [])
+
+  return (
+    <dialog ref={ref} className="ag-agg-dialog" aria-label={title} data-no-swipe="true"
+      onCancel={(e) => { e.preventDefault(); onClose() }}
+      onClick={(e) => { if (e.target === ref.current) onClose() }}>
+      <div className="ag-agg-dialog-body">
+        <div className="ag-agg-manual-head">
+          <h2>{title}</h2>
+          <button type="button" className="ag-agg-icon-btn" onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </dialog>
+  )
+}
+
 export const AggregateView: React.FC<AggregateViewProps> = ({
   engine,
   isMobileViewport = false,
@@ -3616,6 +3551,8 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
   const [cloudBusy, setCloudBusy] = useState(false)
   const [setupOpen, setSetupOpen] = useState(false)
   const [manualPairOpen, setManualPairOpen] = useState(false)
+  const [expandedHost, setExpandedHost] = useState<string | null>(null)
+  const [updatesOpen, setUpdatesOpen] = useState(false)
   const [manualNpub, setManualNpub] = useState('')
   const [manualLabel, setManualLabel] = useState('')
   const [manualError, setManualError] = useState<string | null>(null)
@@ -3776,13 +3713,19 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
         setManualNpub('')
         setManualLabel('')
         setManualPairOpen(false)
-        engine.pushToast('success', 'Computer authorized', 'Waiting for host presence on Nostr relays.')
+        engine.pushToast('success', 'Computer authorized')
       } else {
         setManualError(res.error || 'Invalid host npub or hex public key.')
       }
     } finally {
       setManualBusy(false)
     }
+  }
+
+  const toggleDevice = (key: string) => {
+    setRenamingPk(null)
+    setConfirmRemovePk(null)
+    setExpandedHost((prev) => prev === key ? null : key)
   }
 
   const handleStartRename = (host: AggregateHostDevice) => {
@@ -3875,104 +3818,30 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
     )
   }
 
+  const setupButton = showSetup && (
+    <button type="button" className="ag-agg-btn primary ag-agg-setup-btn" aria-label="Set up a computer"
+      onClick={() => { onPlaySound?.('click'); setSetupOpen(true) }}>
+      <Plus size={17} aria-hidden="true" />Set up
+    </button>
+  )
+  const pairButton = (
+    <button type="button" className="ag-agg-btn ag-agg-pair-btn" aria-haspopup="dialog"
+      onClick={() => { onPlaySound?.('click'); setManualError(null); setManualPairOpen(true) }}>
+      <KeyRound size={16} aria-hidden="true" />Pair by key
+    </button>
+  )
+  const refreshButton = (
+    <button type="button" className="ag-agg-icon-btn" disabled={aggregate.refreshing}
+      onClick={() => { onPlaySound?.('click'); aggregate.refreshHosts() }}
+      aria-label="Refresh computers" title="Refresh computers">
+      <RefreshCw size={16} className={aggregate.refreshing ? 'ag-spin' : undefined} aria-hidden="true" />
+    </button>
+  )
+
   const renderComputers = () => {
     return (
       <div key="computers" className="ag-agg-scroll">
         <div className="ag-agg-container">
-          <div className="ag-agg-header-actions">
-            <button
-              type="button"
-              className={`ag-agg-btn${joinLinkOpen ? ' active' : ''}`}
-              onClick={() => {
-                onPlaySound?.('click')
-                setJoinLinkOpen((v) => !v)
-                setJoinLinkError(null)
-              }}
-              aria-expanded={joinLinkOpen}
-              title="Connect using a one-time guest link"
-            >
-              <Link2 size={14} aria-hidden="true" />
-              <span>Join Link</span>
-            </button>
-
-            <button
-              type="button"
-              className="ag-agg-btn"
-              disabled={aggregate.refreshing}
-              onClick={() => {
-                onPlaySound?.('click')
-                aggregate.refreshHosts()
-              }}
-              aria-label="Refresh computers"
-              title="Refresh online status"
-            >
-              <RefreshCw
-                size={14}
-                className={aggregate.refreshing ? 'ag-spin' : undefined}
-                aria-hidden="true"
-              />
-              <span className="ag-agg-hide-sm">Refresh</span>
-            </button>
-
-            {showSetup && (
-              <button
-                type="button"
-                className="ag-agg-btn primary"
-                onClick={() => {
-                  onPlaySound?.('click')
-                  setSetupOpen(true)
-                }}
-              >
-                <Plus size={14} aria-hidden="true" />
-                <span>Set Up This Computer</span>
-              </button>
-            )}
-          </div>
-
-          {/* Paste One-Time Invite Link Card */}
-          {joinLinkOpen && (
-            <section className="ag-agg-manual-card" aria-label="Join via one-time link">
-              <div className="ag-agg-manual-head">
-                <h3>Join via One-Time Link</h3>
-                <button
-                  type="button"
-                  className="ag-agg-icon-btn"
-                  onClick={() => {
-                    setJoinLinkOpen(false)
-                    setJoinLinkError(null)
-                  }}
-                  aria-label="Close join link form"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-              <form className="ag-agg-manual-form" onSubmit={handleJoinLinkSubmit}>
-                <input
-                  type="text"
-                  className="ag-agg-input mono"
-                  value={joinLinkDraft}
-                  onChange={(e) => {
-                    setJoinLinkDraft(e.target.value)
-                    if (joinLinkError) setJoinLinkError(null)
-                  }}
-                  placeholder="Paste https://agnostr.com/#aggregate?invite=… or token"
-                  aria-label="One-time guest invite link"
-                  autoFocus
-                  required
-                />
-                <button
-                  type="submit"
-                  className="ag-agg-btn primary"
-                  disabled={!joinLinkDraft.trim()}
-                >
-                  <Link2 size={14} />
-                  <span>Open Invite</span>
-                </button>
-              </form>
-              {joinLinkError && <p className="ag-agg-form-error">{joinLinkError}</p>}
-            </section>
-          )}
-
           {/* Incoming One-Time Guest Invite Card */}
           {aggregate.incomingGuestInvite && (() => {
             const invite = aggregate.incomingGuestInvite
@@ -3981,7 +3850,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
               <section
                 className="ag-agg-incoming-invite"
                 role="region"
-                aria-label="One-Time Remote Access Invite"
+                aria-label="Guest invitation"
               >
                 <div className="ag-agg-incoming-invite-left">
                   <span className="ag-agg-update-banner-icon" aria-hidden="true">
@@ -3989,7 +3858,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   </span>
                   <div className="ag-agg-incoming-invite-copy">
                     <div className="ag-agg-incoming-invite-head">
-                      <strong>One-Time Remote Access Invite</strong>
+                      <strong>{invite.hostName}</strong>
                       <span className="ag-agg-local-badge">
                         {invite.viewOnly ? 'View Only' : 'Full Control'}
                       </span>
@@ -3997,12 +3866,6 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                         {isExpired ? 'Expired' : formatCountdown(invite.expiresAt, dashboardNowMs)}
                       </span>
                     </div>
-                    <span className="ag-agg-incoming-invite-host">
-                      Host: <strong>{invite.hostName}</strong>
-                    </span>
-                    <span className="ag-agg-incoming-invite-sub">
-                      Single-use · No account or private key required · Ephemeral E2EE
-                    </span>
                   </div>
                 </div>
                 <div className="ag-agg-update-banner-actions">
@@ -4016,7 +3879,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                     }}
                   >
                     <Play size={13} aria-hidden="true" />
-                    <span>{isExpired ? 'Expired' : 'Connect Now'}</span>
+                    <span>{isExpired ? 'Expired' : 'Connect'}</span>
                   </button>
                   <button
                     type="button"
@@ -4044,7 +3907,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   </span>
                   <div>
                     <div className="ag-agg-device-title-row">
-                      <h2 className="ag-agg-device-name">Share This Android Device</h2>
+                      <h2 className="ag-agg-device-name">Share this phone</h2>
                       <span
                         className={`ag-agg-android-status-pill${
                           aggregate.androidHost.capturing ? ' is-live' : ''
@@ -4056,7 +3919,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                           }`}
                           aria-hidden="true"
                         />
-                        <span>{aggregate.androidHost.capturing ? 'Hosting Active' : 'Ready'}</span>
+                        <span>{aggregate.androidHost.capturing ? 'Hosting' : 'Ready'}</span>
                       </span>
                       {aggregate.androidHost.capturing &&
                         aggregate.androidHost.activeClientCount > 0 && (
@@ -4065,17 +3928,14 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                           </span>
                         )}
                     </div>
-                    <p className="ag-agg-android-host-sub">
-                      Once enabled, any of your other devices — or someone with a 1-time link — can
-                      view and control this Android phone end-to-end encrypted.
-                    </p>
+                    <p className="ag-agg-android-host-sub">Your devices and invited guests can access this screen.</p>
                   </div>
                 </div>
               </div>
 
               <div className="ag-agg-android-host-controls">
                 <label className="ag-agg-field">
-                  <span className="ag-agg-field-label">Device Name</span>
+                  <span className="ag-agg-field-label">Device name</span>
                   <input
                     type="text"
                     className="ag-agg-input"
@@ -4105,8 +3965,8 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   )}
                   <span>
                     {aggregate.androidHost.capturing
-                      ? 'Stop Hosting'
-                      : 'Start Hosting This Phone'}
+                      ? 'Stop hosting'
+                      : 'Start hosting'}
                   </span>
                 </button>
 
@@ -4121,7 +3981,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                     title="Disconnect the active remote viewer from this Android device"
                   >
                     <Power size={14} aria-hidden="true" />
-                    <span>End Active Session</span>
+                    <span>End session</span>
                   </button>
                 )}
               </div>
@@ -4144,7 +4004,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
 
                 <div className="ag-agg-android-perm-row">
                   <span className="ag-agg-android-perm-label">
-                    Remote Touch Control (Accessibility)
+                    Touch control
                   </span>
                   <div className="ag-agg-android-perm-right">
                     <span
@@ -4163,7 +4023,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                           void aggregate.openAndroidAccessibilitySettings()
                         }}
                       >
-                        Enable in Settings
+                        Open settings
                       </button>
                     )}
                     <button
@@ -4187,86 +4047,13 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
               )}
             </section>
           )}
-          {/* Aggregate Host Update Notification Banner */}
-          {aggregate.outdatedHostCount > 0 && (
-            <section
-              className="ag-agg-update-banner"
-              role="status"
-              aria-live="polite"
-              aria-label="Aggregate Host update available"
-            >
-              <div className="ag-agg-update-banner-left">
-                <span className="ag-agg-update-banner-icon" aria-hidden="true">
-                  {anyHostUpdating ? (
-                    <RefreshCw size={16} className="ag-spin" />
-                  ) : (
-                    <Download size={16} />
-                  )}
-                </span>
-                <div className="ag-agg-update-banner-copy">
-                  <strong>Aggregate Host v{aggregate.latestHostVersion} available</strong>
-                  <span>
-                    {anyHostUpdating
-                      ? activeUpdatingHosts.length === 1 && activeUpdatingHosts[0].updateState
-                        ? `${activeUpdatingHosts[0].customLabel || activeUpdatingHosts[0].name}: ${formatUpdatePhaseLabel(activeUpdatingHosts[0].updateState)}`
-                        : `Updating ${activeUpdatingHosts.length} computers in the background…`
-                      : remoteUpdatableOnlineHosts.length > 0
-                        ? `${remoteUpdatableOnlineHosts.length} online ${
-                            remoteUpdatableOnlineHosts.length === 1 ? 'computer is' : 'computers are'
-                          } ready. Updating restarts Aggregate Host and interrupts active sessions.`
-                        : legacyOutdatedHosts.length > 0
-                          ? 'Older hosts need a one-time manual upgrade to enable remote updates.'
-                          : 'Wake an offline computer and refresh to update it remotely.'}
-                  </span>
-                </div>
-              </div>
-
-              <div className="ag-agg-update-banner-actions">
-                <button
-                  type="button"
-                  className="ag-agg-btn primary sm"
-                  disabled={anyHostUpdating && remoteUpdatableOnlineHosts.length > 0}
-                  onClick={() => void handleBannerPrimaryUpdate()}
-                >
-                  {anyHostUpdating && remoteUpdatableOnlineHosts.length > 0 ? (
-                    <RefreshCw size={13} className="ag-spin" aria-hidden="true" />
-                  ) : (
-                    <Download size={13} aria-hidden="true" />
-                  )}
-                  <span>
-                    {anyHostUpdating && remoteUpdatableOnlineHosts.length > 0
-                      ? 'Updating…'
-                      : remoteUpdatableOnlineHosts.length > 1
-                        ? 'Update All'
-                        : remoteUpdatableOnlineHosts.length === 1
-                          ? 'Update'
-                          : 'Manual Command'}
-                  </span>
-                </button>
-                {remoteUpdatableOnlineHosts.length > 0 && legacyOutdatedHosts.length > 0 && (
-                  <button
-                    type="button"
-                    className="ag-agg-btn sm"
-                    onClick={() => {
-                      onPlaySound?.('click')
-                      setManualUpgradeHost(legacyOutdatedHosts[0])
-                    }}
-                  >
-                    <Terminal size={13} aria-hidden="true" />
-                    <span>Upgrade Legacy</span>
-                  </button>
-                )}
-              </div>
-            </section>
-          )}
-
           {/* Pending Authorization Requests */}
           {aggregate.pendingHosts.length > 0 && (
             <section className="ag-agg-section" aria-label="Pending computer authorization requests">
               <div className="ag-agg-section-head">
                 <h2 className="ag-agg-section-title">
                   <ShieldCheck size={14} aria-hidden="true" />
-                  <span>Pending Authorization ({aggregate.pendingHosts.length})</span>
+                  <span>Pairing requests ({aggregate.pendingHosts.length})</span>
                 </h2>
               </div>
               <div className="ag-agg-pending-list">
@@ -4309,82 +4096,54 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
             </section>
           )}
 
-          {/* Empty State vs Saved Computers Grid */}
           {sortedHosts.length === 0 ? (
-            <section className="ag-agg-empty-hero">
-              <span className="ag-agg-empty-crest" aria-hidden="true">
-                <Monitor size={30} />
-              </span>
-              <h2 className="ag-agg-empty-title">Control your computers from anywhere</h2>
-              <p className="ag-agg-empty-sub">
-                Aggregate uses your Nostr key for an encrypted NIP-44 handshake, then opens a direct
-                peer-to-peer WebRTC screen stream with AES-256-GCM keyboard and mouse control — zero
-                central servers, zero accounts.
-              </p>
-
-              <div className="ag-agg-empty-pillars">
-                <div className="ag-agg-pillar">
-                  <Lock size={14} aria-hidden="true" />
-                  <span>Double E2EE (DTLS-SRTP + AES-256-GCM)</span>
-                </div>
-                <div className="ag-agg-pillar">
-                  <Wifi size={14} aria-hidden="true" />
-                  <span>Direct P2P WebRTC Video</span>
-                </div>
-                <div className="ag-agg-pillar">
-                  <Hand size={14} aria-hidden="true" />
-                  <span>Desktop &amp; Mobile Trackpad Ready</span>
-                </div>
-              </div>
-
-              <div className="ag-agg-empty-actions">
-                {showSetup && (
-                  <button
-                    type="button"
-                    className="ag-agg-btn primary lg"
-                    onClick={() => {
-                      onPlaySound?.('click')
-                      setSetupOpen(true)
-                    }}
-                  >
-                    <Plus size={15} aria-hidden="true" />
-                    <span>Set Up This Computer</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="ag-agg-btn lg"
-                  onClick={() => {
-                    onPlaySound?.('click')
-                    setManualPairOpen((v) => !v)
-                  }}
-                >
-                  <KeyRound size={15} aria-hidden="true" />
-                  <span>Pair by Host npub</span>
-                </button>
-              </div>
+            <section className="ag-agg-empty">
+              <ComputerIcon pair />
+              <h2>{checkingLocal.length ? 'Checking computers…' : 'No computers yet'}</h2>
+              <div className="ag-agg-empty-actions">{setupButton}{pairButton}</div>
             </section>
           ) : (
             <section className="ag-agg-section" aria-label="Authorized computers">
-              <div className="ag-agg-section-head">
-                <h2 className="ag-agg-section-title">
-                  <span>Your Computers</span>
-                  <span className="ag-agg-count-pill tabular">
-                    {aggregate.onlineAuthorizedCount}/{sortedHosts.length} online
-                  </span>
-                </h2>
-                <button
-                  type="button"
-                  className="ag-agg-link-btn"
-                  onClick={() => {
-                    onPlaySound?.('click')
-                    setManualPairOpen((v) => !v)
-                  }}
-                >
-                  <KeyRound size={13} aria-hidden="true" />
-                  <span>Pair by Host npub</span>
-                </button>
+              <div className="ag-agg-toolbar">
+                <div className="ag-agg-count">
+                  <span>{aggregate.onlineAuthorizedCount} of {sortedHosts.length} online</span>
+                  {refreshButton}
+                </div>
+                <div className="ag-agg-tools">
+                  {outdatedHosts.length > 0 && (
+                    <button type="button" className="ag-agg-btn ag-agg-updates"
+                      aria-expanded={updatesOpen} aria-controls="ag-agg-updates"
+                      onClick={() => setUpdatesOpen(!updatesOpen)}>
+                      {anyHostUpdating ? <RefreshCw size={15} className="ag-spin" /> : <Download size={15} />}
+                      {outdatedHosts.length === 1 ? '1 update' : `${outdatedHosts.length} updates`}
+                    </button>
+                  )}
+                  {pairButton}
+                </div>
               </div>
+              {outdatedHosts.length > 0 && (
+                <div className="ag-agg-update-banner" id="ag-agg-updates" hidden={!updatesOpen}>
+                  <div>
+                    <strong>Host v{aggregate.latestHostVersion} · {outdatedHosts.map(h => h.customLabel || h.name).join(', ')}</strong>
+                    <p>{remoteUpdatableOnlineHosts.length
+                      ? 'Updating restarts the host and ends active sessions.'
+                      : legacyOutdatedHosts.length ? 'Run the command on the older host.' : 'Go online for remote updates.'}</p>
+                  </div>
+                  <div className="ag-agg-update-banner-actions">
+                    <button type="button" className="ag-agg-btn primary sm"
+                      disabled={anyHostUpdating} onClick={() => void handleBannerPrimaryUpdate()}>
+                      {anyHostUpdating ? 'Updating…' : remoteUpdatableOnlineHosts.length > 1
+                        ? `Update ${remoteUpdatableOnlineHosts.length} online` :
+                          remoteUpdatableOnlineHosts.length === 1 ? 'Update' : 'Manual update'}
+                    </button>
+                    {remoteUpdatableOnlineHosts.length > 0 && legacyOutdatedHosts.length > 0 && (
+                      <button type="button" className="ag-agg-btn sm" onClick={() => setManualUpgradeHost(legacyOutdatedHosts[0])}>
+                        Manual update
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="ag-agg-grid">
                 {sortedHosts.map((host) => {
@@ -4398,12 +4157,19 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   const isRenaming = renamingPk === host.hostPubkey
                   const isConfirmingRemove = confirmRemovePk === host.hostPubkey
                   const isAndroidCard = host.os === 'android'
-                  const localSelfLabel = isAndroidCard ? 'This Device' : 'This Computer'
+                  const expanded = expandedHost === host.hostPubkey
                   const hostInvites = aggregate.guestInvitesByHost[host.hostPubkey] ?? []
                   const hasClaimedGuest = hostInvites.some((i) => i.status === 'claimed')
                   const hasActiveInvite = hostInvites.some(
                     (i) => i.status === 'active' && i.expiresAt > dashboardNowMs
                   )
+                  const status = !host.online ? 'Offline' : hasClaimedGuest ? 'Guest connected' :
+                    host.busy ? 'In session' : hasActiveInvite ? 'Guest link active' : 'Online'
+                  const deviceInfo = [
+                    host.isLocalMachine ? 'This device' : formatOsLabel(host.os),
+                    host.online && host.displays.length > 1 && `${host.displays.length} displays`,
+                    !host.online && host.lastSeenAt > 0 && formatRelativeSeen(host.lastSeenAt),
+                  ].filter(Boolean).join(' · ')
                   const showMacPermWarn =
                     host.os === 'macos' &&
                     host.online &&
@@ -4417,142 +4183,62 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                       }`}
                     >
                       <div className="ag-agg-device-top">
-                        <div className="ag-agg-device-icon" aria-hidden="true">
-                          {isAndroidCard ? <Smartphone size={18} /> : <Monitor size={18} />}
-                        </div>
-
-                        <div className="ag-agg-device-head-copy">
-                          {isRenaming ? (
-                            <form
-                              className="ag-agg-rename-form"
-                              onSubmit={(e) => {
-                                e.preventDefault()
-                                void handleCommitRename(host)
-                              }}
-                            >
-                              <input
-                                type="text"
-                                className="ag-agg-input sm"
-                                value={renameDraft}
-                                onChange={(e) => setRenameDraft(e.target.value)}
-                                maxLength={48}
-                                autoFocus
-                                aria-label="Device name"
-                              />
-                              <button type="submit" className="ag-agg-icon-btn" aria-label="Save name">
-                                <Check size={14} />
-                              </button>
-                              <button
-                                type="button"
-                                className="ag-agg-icon-btn"
-                                onClick={() => setRenamingPk(null)}
-                                aria-label="Cancel rename"
-                              >
-                                <X size={14} />
-                              </button>
-                            </form>
-                          ) : (
-                            <div className="ag-agg-device-title-row">
-                              <h3 className="ag-agg-device-name truncate">{displayName}</h3>
-                              <span className="ag-agg-os-badge">{formatOsLabel(host.os)}</span>
-                              {host.isLocalMachine && (
-                                <span className="ag-agg-local-badge">{localSelfLabel}</span>
-                              )}
-                            </div>
-                          )}
-
-                          <div className="ag-agg-device-status-row">
-                            <span
-                              className={`ag-agg-status-dot${
-                                host.online ? (host.busy ? ' busy' : ' online') : ' offline'
-                              }`}
-                              aria-hidden="true"
-                            />
-                            <span>
-                              {host.online
-                                ? host.busy
-                                  ? 'In session'
-                                  : 'Online'
-                                : `Offline · ${formatRelativeSeen(host.lastSeenAt)}`}
-                            </span>
-                            {primaryDisplay && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="tabular">
-                                  {host.displays.length > 1
-                                    ? `${host.displays.length} displays (${primaryDisplay.width}×${primaryDisplay.height})`
-                                    : `${primaryDisplay.width}×${primaryDisplay.height}`}
+                        <button type="button" className="ag-agg-device-toggle" aria-expanded={expanded}
+                          aria-controls={`ag-agg-host-${host.hostPubkey}`} onClick={() => toggleDevice(host.hostPubkey)}>
+                          <ComputerIcon phone={isAndroidCard} />
+                          <span className="ag-agg-device-head-copy">
+                            <span className="ag-agg-device-label">
+                              <span className="ag-agg-device-name truncate" title={displayName}>{displayName}</span>
+                              {host.updateAvailable && (
+                                <span className="ag-agg-update-mark" title={`Update available for ${displayName}`}>
+                                  <Download size={14} aria-label="Update available" />
                                 </span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="ag-agg-card-tools">
-                          <button
-                            type="button"
-                            className="ag-agg-icon-btn"
-                            onClick={() => handleStartRename(host)}
-                            aria-label={`Rename ${displayName}`}
-                            title="Rename"
-                          >
-                            <Pencil size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="ag-agg-icon-btn danger"
-                            onClick={() => {
-                              onPlaySound?.('click')
-                              setConfirmRemovePk((cur) =>
-                                cur === host.hostPubkey ? null : host.hostPubkey
-                              )
-                            }}
-                            aria-label={`Revoke ${displayName}`}
-                            title="Revoke / remove computer"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="ag-agg-device-meta">
-                        <button
-                          type="button"
-                          className="ag-agg-npub-btn mono"
-                          onClick={() => void handleCopyHostNpub(host)}
-                          title="Copy host npub"
-                        >
-                          <span>{shortPubkey(host.hostNpub, 12, 8)}</span>
-                          {copiedNpubPk === host.hostPubkey ? (
-                            <Check size={11} />
-                          ) : (
-                            <Copy size={11} />
-                          )}
-                        </button>
-                        {host.arch && <span className="ag-agg-meta-chip mono">{host.arch}</span>}
-                        {host.updateAvailable ? (
-                          <span className="ag-agg-version-pill mono">
-                            v{host.version || '0.1.0'} → v{aggregate.latestHostVersion}
+                              )}
+                            </span>
+                            <span className="ag-agg-device-sub truncate">{deviceInfo}</span>
                           </span>
-                        ) : host.version ? (
-                          <span className="ag-agg-meta-chip mono">v{host.version}</span>
-                        ) : null}
-                        {hasClaimedGuest ? (
-                          <span className="ag-agg-local-badge">Guest connected</span>
-                        ) : hasActiveInvite ? (
-                          <span className="ag-agg-meta-chip">1-time link active</span>
-                        ) : null}
+                          <span className="ag-agg-availability">
+                            <span className={`ag-agg-status-dot ${!host.online ? 'offline' : host.busy ? 'busy' : 'online'}`} />
+                            <span className="truncate">
+                              {status}
+                              {host.isLocalMachine && <span className="ag-agg-self"> · This device</span>}
+                            </span>
+                          </span>
+                          <ChevronDown className="ag-agg-chevron" size={18} aria-hidden="true" />
+                        </button>
+                        <div className="ag-agg-quick-actions">
+                          {host.online && !host.busy && !host.isLocalMachine && (
+                            <button type="button" className="ag-agg-btn ag-agg-connect-btn"
+                              aria-label={`Connect to ${displayName}`} onClick={() => handleConnect(host.hostPubkey)}>
+                              Connect
+                            </button>
+                          )}
+                          {host.online && host.busy && (
+                            <button
+                              type="button"
+                              className="ag-agg-btn ag-agg-end-session-btn"
+                              onClick={() => {
+                                onPlaySound?.('click')
+                                void aggregate.endHostSession(host.hostPubkey)
+                              }}
+                              title={`End the active remote session on ${displayName}`}
+                              aria-label={`End active session on ${displayName}`}
+                            >
+                              <Power size={13} aria-hidden="true" />
+                              <span>End<span className="ag-agg-hide-sm"> session</span></span>
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {showMacPermWarn && (
                         <div className="ag-agg-perm-warn" role="status">
                           <AlertTriangle size={14} aria-hidden="true" />
                           <span>
-                            {host.screenRecordingMissing && host.accessibilityMissing
-                              ? 'Screen Recording and Accessibility permissions are off on this Mac — enable Aggregate Host in System Settings → Privacy & Security (both Screen & System Audio Recording and Accessibility), then run aggregate-host restart-service.'
-                              : host.screenRecordingMissing
-                                ? 'Screen Recording permission is off on this Mac — macOS only shares the empty desktop wallpaper until Aggregate Host is enabled in System Settings → Privacy & Security → Screen & System Audio Recording, then run aggregate-host restart-service.'
-                                : 'Accessibility permission is off on this Mac — mouse & keyboard control require enabling Aggregate Host in System Settings → Privacy & Security → Accessibility, then running aggregate-host restart-service.'}
+                            Allow Aggregate Host in System Settings → Privacy &amp; Security →{' '}
+                            {[host.screenRecordingMissing && 'Screen & System Audio Recording',
+                              host.accessibilityMissing && 'Accessibility'].filter(Boolean).join(' and ')}.
+                            Then run <code>aggregate-host restart-service</code>.
                           </span>
                         </div>
                       )}
@@ -4589,7 +4275,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                                 setManualUpgradeHost(host)
                               }}
                             >
-                              Manual Command
+                              Manual update
                             </button>
                             <button
                               type="button"
@@ -4604,170 +4290,178 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                         </div>
                       )}
 
-                      {isConfirmingRemove ? (
-                        <div className="ag-agg-remove-confirm">
-                          <span>Revoke access to this computer?</span>
-                          <div className="ag-agg-remove-btns">
-                            <button
-                              type="button"
-                              className="ag-agg-btn sm"
-                              onClick={() => setConfirmRemovePk(null)}
-                            >
-                              Cancel
+                      <div className="ag-agg-device-details" id={`ag-agg-host-${host.hostPubkey}`} hidden={!expanded}>
+                        {isRenaming ? (
+                          <form
+                            className="ag-agg-rename-form"
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              void handleCommitRename(host)
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="ag-agg-input sm"
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              maxLength={48}
+                              autoFocus
+                              aria-label="Device name"
+                            />
+                            <button type="submit" className="ag-agg-icon-btn" aria-label="Save name">
+                              <Check size={14} />
                             </button>
                             <button
                               type="button"
-                              className="ag-agg-btn danger sm"
-                              onClick={() => {
-                                onPlaySound?.('click')
-                                setConfirmRemovePk(null)
-                                void aggregate.removeHost(host.hostPubkey)
-                              }}
+                              className="ag-agg-icon-btn"
+                              onClick={() => setRenamingPk(null)}
+                              aria-label="Cancel rename"
                             >
-                              Revoke
+                              <X size={14} />
+                            </button>
+                          </form>
+                        ) : (
+                          <div className="ag-agg-device-meta">
+                            <span>{formatOsLabel(host.os)}{host.arch && host.arch !== 'unknown' ? ` · ${host.arch}` : ''}</span>
+                            {primaryDisplay && host.displays.length === 1 && (
+                              <span className="tabular">{primaryDisplay.width}×{primaryDisplay.height}</span>
+                            )}
+                            {host.version && <span>v{host.version}</span>}
+                            <button
+                              type="button"
+                              className="ag-agg-npub-btn mono"
+                              onClick={() => void handleCopyHostNpub(host)}
+                              title="Copy host npub"
+                            >
+                              <span>{shortPubkey(host.hostNpub, 12, 8)}</span>
+                              {copiedNpubPk === host.hostPubkey ? (
+                                <Check size={11} />
+                              ) : (
+                                <Copy size={11} />
+                              )}
                             </button>
                           </div>
-                        </div>
-                      ) : (
-                        <div className="ag-agg-device-footer">
-                          {host.displays.length > 1 && (
-                            <select
-                              className="ag-agg-display-select"
-                              value={selectedDisplayIdx}
-                              onChange={(e) => {
+                        )}
+                        {isConfirmingRemove ? (
+                          <div className="ag-agg-remove-confirm">
+                            <span>Revoke access to {displayName}?</span>
+                            <div className="ag-agg-remove-btns">
+                              <button type="button" className="ag-agg-btn sm" onClick={() => setConfirmRemovePk(null)}>
+                                Cancel
+                              </button>
+                              <button type="button" className="ag-agg-btn danger sm" onClick={() => {
                                 onPlaySound?.('click')
-                                void aggregate.setHostPreferredDisplay(
-                                  host.hostPubkey,
-                                  Number(e.target.value)
-                                )
-                              }}
-                              aria-label={`Display for ${displayName}`}
-                            >
-                              {host.displays.map((d, idx) => (
-                                <option key={`${d.id}-${idx}`} value={idx}>
-                                  {idx + 1}. {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
-                                  {d.isPrimary ? ' · Primary' : ''}
-                                  {d.isVirtual ? ' · Virtual' : ''}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-
-                          <button
-                            type="button"
-                            className="ag-agg-btn primary ag-agg-connect-btn"
-                            disabled={host.isLocalMachine || !host.online || host.busy}
-                            title={
-                              host.isLocalMachine
-                                ? isAndroidCard
-                                  ? 'You cannot remote-control a device from itself. Connect from another device.'
-                                  : 'You cannot remote-control a computer from itself. Connect from another device.'
-                                : undefined
-                            }
-                            onClick={() => handleConnect(host.hostPubkey)}
-                          >
-                            {host.isLocalMachine ? (
-                              isAndroidCard ? (
-                                <Smartphone size={13} aria-hidden="true" />
-                              ) : (
-                                <Laptop size={13} aria-hidden="true" />
-                              )
-                            ) : (
-                              <Play size={13} aria-hidden="true" />
+                                setConfirmRemovePk(null)
+                                setExpandedHost(null)
+                                void aggregate.removeHost(host.hostPubkey)
+                              }}>Revoke</button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="ag-agg-device-footer">
+                            {host.displays.length > 1 && (
+                              <select
+                                className="ag-agg-display-select"
+                                value={selectedDisplayIdx}
+                                onChange={(e) => {
+                                  onPlaySound?.('click')
+                                  void aggregate.setHostPreferredDisplay(
+                                    host.hostPubkey,
+                                    Number(e.target.value)
+                                  )
+                                }}
+                                aria-label={`Display for ${displayName}`}
+                              >
+                                {host.displays.map((d, idx) => (
+                                  <option key={`${d.id}-${idx}`} value={idx}>
+                                    {idx + 1}. {d.name || `Display ${idx + 1}`} ({d.width}×{d.height})
+                                    {d.isPrimary ? ' · Primary' : ''}
+                                    {d.isVirtual ? ' · Virtual' : ''}
+                                  </option>
+                                ))}
+                              </select>
                             )}
-                            <span>
-                              {host.isLocalMachine
-                                ? localSelfLabel
-                                : host.online
-                                  ? host.busy
-                                    ? 'Busy'
-                                    : 'Connect'
-                                  : 'Offline'}
-                            </span>
-                          </button>
+                            {host.online && !host.isLocalMachine && host.supportsVirtualDisplay && (
+                              <button
+                                type="button"
+                                className="ag-agg-btn sm ag-agg-second-mon-btn"
+                                disabled={host.busy}
+                                onClick={() => handleConnectSecondMonitor(host.hostPubkey)}
+                                title={`Create a wireless extended monitor matched to this screen for ${displayName} (View Only)`}
+                                aria-label={`Use as 2nd Monitor for ${displayName}`}
+                              >
+                                <PlusSquare size={13} aria-hidden="true" />
+                                <span>Second monitor</span>
+                              </button>
+                            )}
 
-                          {host.online && host.busy && (
+                            {host.capabilities.includes('ssh-v1') && (
+                              <button type="button" className="ag-agg-btn sm" disabled={!host.online}
+                                aria-label={`Manage SSH access to ${displayName}`} onClick={() => setSshHostPk(host.hostPubkey)}>
+                                <Terminal size={13} aria-hidden="true" /> SSH
+                              </button>
+                            )}
+
                             <button
                               type="button"
-                              className="ag-agg-btn danger sm ag-agg-end-session-btn"
+                              className="ag-agg-btn sm ag-agg-share-link-btn"
                               onClick={() => {
                                 onPlaySound?.('click')
-                                void aggregate.endHostSession(host.hostPubkey)
+                                setGuestInviteHostPk(host.hostPubkey)
                               }}
-                              title={`End the active remote session on ${displayName}`}
-                              aria-label={`End active session on ${displayName}`}
+                              title={`Generate a one-time guest access link for ${displayName}`}
+                              aria-label={`Share one-time link for ${displayName}`}
                             >
-                              <Power size={13} aria-hidden="true" />
-                              <span>End Session</span>
+                              <Link2 size={13} aria-hidden="true" />
+                              <span>Share link</span>
                             </button>
-                          )}
 
-                          {host.online && !host.isLocalMachine && host.supportsVirtualDisplay && (
-                            <button
-                              type="button"
-                              className="ag-agg-btn sm ag-agg-second-mon-btn"
-                              disabled={host.busy}
-                              onClick={() => handleConnectSecondMonitor(host.hostPubkey)}
-                              title={`Create a wireless extended monitor matched to this screen for ${displayName} (View Only)`}
-                              aria-label={`Use as 2nd Monitor for ${displayName}`}
-                            >
-                              <PlusSquare size={13} aria-hidden="true" />
-                              <span>2nd Monitor</span>
-                            </button>
-                          )}
-
-                          {host.capabilities.includes('ssh-v1') && (
-                            <button type="button" className="ag-agg-btn sm" disabled={!host.online}
-                              aria-label={`Manage SSH access to ${displayName}`} onClick={() => setSshHostPk(host.hostPubkey)}>
-                              <Terminal size={13} aria-hidden="true" /> SSH
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            className="ag-agg-btn sm ag-agg-share-link-btn"
-                            onClick={() => {
-                              onPlaySound?.('click')
-                              setGuestInviteHostPk(host.hostPubkey)
-                            }}
-                            title={`Generate a one-time guest access link for ${displayName}`}
-                            aria-label={`Share one-time link for ${displayName}`}
-                          >
-                            <Link2 size={13} aria-hidden="true" />
-                            <span>Share Link</span>
-                          </button>
-
-                          {host.updateAvailable && (
-                            <button
-                              type="button"
-                              className="ag-agg-btn sm ag-agg-update-btn"
-                              disabled={
-                                isActiveUpdatePhase(host.updateState?.phase) ||
-                                (host.supportsRemoteUpdate && !host.online)
-                              }
-                              title={
-                                host.supportsRemoteUpdate && !host.online
-                                  ? 'Computer must be online to install remotely'
-                                  : host.supportsRemoteUpdate
-                                    ? `Auto-update ${displayName} to v${aggregate.latestHostVersion}`
-                                    : `Show 1-time upgrade command for v${aggregate.latestHostVersion}`
-                              }
-                              onClick={() => void handleUpdateHost(host)}
-                            >
-                              {isActiveUpdatePhase(host.updateState?.phase) ? (
-                                <RefreshCw size={12} className="ag-spin" aria-hidden="true" />
-                              ) : (
-                                <Download size={12} aria-hidden="true" />
-                              )}
-                              <span>
-                                {isActiveUpdatePhase(host.updateState?.phase)
-                                  ? 'Updating…'
-                                  : 'Update'}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-                      )}
+                            {host.updateAvailable && (
+                              <button
+                                type="button"
+                                className="ag-agg-btn sm ag-agg-update-btn"
+                                disabled={
+                                  isActiveUpdatePhase(host.updateState?.phase) ||
+                                  (host.supportsRemoteUpdate && !host.online)
+                                }
+                                title={
+                                  host.supportsRemoteUpdate && !host.online
+                                    ? 'Computer must be online to install remotely'
+                                    : host.supportsRemoteUpdate
+                                      ? `Auto-update ${displayName} to v${aggregate.latestHostVersion}`
+                                      : `Show 1-time upgrade command for v${aggregate.latestHostVersion}`
+                                }
+                                onClick={() => void handleUpdateHost(host)}
+                              >
+                                {isActiveUpdatePhase(host.updateState?.phase) ? (
+                                  <RefreshCw size={12} className="ag-spin" aria-hidden="true" />
+                                ) : (
+                                  <Download size={12} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {isActiveUpdatePhase(host.updateState?.phase)
+                                    ? 'Updating…'
+                                    : 'Update'}
+                                </span>
+                              </button>
+                            )}
+                            <div className="ag-agg-card-tools">
+                              <button type="button" className="ag-agg-icon-btn" onClick={() => handleStartRename(host)}
+                                aria-label={`Rename ${displayName}`} title="Rename">
+                                <Pencil size={16} />
+                              </button>
+                              <button type="button" className="ag-agg-icon-btn danger"
+                                onClick={() => { setRenamingPk(null); setConfirmRemovePk(host.hostPubkey) }}
+                                aria-label={`Revoke ${displayName}`} title="Revoke access">
+                                <Trash2 size={16} />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {host.updateAvailable && host.online && host.supportsRemoteUpdate && (
+                          <span className="ag-agg-restart-note">Updating restarts the host and ends active sessions.</span>
+                        )}
+                      </div>
                     </article>
                   )
                 })}
@@ -4775,57 +4469,6 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
             </section>
           )}
 
-          {/* Manual Pair by Host npub Form */}
-          {manualPairOpen && (
-            <section className="ag-agg-manual-card" aria-label="Pair computer by host npub">
-              <div className="ag-agg-manual-head">
-                <h3>Pair by Host npub</h3>
-                <button
-                  type="button"
-                  className="ag-agg-icon-btn"
-                  onClick={() => {
-                    setManualPairOpen(false)
-                    setManualError(null)
-                  }}
-                  aria-label="Close manual pairing"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-              <form className="ag-agg-manual-form" onSubmit={(e) => void handleManualPairSubmit(e)}>
-                <input
-                  type="text"
-                  className="ag-agg-input mono"
-                  value={manualNpub}
-                  onChange={(e) => {
-                    setManualNpub(e.target.value)
-                    if (manualError) setManualError(null)
-                  }}
-                  placeholder="npub1… or 64-char hex host pubkey"
-                  aria-label="Host public key"
-                  required
-                />
-                <input
-                  type="text"
-                  className="ag-agg-input"
-                  value={manualLabel}
-                  onChange={(e) => setManualLabel(e.target.value)}
-                  placeholder="Optional label (e.g. Studio Mac)"
-                  maxLength={48}
-                  aria-label="Optional device label"
-                />
-                <button
-                  type="submit"
-                  className="ag-agg-btn primary"
-                  disabled={!manualNpub.trim() || manualBusy}
-                >
-                  <Check size={14} />
-                  <span>{manualBusy ? 'Authorizing…' : 'Authorize Host'}</span>
-                </button>
-              </form>
-              {manualError && <p className="ag-agg-form-error">{manualError}</p>}
-            </section>
-          )}
         </div>
       </div>
     )
@@ -4833,34 +4476,102 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
 
   return (
     <div className={'ag-agg-workspace' + (cloudOpen ? ' is-cloud' : '')} aria-label="Aggregate">
-      {/* 1. Header & Status Bar */}
       <header className="ag-agg-header">
-        <div className="ag-agg-brand">
-          <span className="ag-agg-brand-icon" aria-hidden="true">
-            {cloudOpen ? <Cloud size={24} /> : <Monitor size={19} />}
-          </span>
-          <div className="ag-agg-brand-copy">
-            <div className="ag-agg-brand-title-row">
-              <h1 className="ag-agg-brand-title">Aggregate</h1>
-              {!cloudOpen && <span className="ag-agg-security-pill">
-                <Lock size={11} aria-hidden="true" />
-                <span>E2EE · P2P</span>
-              </span>}
-            </div>
-            {!cloudOpen && <p className="ag-agg-brand-sub">Remote desktop and encrypted storage</p>}
+        <div className="ag-agg-heading">
+          <h1>Aggregate</h1>
+          <div className="ag-agg-header-actions">
+            {cloudOpen ? (
+              <button type="button" className="ag-agg-btn" disabled={cloudBusy}
+                onClick={() => engine.torrents.setSharesModalOpen(true)}>
+                <Link2 size={17} aria-hidden="true" />File shares
+                {engine.torrents.activeShareCount > 0 && <span>{engine.torrents.activeShareCount}</span>}
+              </button>
+            ) : (
+              <>
+                {sortedHosts.length === 0 && refreshButton}
+                <button type="button" className="ag-agg-btn" aria-haspopup="dialog" aria-label="Join with link"
+                  onClick={() => { onPlaySound?.('click'); setJoinLinkError(null); setJoinLinkOpen(true) }}>
+                  <Link2 size={17} aria-hidden="true" /><span>Join<span className="ag-agg-hide-sm"> with link</span></span>
+                </button>
+                {sortedHosts.length > 0 && setupButton}
+              </>
+            )}
           </div>
         </div>
-
         <div className="ag-agg-sections" role="group" aria-label="Aggregate sections">
           <button type="button" aria-pressed={!cloudOpen} disabled={cloudBusy}
             onClick={() => setCloudOpen(false)}>
-            <Monitor size={15} aria-hidden="true" />Computers
+            <ComputerIcon pair />Computers
           </button>
           <button type="button" aria-pressed={cloudOpen} onClick={() => setCloudOpen(true)}>
-            <Cloud size={15} aria-hidden="true" />Personal Cloud
+            <PersonalCloudIcon />Personal Cloud
           </button>
         </div>
       </header>
+
+      {joinLinkOpen && (
+        <AggregateDialog title="Join with link" onClose={() => setJoinLinkOpen(false)}>
+          <form className="ag-agg-manual-form" onSubmit={handleJoinLinkSubmit}>
+            <input
+              type="text"
+              className="ag-agg-input mono"
+              value={joinLinkDraft}
+              onChange={(e) => {
+                setJoinLinkDraft(e.target.value)
+                if (joinLinkError) setJoinLinkError(null)
+              }}
+              placeholder="Invite link or token"
+              aria-label="One-time guest invite link"
+              required
+            />
+            <button
+              type="submit"
+              className="ag-agg-btn primary"
+              disabled={!joinLinkDraft.trim()}
+            >
+              <Link2 size={14} />
+              <span>Open invite</span>
+            </button>
+          </form>
+          {joinLinkError && <p className="ag-agg-form-error">{joinLinkError}</p>}
+        </AggregateDialog>
+      )}
+      {manualPairOpen && (
+        <AggregateDialog title="Pair by key" onClose={() => setManualPairOpen(false)}>
+          <form className="ag-agg-manual-form" onSubmit={(e) => void handleManualPairSubmit(e)}>
+            <input
+              type="text"
+              className="ag-agg-input mono"
+              value={manualNpub}
+              onChange={(e) => {
+                setManualNpub(e.target.value)
+                if (manualError) setManualError(null)
+              }}
+              placeholder="Host npub or hex key"
+              aria-label="Host public key"
+              required
+            />
+            <input
+              type="text"
+              className="ag-agg-input"
+              value={manualLabel}
+              onChange={(e) => setManualLabel(e.target.value)}
+              placeholder="Device name (optional)"
+              maxLength={48}
+              aria-label="Optional device label"
+            />
+            <button
+              type="submit"
+              className="ag-agg-btn primary"
+              disabled={!manualNpub.trim() || manualBusy}
+            >
+              <Check size={14} />
+              <span>{manualBusy ? 'Authorizing…' : 'Authorize computer'}</span>
+            </button>
+          </form>
+          {manualError && <p className="ag-agg-form-error">{manualError}</p>}
+        </AggregateDialog>
+      )}
 
       {cloudOpen ? (
         <div key="cloud" className="ag-agg-scroll">
@@ -4877,7 +4588,6 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
         </div>
       ) : renderComputers()}
 
-      {/* In-Tab "Set Up This Computer" Installer Modal */}
       <SetupInstallerModal
         open={setupOpen}
         engine={engine}
@@ -4927,9 +4637,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                       {aggregate.latestHostVersion}
                     </h2>
                     <p className="ag-agg-modal-sub">
-                      Run this 1-time upgrade command on{' '}
-                      {manualUpgradeHost.customLabel || manualUpgradeHost.name} (
-                      {formatOsLabel(manualUpgradeHost.os)}).
+                      Run on {manualUpgradeHost.customLabel || manualUpgradeHost.name}.
                     </p>
                   </div>
                 </div>
@@ -4948,7 +4656,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   <div className="ag-agg-install-head">
                     <div className="ag-agg-install-title-row">
                       <Terminal size={14} aria-hidden="true" />
-                      <h3>1-Command Upgrade ({formatOsLabel(manualUpgradeHost.os)})</h3>
+                      <h3>Update ({formatOsLabel(manualUpgradeHost.os)})</h3>
                     </div>
                     <button
                       type="button"
@@ -4960,7 +4668,7 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                       }
                     >
                       {copiedManualUpgrade ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedManualUpgrade ? 'Copied' : 'Copy Command'}</span>
+                      <span>{copiedManualUpgrade ? 'Copied' : 'Copy command'}</span>
                     </button>
                   </div>
                   <pre className="ag-agg-code mono">
@@ -4968,9 +4676,6 @@ export const AggregateView: React.FC<AggregateViewProps> = ({
                   </pre>
                 </section>
 
-                <p className="ag-agg-upgrade-note">
-                  After the upgrade, you can start future updates here when this computer is online.
-                </p>
               </div>
             </div>
           </div>,

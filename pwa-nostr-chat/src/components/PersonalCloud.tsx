@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, ArrowRight, ArrowUpDown, Check, ChevronDown, Cloud, Copy, Database, Download, Ellipsis, Eye, FolderInput, FolderPlus, HardDrive,
-  LayoutGrid, Link2, List, ListFilter, LockKeyhole, Pencil, Plus, RefreshCw, Search, Send, Server, Share2, Trash2, X,
+  LayoutGrid, List, ListFilter, LockKeyhole, Pencil, Plus, RefreshCw, Search, Send, Server, Share2, Trash2, X,
 } from 'lucide-react'
 import { useBackHandler } from '../hooks/useBackNavigation.ts'
 import { Breadcrumbs, CloudDialog, FileNavigation, FileRow, FolderPicker, NameForm, type Panel } from './CloudBrowser.tsx'
@@ -363,9 +363,6 @@ export default function PersonalCloud({ engine, checkingLocal, onBusyChange }: {
         <Cloud size={20} /><span>{selected?.name ?? 'Choose storage'}</span><ChevronDown size={15} />
       </button>
       {sendFile}
-      <button disabled={busy} aria-label="File Shares" title="File Shares" onClick={() => engine.torrents.setSharesModalOpen(true)}>
-        <Link2 size={19} />Shares{engine.torrents.activeShareCount > 0 && <i />}
-      </button>
     </div>
     <aside className={'ac-storage' + (expanded ? ' is-expanded' : '')} id="ac-storage-panel">
       <div className="ac-row ac-storage-title">
@@ -407,7 +404,7 @@ export default function PersonalCloud({ engine, checkingLocal, onBusyChange }: {
       </div>}
       <details className="ac-settings">
         <summary>Storage details</summary>
-        <small>The estimate counts each computer once using its larger free space estimate. Browser files are deleted if you clear site data.</small>
+        <small>Each computer counts once. Clearing site data deletes browser files.</small>
         {active && selectedStat?.usedBytes !== undefined && <small>{size(selectedStat.usedBytes)} stored, including shares</small>}
         {persistent !== undefined && <>
           <small>Local storage · {persistent ? 'persistent' : 'best effort'}</small>
@@ -424,7 +421,7 @@ export default function PersonalCloud({ engine, checkingLocal, onBusyChange }: {
           </div>)}
           <small>Storage reports are excluded from the total.</small>
         </>}
-        <small>To connect another computer, install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host {aggregate.latestHostVersion}</a> and pair it under Computers. Choose a folder and quota in its tray menu.</small>
+        <small>Install <a href="https://github.com/hinsley/Agnostr/tree/main/aggregate-host#personal-cloud-and-file-pickup" target="_blank" rel="noreferrer">Aggregate Host {aggregate.latestHostVersion}</a>, pair in Computers, then set the folder and quota in the tray.</small>
       </details>
       <div className="ac-utilities">
         {sendFile}
@@ -435,9 +432,6 @@ export default function PersonalCloud({ engine, checkingLocal, onBusyChange }: {
           navigate(path)
           return 'Saved chat backup in ' + (folder?.name ?? selected?.name) + '.'
         })}><Database size={18} />Back up chats</button>
-        <button disabled={busy} onClick={() => engine.torrents.setSharesModalOpen(true)}><Link2 size={19} />File Shares
-          {engine.torrents.activeShareCount > 0 && <span>{engine.torrents.activeShareCount}</span>}
-        </button>
       </div>
     </aside>
     <div className={'ac-library' + (dropTarget === 'library' ? ' is-dropping' : '')}
@@ -524,10 +518,9 @@ export default function PersonalCloud({ engine, checkingLocal, onBusyChange }: {
             {filtered ? <><Search size={32} /><h3>No matching files</h3>
               <button disabled={busy} onClick={() => find('', 'All types')}>Clear filters</button></> :
               <><div className="ac-empty-folder" aria-hidden="true"><LockKeyhole size={27} /></div>
-                <h3>{folder ? 'This folder is empty' : 'No files yet'}</h3>
-                <p>Files here are encrypted {location === 'local' ? 'in this browser' : 'on ' + selected.name}.</p>
+                <h3>{folder ? 'Empty folder' : 'No files yet'}</h3>
                 <button className="ac-primary" disabled={!canUpload} onClick={() => pick(false)}>Choose files</button>
-                {location === 'local' && <small>Clearing site data removes local files. Use Copies to keep a backup on another device.</small>}</>}
+                {location === 'local' && <small>Clearing site data deletes files stored in this browser.</small>}</>}
           </div> : <>
             <div className={grid ? 'ac-files is-grid' : 'ac-files'}>
               {page.entries.map(item => <FileRow key={item.id} entry={item} vault={vault} thumbnails={location === 'local'} highlighted={dropTarget === item.id}
