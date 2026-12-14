@@ -1,12 +1,3 @@
-/* ==========================================================================
-   Agnostr Modern Neutral Design System Tokens
-   4 Zero-Green Curated Themes (ThemeId keys preserved for user persistence):
-     phosphor -> Carbon (default: neutral graphite & electric blue)
-     indigo   -> Indigo (deep ink & modern indigo)
-     amber    -> Stone  (warm charcoal & refined amber)
-     daylight -> Light  (crisp pure white & cobalt blue)
-   ========================================================================== */
-
 :root {
   /* Typography — Crisp Sans Hierarchy (Mono strictly for #geohash, npub, code) */
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -19,8 +10,14 @@
   --text-lg: 1.0625rem;   /* 17px — modal & view titles */
   --text-xl: 1.25rem;     /* 20px — display headings */
 
-  /* Compact High-Density Layout Dimensions */
-  --rail-w: 60px;
+  --accent-hover: color-mix(in srgb, var(--accent) 84%, var(--text-primary));
+  --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+  --border-accent: color-mix(in srgb, var(--accent) 54%, transparent);
+  --accent-glow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+  --dm-accent: var(--accent);
+  --dm-soft: var(--accent-soft);
+  --accent-fill: var(--accent);
+  --on-accent-fill: var(--text-inverse);
   --sidebar-w: 256px;
   --users-w: 244px;
   --inspector-w: 380px;
@@ -55,7 +52,6 @@
 
 /* --------------------------------------------------------------------------
    Theme 1: Carbon (`phosphor`, default)
-   Neutral dark graphite & crisp electric blue — zero green
    -------------------------------------------------------------------------- */
 :root,
 [data-theme='phosphor'] {
@@ -63,29 +59,25 @@
   --theme-meta-color: #0B0C0F;
 
   --bg-canvas: #0B0C0F;
-  --bg-surface: #111318;
-  --bg-elevated: #171A21;
-  --bg-subtle: #1F232C;
+  --bg-surface: #111113;
+  --bg-elevated: #1B1B1D;
+  --bg-subtle: #242426;
   --bg-hover: rgba(255, 255, 255, 0.045);
-  --bg-active: #262B36;
+  --bg-active: #28282B;
   --bg-glass: rgba(11, 12, 15, 0.88);
   --bg-overlay: rgba(4, 5, 8, 0.68);
-  --bg-input: #14171D;
+  --bg-input: #1B1B1D;
 
-  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-subtle: rgba(255, 255, 255, 0.115);
   --border-default: rgba(255, 255, 255, 0.11);
   --border-strong: rgba(255, 255, 255, 0.19);
-  --border-accent: rgba(59, 130, 246, 0.5);
 
-  --text-primary: #F1F3F7;
-  --text-secondary: #9BA3B4;
-  --text-muted: #687182;
-  --text-inverse: #FFFFFF;
+  --text-primary: #F7F6F3;
+  --text-secondary: #BEBEC3;
+  --text-muted: #95959D;
+  --text-inverse: #08090C;
 
-  --accent: #3B82F6;
-  --accent-hover: #60A5FA;
-  --accent-soft: rgba(59, 130, 246, 0.14);
-  --accent-glow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+  --accent: #64A5FF;
 
   --accent-secondary: #38BDF8;
   --accent-secondary-soft: rgba(56, 189, 248, 0.14);
@@ -98,8 +90,6 @@
   --status-danger: #EF4444;
   --status-danger-soft: rgba(239, 68, 68, 0.15);
 
-  --dm-accent: #8B5CF6;
-  --dm-soft: rgba(139, 92, 246, 0.15);
   --mesh-accent: #38BDF8;
   --mesh-soft: rgba(56, 189, 248, 0.14);
 
@@ -135,17 +125,13 @@
   --border-subtle: rgba(255, 255, 255, 0.07);
   --border-default: rgba(255, 255, 255, 0.115);
   --border-strong: rgba(255, 255, 255, 0.2);
-  --border-accent: rgba(99, 102, 241, 0.52);
 
   --text-primary: #F2F4F8;
   --text-secondary: #98A2B8;
   --text-muted: #656F86;
-  --text-inverse: #FFFFFF;
+  --text-inverse: #08090C;
 
-  --accent: #6366F1;
-  --accent-hover: #818CF8;
-  --accent-soft: rgba(99, 102, 241, 0.16);
-  --accent-glow: 0 0 0 3px rgba(99, 102, 241, 0.22);
+  --accent: #9B99FF;
 
   --accent-secondary: #38BDF8;
   --accent-secondary-soft: rgba(56, 189, 248, 0.14);
@@ -157,8 +143,6 @@
   --status-danger: #FB7185;
   --status-danger-soft: rgba(251, 113, 133, 0.16);
 
-  --dm-accent: #A855F7;
-  --dm-soft: rgba(168, 85, 247, 0.16);
   --mesh-accent: #38BDF8;
   --mesh-soft: rgba(56, 189, 248, 0.14);
 
@@ -193,17 +177,13 @@
   --border-subtle: rgba(255, 245, 235, 0.07);
   --border-default: rgba(255, 245, 235, 0.115);
   --border-strong: rgba(255, 245, 235, 0.2);
-  --border-accent: rgba(245, 158, 11, 0.5);
 
   --text-primary: #F6F4F1;
   --text-secondary: #ADA59C;
   --text-muted: #7B746C;
   --text-inverse: #17120A;
 
-  --accent: #F59E0B;
-  --accent-hover: #FBBF24;
-  --accent-soft: rgba(245, 158, 11, 0.15);
-  --accent-glow: 0 0 0 3px rgba(245, 158, 11, 0.2);
+  --accent: #F9B64C;
 
   --accent-secondary: #FB7185;
   --accent-secondary-soft: rgba(251, 113, 133, 0.15);
@@ -215,8 +195,6 @@
   --status-danger: #FB7185;
   --status-danger-soft: rgba(251, 113, 133, 0.16);
 
-  --dm-accent: #EC4899;
-  --dm-soft: rgba(236, 72, 153, 0.15);
   --mesh-accent: #38BDF8;
   --mesh-soft: rgba(56, 189, 248, 0.14);
 
@@ -252,17 +230,13 @@
   --border-subtle: rgba(15, 23, 42, 0.08);
   --border-default: rgba(15, 23, 42, 0.13);
   --border-strong: rgba(15, 23, 42, 0.22);
-  --border-accent: rgba(37, 99, 235, 0.48);
 
   --text-primary: #0F172A;
   --text-secondary: #475569;
   --text-muted: #64748B;
   --text-inverse: #FFFFFF;
 
-  --accent: #2563EB;
-  --accent-hover: #1D4ED8;
-  --accent-soft: rgba(37, 99, 235, 0.1);
-  --accent-glow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+  --accent: #205CCF;
 
   --accent-secondary: #0284C7;
   --accent-secondary-soft: rgba(2, 132, 199, 0.1);
@@ -274,8 +248,6 @@
   --status-danger: #DC2626;
   --status-danger-soft: rgba(220, 38, 38, 0.11);
 
-  --dm-accent: #7C3AED;
-  --dm-soft: rgba(124, 58, 237, 0.1);
   --mesh-accent: #0284C7;
   --mesh-soft: rgba(2, 132, 199, 0.1);
 
@@ -291,8 +263,7 @@
 
 @media (min-width: 868px) and (max-width: 1140px) {
   :root {
-    --rail-w: 56px;
-    --sidebar-w: 228px;
+    --sidebar-w: 264px;
     --users-w: 212px;
   }
 }

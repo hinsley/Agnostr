@@ -488,7 +488,7 @@ img.ag-avatar-other-client,
 
 .ag-jump-go-btn.dm {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 /* DMs Tab Quick Share / Scan QR & Paste Link Bar */
@@ -531,7 +531,7 @@ img.ag-avatar-other-client,
 
 .ag-dm-action-btn.dm:hover {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-dm-jump-form {
@@ -1786,7 +1786,7 @@ img.ag-avatar-other-client,
 @media (max-width: 867px) {
   .ag-mobile-tabbar {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     align-items: stretch;
     flex: 0 0 auto;
     position: relative;
@@ -1961,7 +1961,7 @@ img.ag-avatar-other-client,
   color: var(--text-primary);
 }
 
-.ag-launcher-option > span {
+.ag-launcher-option > span:first-of-type {
   min-width: 0;
   flex: 1;
   display: grid;
@@ -2008,6 +2008,21 @@ img.ag-avatar-other-client,
 .ag-mobile-tabbar button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
+}
+
+.ag-launcher-badge {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-left: auto;
+  min-width: 21px;
+  height: 21px;
+  padding-inline: 6px;
+  border-radius: var(--radius-full);
+  background: #d33541;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
 }
 
 .ag-launcher-icon {
@@ -5125,7 +5140,7 @@ img.ag-avatar-other-client,
 
 .ag-composer-send-btn.dm.ready {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-composer-send-btn.dm.ready:hover:not(:disabled) {
@@ -5160,7 +5175,7 @@ img.ag-avatar-other-client,
 
 .ag-send-btn.dm {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 /* --------------------------------------------------------------------------
@@ -5373,7 +5388,7 @@ img.ag-avatar-other-client,
 
 .ag-vrec-instant-send.dm {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-vrec-instant-send.dm:hover:not(:disabled) {
@@ -5671,7 +5686,7 @@ img.ag-avatar-other-client,
 
 .ag-vrec-send-text-btn.dm:hover:not(:disabled) {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-vrec-send-text-btn:disabled {
@@ -5710,7 +5725,7 @@ img.ag-avatar-other-client,
 
 .ag-vrec-send-btn.dm {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-vrec-send-btn.dm:hover:not(:disabled) {
@@ -5737,7 +5752,7 @@ img.ag-avatar-other-client,
 
 .ag-voice-play-btn.dm {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-voice-play-btn:hover:not(:disabled) {
@@ -6047,7 +6062,7 @@ img.ag-avatar-other-client,
 .ag-voice-play-btn.compact.dm:hover:not(:disabled),
 .ag-voice-play-btn.compact.dm.playing {
   background-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-voice-time {
@@ -8923,37 +8938,6 @@ a.ag-untrusted-link {
 }
 
 /* Desktop notification setup shortcut lives in the utility dock. */
-.ag-app-rail .ag-notification-shortcut {
-  background: #185bd0;
-  color: #fff;
-  border: 1px solid transparent;
-}
-
-.ag-app-rail .ag-notification-shortcut:hover {
-  background: #1249ac;
-  color: #fff;
-}
-
-.ag-app-rail .ag-notification-shortcut:focus-visible {
-  outline: 2px solid var(--text-primary);
-  outline-offset: -3px;
-}
-
-.ag-app-rail .ag-notification-shortcut {
-  animation: ag-notification-cue 4s ease-in-out infinite;
-}
-
-@keyframes ag-notification-cue {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(47, 129, 255, 0); }
-  50% { box-shadow: 0 0 0 4px rgba(47, 129, 255, 0.48); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ag-app-rail .ag-notification-shortcut {
-    animation: none;
-  }
-}
-
 .ag-set-layout.notifications-only {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -9446,7 +9430,7 @@ a.ag-untrusted-link {
 .ag-torrent-card.dm .ag-torrent-btn.primary {
   background-color: var(--dm-accent);
   border-color: var(--dm-accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-torrent-card.dm .ag-torrent-btn.primary:hover:not(:disabled) {
@@ -11684,4 +11668,22 @@ a.ag-untrusted-link {
 .ag-torrent-save-list :is(button, a),
 .ag-composer-file-preview .ag-torrent-file-list button {
   min-height: 36px;
+}
+
+@media (max-width: 867px) {
+  .ag-mobile-tabbar {
+    background: var(--bg-canvas);
+    border-top-color: transparent;
+    padding-inline: 8px;
+  }
+  .ag-mobile-tabbar .ag-mtab-btn { gap: 4px; color: var(--text-secondary); min-height: 52px; }
+  .ag-mobile-tabbar .ag-mtab-btn.active { color: var(--accent); }
+  .ag-mobile-tabbar .ag-mtab-btn .ag-mtab-icon-wrap { background: none; }
+  .ag-mtab-icon-wrap svg { width: 23px; height: 23px; }
+  .ag-mobile-tabbar .ag-mtab-label { font-size: 12px; font-weight: 500; }
+  .ag-mobile-tabbar .ag-mtab-btn.active .ag-mtab-label { font-weight: 700; }
+  .ag-launcher-mobile .ag-launcher-option { min-height: 58px; }
+  .ag-launcher-mobile .ag-launcher-option strong { font-size: 16px; }
+  .ag-launcher-mobile .ag-launcher-option small { font-size: 13px; }
+  .ag-launcher-mobile .ag-launcher-utilities button { min-height: 44px; font-size: 14px; }
 }

@@ -11,6 +11,7 @@ import './styles/radar.css'
 import './styles/calls.css'
 import './styles/gameChat.css'
 import './styles/media.css'
+import './styles/people.css'
 import App from './App.tsx'
 
 declare global {

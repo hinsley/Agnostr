@@ -1,3 +1,4 @@
+import { ACCENT_PRESETS, THEME_ACCENTS, accentPalette } from '../lib/appearance'
 import { isNativeAndroidBuild, isNativeAppBuild, isNativeMacBuild } from '../lib/appPlatform.ts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -136,38 +137,38 @@ const THEME_CARDS: readonly ThemeCardOption[] = [
   {
     id: 'phosphor',
     name: 'Carbon',
-    tagline: 'Neutral graphite & electric blue',
+    tagline: 'Neutral graphite',
     bg: '#0B0C0F',
-    surface: '#111318',
-    elevated: '#1F232C',
-    accent: '#3B82F6',
+    surface: '#111113',
+    elevated: '#242426',
+    accent: THEME_ACCENTS.phosphor,
   },
   {
     id: 'indigo',
     name: 'Indigo',
-    tagline: 'Deep ink & modern indigo',
+    tagline: 'Deep blue-black',
     bg: '#090A10',
     surface: '#10121C',
     elevated: '#202438',
-    accent: '#6366F1',
+    accent: THEME_ACCENTS.indigo,
   },
   {
     id: 'amber',
     name: 'Stone',
-    tagline: 'Warm charcoal & amber',
+    tagline: 'Warm charcoal',
     bg: '#100F0E',
     surface: '#171514',
     elevated: '#2B2724',
-    accent: '#F59E0B',
+    accent: THEME_ACCENTS.amber,
   },
   {
     id: 'daylight',
     name: 'Light',
-    tagline: 'Clean white & cobalt blue',
+    tagline: 'Crisp white',
     bg: '#FFFFFF',
     surface: '#F6F7F9',
     elevated: '#E3E7EE',
-    accent: '#2563EB',
+    accent: THEME_ACCENTS.daylight,
   },
 ]
 
@@ -245,10 +246,10 @@ const NAV_ITEMS: readonly SettingsNavItem[] = [
     id: 'appearance',
     category: 'Account',
     label: 'Appearance',
-    subtitle: 'Color theme & sound effects',
+    subtitle: 'Theme, accent color & sound',
     description: 'Choose your workspace color theme and control interface sound effects.',
     keywords:
-      'appearance color theme carbon indigo stone light dark daylight mode palette sound audio effects chimes mute',
+      'appearance accent color colour theme carbon indigo stone light dark daylight mode palette sound audio effects chimes mute',
   },
   {
     id: 'notifications',
@@ -5105,6 +5106,7 @@ export function SettingsModal({
     )
   }
 
+  const selectedAccent = settings.accentColor ?? THEME_ACCENTS[settings.theme]
   const renderAppearanceTab = () => (
     <div className="ag-set-pane-stack">
       {/* 1. Color Theme */}
@@ -5128,7 +5130,7 @@ export function SettingsModal({
               >
                 <div className="ag-set-theme-swatch" style={{ backgroundColor: t.bg }}>
                   <span className="ag-set-swatch-rail" style={{ backgroundColor: t.surface }}>
-                    <span className="ag-set-swatch-pill" style={{ backgroundColor: t.accent }} />
+                    <span className="ag-set-swatch-pill" style={{ backgroundColor: settings.accentColor ?? t.accent }} />
                     <span className="ag-set-swatch-line" style={{ backgroundColor: t.elevated }} />
                   </span>
                   <span className="ag-set-swatch-stream">
@@ -5154,7 +5156,39 @@ export function SettingsModal({
         </div>
       </SettingsSection>
 
-      {/* 2. Audio */}
+      <SettingsSection title="Accent color" description="Choose a color for messages, buttons and highlights on this device.">
+        <div className="ag-accent-options" role="group" aria-label="Accent color">
+          {ACCENT_PRESETS.map(([name, color]) => (
+            <button
+              key={name}
+              type="button"
+              aria-label={name}
+              title={name}
+              aria-pressed={selectedAccent === color}
+              onClick={() => engine.updateSettings({ accentColor: color })}
+            >
+              <span style={{ backgroundColor: color, color: accentPalette(settings.theme, color).foreground }}>
+                {selectedAccent === color && <Check size={17} strokeWidth={3} />}
+              </span>
+            </button>
+          ))}
+        </div>
+        <div className="ag-accent-custom">
+          <label>
+            <input
+              type="color"
+              aria-label="Custom accent color"
+              value={selectedAccent}
+              onChange={event => engine.updateSettings({ accentColor: event.target.value.toUpperCase() })}
+            />
+            Custom <span className="mono">{selectedAccent}</span>
+          </label>
+          <button type="button" disabled={!settings.accentColor} onClick={() => engine.updateSettings({ accentColor: undefined })}>
+            Reset to theme
+          </button>
+        </div>
+      </SettingsSection>
+
       <SettingsSection
         title="Audio"
         description="Tactile feedback cues as you navigate and chat."

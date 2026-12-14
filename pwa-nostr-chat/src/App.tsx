@@ -4,6 +4,7 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,6 +64,7 @@ import {
   type ParsedAgoraProfileShareTarget,
   type ParsedShareTarget,
 } from './lib/shareLinks'
+import { accentPalette } from './lib/appearance'
 import type { GeoMessage, PeerInfo, ThemeId } from './types/protocol'
 import {
   makeGameScopeKey,
@@ -308,7 +310,8 @@ export function App() {
   const [mobileScreen, setMobileScreen] = useState<'list' | 'chat'>(() =>
     typeof window !== 'undefined' &&
     window.innerWidth <= 867 &&
-    (initialRoute?.kind === 'people' || initialRoute?.kind === 'groups')
+    (initialRoute?.kind === 'people' || initialRoute?.kind === 'groups' ||
+      (!initialRoute && !engine.activeDmThread))
       ? 'list'
       : 'chat'
   )
@@ -316,7 +319,8 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth <= 867 : false
   )
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
-  const [userListCollapsed, setUserListCollapsed] = useState(false)
+  const [roomListCollapsed, setRoomListCollapsed] = useState(false)
+  const [dmListCollapsed, setDmListCollapsed] = useState(true)
   const [mobileUserListOpen, setMobileUserListOpen] = useState(false)
   const [roomInfoOpen, setRoomInfoOpen] = useState(false)
   const roomRoster = useRoomRoster(engine, roomInfoOpen || (workspace === 'chat' && !isBitchatGlobe))
@@ -1005,15 +1009,17 @@ export function App() {
     pendingNotifAction,
   ])
 
-  // Sync theme attribute & browser chrome <meta name="theme-color">
-  useEffect(() => {
-    const theme = engine.settings.theme
-    document.documentElement.setAttribute('data-theme', theme)
-    const meta = document.querySelector('meta[name="theme-color"]')
-    if (meta) {
-      meta.setAttribute('content', THEME_META_COLORS[theme] ?? THEME_META_COLORS.phosphor)
-    }
-  }, [engine.settings.theme])
+  const { theme, accentColor } = engine.settings
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    const { fill, foreground, accent } = accentPalette(theme, accentColor)
+    root.dataset.theme = theme
+    root.style.setProperty('--accent', accent)
+    root.style.setProperty('--accent-fill', fill)
+    root.style.setProperty('--on-accent-fill', foreground)
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_META_COLORS[theme])
+    document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', theme === 'daylight' ? 'light' : 'dark')
+  }, [theme, accentColor])
 
   // Sync audio synthesizer enabled state
   useEffect(() => {
@@ -1816,6 +1822,7 @@ export function App() {
     setRoomInfoOpen(true)
   }, [])
 
+  const userListCollapsed = isDm ? dmListCollapsed : roomListCollapsed
   const handleToggleUserList = useCallback(() => {
     bitchatAudio.play('click')
     if (isMobileViewport) {
@@ -1827,9 +1834,10 @@ export function App() {
         return !open
       })
     } else {
-      setUserListCollapsed((v) => !v)
+      const toggle = isDm ? setDmListCollapsed : setRoomListCollapsed
+      toggle((v) => !v)
     }
-  }, [isMobileViewport])
+  }, [isMobileViewport, isDm])
 
   const handleLeftDrawerOpenChange = useCallback((open: boolean) => {
     if (open) {
@@ -3278,6 +3286,7 @@ export function App() {
     <div
       className={`ag-app ag-shell ${panicFlash ? 'ag-panic-active' : ''}`}
       data-workspace={workspace}
+      data-chat-tab={listTab}
       data-bitchat-view={isBitchatWorkspace ? bitchatView : undefined}
       data-mobile-screen={mobileScreen}
       data-right-drawer={mobileUserListOpen ? 'open' : 'closed'}
@@ -3319,7 +3328,6 @@ export function App() {
         ref={shellBodyRef}
         className={`ag-shell-body ${isSwipingLeft ? 'is-swiping-left' : ''} ${isSwipingRight ? 'is-swiping-right' : ''}`}
       >
-        {/* Far-Left Desktop Agnostr Suite & Groups Rail (68px, always visible >= 868px) */}
         {!isMobileViewport && (
           <AppRail
             engine={engine}
@@ -3551,7 +3559,7 @@ export function App() {
                   </div>
                   <h2 className="ag-dm-empty-title">Direct Messages</h2>
                   <p className="ag-dm-empty-sub">
-                    Pick a person on the left or start a new encrypted direct message.
+                    Choose someone from People or start a new encrypted conversation.
                   </p>
                   <div className="ag-dm-empty-actions">
                     <button
@@ -3996,7 +4004,6 @@ export function App() {
         )}
       </div>
 
-      {/* Fixed five-destination mobile dock */}
       {isMobileViewport && (
         <MobileTabBar
           workspace={workspace}

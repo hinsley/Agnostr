@@ -1,19 +1,14 @@
-/* ==========================================================================
-   Agnostr Architectural Desktop Shell & Visual-Viewport Locked Mobile Layout
-   Desktop (>= 868px): 68px Suite Rail | 256px Sidebar | 1fr Stage | 244px UserList
-   Mobile  (<  868px): Fixed visualViewport Shell + 5-Slot Dock + Glass Suite Sheet
-   ========================================================================== */
-
 :root {
-  --rail-w: 68px;
+  --rail-w: clamp(192px, 16vw, 244px);
+  --sidebar-w: clamp(286px, 25vw, 396px);
   --ag-vvh: 100dvh;
   --ag-vvt: 0px;
-  --ag-mobile-tabbar-h: 56px;
+  --ag-mobile-tabbar-h: 64px;
 }
 
 @media (min-width: 868px) and (max-width: 1140px) {
   :root {
-    --rail-w: 64px;
+    --rail-w: 68px;
   }
 }
 
@@ -69,7 +64,7 @@ body,
 }
 
 /* --------------------------------------------------------------------------
-   Left Pane: Unified Conversation List (280px Desktop, Slide-Over Mobile Drawer)
+   Conversation list
    -------------------------------------------------------------------------- */
 .ag-conv-pane {
   width: var(--sidebar-w);

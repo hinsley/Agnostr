@@ -1,7 +1,6 @@
 import React from 'react'
 import {
   Globe,
-  Landmark,
   MessageCircle,
   Users,
 } from 'lucide-react'
@@ -60,7 +59,6 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
   onOpenSettings,
   onOpenNotificationOptions,
 }) => {
-  const isAgoraActive = !settingsActive && workspace === 'agora'
   const isBitchatActive = !settingsActive && workspace === 'chat' && activeTab === 'bitchat'
   const isDmsActive = !settingsActive && workspace === 'chat' && activeTab === 'dms'
   const isGroupsActive = !settingsActive && workspace === 'chat' && activeTab === 'servers'
@@ -147,31 +145,9 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         <span className="ag-mtab-label">Groups</span>
       </button>
 
-      {/* 4. Agora */}
-      <button
-        type="button"
-        data-mtab-id="agora"
-        className={`ag-mtab-btn ${isAgoraActive ? 'active' : ''}`}
-        onClick={onSelectAgora}
-        aria-current={isAgoraActive ? 'page' : undefined}
-        aria-label={agoraUnread > 0 ? `Agora (${agoraUnread} unread)` : 'Agora'}
-      >
-        <span className="ag-mtab-icon-wrap">
-          <Landmark size={19} strokeWidth={isAgoraActive ? 2.15 : 1.75} />
-          {agoraUnread > 0 && (
-            <span
-              className="ag-mtab-badge ping tabular"
-              aria-label={`${agoraUnread} unread Agora notifications`}
-            >
-              {formatBadgeCount(agoraUnread)}
-            </span>
-          )}
-        </span>
-        <span className="ag-mtab-label">Agora</span>
-      </button>
-
       <AppLauncher
         variant="mobile"
+        agoraUnread={agoraUnread}
         workspace={workspace}
         settingsActive={settingsActive}
         mailUnread={mailUnread}
@@ -179,7 +155,8 @@ export const MobileTabBar: React.FC<MobileTabBarProps> = ({
         aggregateUpdates={aggregateUpdates}
         includeAggregate={Boolean(onSelectAggregate)}
         onOpen={(app) => {
-          if (app === 'mail') onSelectMail()
+          if (app === 'agora') onSelectAgora()
+          else if (app === 'mail') onSelectMail()
           else if (app === 'wallet') onSelectWallet()
           else onSelectAggregate?.()
         }}

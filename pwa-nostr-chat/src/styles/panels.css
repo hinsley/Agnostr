@@ -359,14 +359,15 @@
 }
 
 .ag-btn-primary {
-  background-color: var(--accent);
-  color: var(--text-inverse);
-  border-color: var(--accent);
+  background-color: var(--accent-fill);
+  color: var(--on-accent-fill);
+  border-color: var(--border-default);
 }
 
 .ag-btn-primary:hover:not(:disabled) {
-  background-color: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background-color: color-mix(in srgb, var(--accent-fill) 94%, var(--on-accent-fill));
+  color: var(--on-accent-fill);
+  border-color: var(--border-default);
   box-shadow: var(--accent-glow);
 }
 
@@ -6766,7 +6767,7 @@
 .ag-cf-confirm-keep-btn {
   background-color: var(--accent);
   border: 1px solid var(--accent);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-cf-confirm-keep-btn:hover {
@@ -7680,7 +7681,7 @@
   padding: 0 0.72rem;
   border-radius: var(--radius-sm);
   background-color: var(--accent);
-  color: #ffffff;
+  color: var(--text-inverse);
   font-size: 12px;
   font-weight: 600;
   transition: filter var(--dur-fast) ease;
@@ -8445,3 +8446,51 @@
     padding: 0.52rem 0.72rem 0.7rem;
   }
 }
+
+.ag-accent-options, .ag-accent-custom, .ag-accent-custom label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ag-accent-options { gap: clamp(4px, calc(10vw - 28px), 8px); }
+
+.ag-accent-options button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+
+.ag-accent-options button span {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+}
+
+.ag-accent-options [aria-pressed=true], .ag-accent-options button:hover {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ag-accent-custom {
+  margin-top: 12px;
+  justify-content: space-between;
+  font-size: 14px;
+}
+
+.ag-accent-custom label {
+  cursor: pointer;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 4px 12px 4px 6px;
+}
+
+.ag-accent-custom .mono { color: var(--text-secondary); font-size: 12px; }
+.ag-accent-custom button { min-height: 44px; color: var(--accent); font-weight: 600; }
+.ag-accent-custom input { width: 34px; height: 34px; cursor: pointer; background: none; border: 0; padding: 0; }
+.ag-accent-custom input::-webkit-color-swatch { border: 1px solid var(--border-default); border-radius: 6px; }

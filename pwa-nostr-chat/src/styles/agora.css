@@ -25,15 +25,15 @@
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-columns: 236px minmax(0, 660px) minmax(260px, 316px);
+  grid-template-columns: minmax(0, 1fr) clamp(250px, 24vw, 350px);
   justify-content: center;
 }
 
 /* --------------------------------------------------------------------------
-   Left Agora Sidebar (Desktop >= 868px)
+   Mobile navigation drawer
    -------------------------------------------------------------------------- */
 .ag-agora-left {
-  display: flex;
+  display: none;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
@@ -139,12 +139,14 @@
 }
 
 .ag-agora-compose-cta {
-  width: 100%;
+  flex: none;
   height: 40px;
-  padding: 0 0.9rem;
-  border-radius: var(--radius-full);
-  background-color: var(--accent);
-  color: var(--text-inverse);
+  padding: 0 1rem;
+  margin-left: 6px;
+  border-radius: var(--radius-lg);
+  background-color: var(--accent-fill);
+  color: var(--on-accent-fill);
+  border: 1px solid var(--border-default);
   font-size: 13.5px;
   font-weight: 600;
   display: inline-flex;
@@ -158,7 +160,7 @@
 }
 
 .ag-agora-compose-cta:hover {
-  background-color: var(--accent-hover);
+  filter: brightness(1.08);
 }
 
 .ag-agora-compose-cta:active {
@@ -248,8 +250,8 @@
 
 .ag-agora-header {
   flex-shrink: 0;
-  min-height: 52px;
-  padding: 0.45rem 0.9rem;
+  min-height: 76px;
+  padding: 0.7rem 1.5rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -276,9 +278,9 @@
 }
 
 .ag-agora-header-title {
-  font-size: 15px;
+  font-size: clamp(22px, 2.15vw, 32px);
   font-weight: 700;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.04em;
   color: var(--text-primary);
   line-height: 1.25;
   display: flex;
@@ -359,16 +361,10 @@
   cursor: not-allowed;
 }
 
-.ag-agora-search-toggle-btn {
-  display: none;
-}
-
-.ag-agora-mobile-compose-btn,
 .ag-agora-mobile-menu-btn,
 .ag-agora-mobile-discover-btn,
 .ag-agora-drawer-scrim,
-.ag-agora-drawer-close,
-.ag-agora-drawer-head {
+.ag-agora-drawer-close {
   display: none;
 }
 
@@ -388,16 +384,42 @@
   pointer-events: none;
 }
 
-/* Collapsible Search & Discovery Drawer (Tablet / Mobile < 1180px) */
-.ag-agora-inline-search-drawer {
-  flex-shrink: 0;
-  padding: 0.65rem 0.9rem;
-  border-bottom: 1px solid var(--border-subtle);
-  background-color: var(--bg-surface);
+.ag-agora-header:has(+ .ag-agora-tabs) { border: none; }
+
+.ag-agora-tabs {
+  flex: none;
   display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
+  align-items: stretch;
+  gap: clamp(12px, 2.5vw, 38px);
+  min-height: 46px;
+  padding: 0 1.5rem;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+
+.ag-agora-tabs button {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-bottom: 3px solid transparent;
+  flex: none;
+}
+
+.ag-agora-tabs button:hover { color: var(--text-primary); }
+.ag-agora-tabs button[aria-current] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.ag-agora-tabs .ag-agora-filter-toggle {
+  margin-left: auto;
+  display: grid;
+  place-items: center;
+  width: 36px;
+}
+
+.ag-agora-filter-toggle:is([aria-expanded="true"], [data-filtered="true"]) { color: var(--accent); }
 
 /* Compact Agora Translation Status Bar */
 .ag-agora-translator-bar {
@@ -956,7 +978,7 @@
    -------------------------------------------------------------------------- */
 .ag-agora-card {
   position: relative;
-  padding: 0.82rem 0.95rem 0.68rem;
+  padding: 1.25rem 1.5rem 1rem;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -1059,7 +1081,7 @@
 }
 
 .ag-agora-author-name {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
@@ -1229,7 +1251,7 @@
 
 /* Note Body Typography & Safe Tokens */
 .ag-agora-body {
-  font-size: 14.5px;
+  font-size: 16px;
   line-height: 1.5;
   color: var(--text-primary);
   white-space: pre-wrap;
@@ -2358,11 +2380,18 @@
   min-width: 0;
   min-height: 0;
   height: 100%;
-  padding: 0.8rem 0.85rem 1rem;
-  gap: 0.85rem;
+  padding: 1.5rem clamp(14px, 1.6vw, 26px);
+  gap: 1rem;
+  background: var(--bg-surface);
   overflow-y: auto;
   overscroll-behavior-y: contain;
 }
+
+.ag-agora-right > * { flex-shrink: 0; }
+.ag-agora-drawer-head-title { font-size: 21px; font-weight: 700; letter-spacing: -.03em; }
+.ag-agora-drawer-head-title svg { display: none; }
+.ag-agora-right .ag-agora-nav-item { padding: 0.7rem 0.25rem; font-size: 15px; }
+.ag-agora-right .ag-agora-search-form { border-radius: 11px; min-height: 42px; }
 
 .ag-agora-search-form {
   position: relative;
@@ -2422,10 +2451,8 @@
 }
 
 .ag-agora-disc-card {
-  padding: 0.8rem 0.85rem;
-  border-radius: var(--radius-lg);
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  padding: 1.25rem 0.25rem 0.25rem;
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
@@ -2442,7 +2469,7 @@
 
 .ag-agora-disc-title {
   margin: 0;
-  font-size: 13px;
+  font-size: 16px;
   font-weight: 700;
   color: var(--text-primary);
   display: flex;
@@ -2971,24 +2998,6 @@
 }
 
 /* --------------------------------------------------------------------------
-   Medium Desktop / Tablet (868px - 1179px): 2-Column Layout
-   -------------------------------------------------------------------------- */
-@media (max-width: 1179px) {
-  .ag-agora-shell {
-    grid-template-columns: 216px minmax(0, 1fr);
-    max-width: 960px;
-  }
-
-  .ag-agora-right {
-    display: none;
-  }
-
-  .ag-agora-search-toggle-btn {
-    display: inline-flex;
-  }
-}
-
-/* --------------------------------------------------------------------------
    Mobile Layout (<= 867px): Single-Column Stream + Native Side-Swipe Nav Trays
    -------------------------------------------------------------------------- */
 @media (max-width: 867px) {
@@ -3116,19 +3125,17 @@
 
   .ag-agora-header {
     padding: 0.4rem 0.65rem;
-    min-height: 48px;
+    min-height: 62px;
   }
 
-  .ag-agora-header-prefix {
-    display: none;
-  }
-
-  .ag-agora-search-toggle-btn {
-    display: none;
-  }
+  .ag-agora-tabs { gap: clamp(10px, 4vw, 30px); padding: 0 12px; }
+  .ag-agora-tabs button { font-size: 14px; }
+  .ag-agora-header-title { font-size: 22px; }
+  .ag-agora-header .ag-agora-compose-cta { padding: 0 12px; height: 36px; }
+  .ag-agora-left .ag-agora-header-actions { gap: 16px; }
+  .ag-agora-left .ag-agora-header-actions button { width: 44px; height: 44px; }
 
   .ag-agora-mobile-menu-btn,
-  .ag-agora-mobile-compose-btn,
   .ag-agora-mobile-discover-btn {
     display: inline-flex;
   }
@@ -3206,7 +3213,7 @@
 
 /* ==========================================================================
    Agora 3-Wave Upgrade Styles (Waves 1, 2 & 3)
-   Skeletons, Infinite Scroll, Back-to-Top, Mobile FAB, Keyboard Focus,
+   Skeletons, Infinite Scroll, Back-to-Top, Keyboard Focus,
    Compact Density, Nested Reply Trees, Rich Code/Quotes, Clamping, Filters,
    Deluxe Composer, Polls, Articles, Curation Modal, Grouped Notifications,
    Real NIP-05 Verification, Hover Cards, ALT Badges, Quick-Zaps & Social Lists
@@ -3357,33 +3364,6 @@
   border-color: var(--accent);
   color: var(--accent);
   transform: translateY(-1px);
-}
-
-.ag-agora-mobile-fab {
-  display: none;
-  position: absolute;
-  right: 1rem;
-  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
-  z-index: 17;
-  width: 50px;
-  height: 50px;
-  border-radius: var(--radius-full);
-  background-color: var(--accent);
-  color: var(--text-inverse);
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-  transition:
-    transform var(--dur-fast) ease,
-    background-color var(--dur-fast) ease;
-}
-
-.ag-agora-mobile-fab:hover {
-  background-color: var(--accent-hover);
-}
-
-.ag-agora-mobile-fab:active {
-  transform: scale(0.95);
 }
 
 /* 5. Nested Threaded Reply Trees */
@@ -5142,15 +5122,12 @@
 }
 
 /* 19. Mobile Responsive (<= 867px & <= 640px — 390px zero horizontal overflow) */
-@media (max-width: 867px) {
-  .ag-agora-mobile-fab {
-    display: inline-flex;
-  }
-
-  .ag-agora-scroll-top-btn {
-    right: 1rem;
-    bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
-  }
+@media (max-width: 410px) {
+  .ag-agora-header .ag-agora-compose-cta { width: 38px; padding: 0; }
+  .ag-agora-compose-cta span { display: none; }
+  .ag-agora-tabs { gap: 10px; padding: 0 10px; justify-content: space-between; }
+  .ag-agora-tabs button { font-size: clamp(12px, 3.6vw, 14px); }
+  .ag-agora-tabs .ag-agora-filter-toggle { width: 30px; margin: 0; }
 }
 
 @media (max-width: 640px) {
@@ -5159,8 +5136,8 @@
   }
 
   .ag-agora-header .ag-agora-icon-btn {
-    width: 30px;
-    height: 30px;
+    width: 36px;
+    height: 40px;
   }
 
   .ag-agora-feed-filters {

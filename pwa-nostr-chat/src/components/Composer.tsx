@@ -1,14 +1,14 @@
 import { OutboxPanel } from './OutboxPanel'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp,
+  SendHorizontal,
   Camera,
   CornerUpLeft,
   File as FileIcon,
   FileUp,
   HardDrive,
   Image as ImageIcon,
-  ImagePlus,
+  Plus,
   Languages,
   Loader2,
   Lock,
@@ -1686,7 +1686,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 {preparingImage || seedingTorrent ? (
                   <Loader2 size={17} className="ag-spin" />
                 ) : (
-                  <ImagePlus size={18} />
+                  <Plus size={22} />
                 )}
               </button>
             </div>
@@ -1755,7 +1755,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 title="Send message"
                 aria-label="Send message"
               >
-                <ArrowUp size={17} strokeWidth={2.4} />
+                <SendHorizontal size={18} strokeWidth={2.2} />
               </button>
             </div>
           </form>

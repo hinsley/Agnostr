@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   Settings,
+  Signal,
   Trash2,
   X,
 } from 'lucide-react'
@@ -463,6 +464,13 @@ export const UserProfileDock: React.FC<UserProfileDockProps> = ({
             width={30}
             height={30}
             className="ag-rail-profile-img"
+          />
+          <span className="ag-rail-wide truncate">{engine.identity.nickname}</span>
+          <Signal
+            className="ag-rail-wide ag-rail-signal"
+            size={17}
+            style={{ color: engine.connectedRelayCount ? 'var(--accent)' : 'var(--text-muted)' }}
+            aria-label={`${engine.connectedRelayCount} relays connected`}
           />
           {engine.profiles.otherProfilesUnreadCount > 0 && (
             <span className="ag-rail-badge ping tabular">

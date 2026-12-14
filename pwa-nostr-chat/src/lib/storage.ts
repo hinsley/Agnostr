@@ -1,3 +1,4 @@
+import { parseAccent } from './appearance.ts'
 import { sanitizeDeviceStorage } from './deviceStorage.ts'
 import { sortChannelMessagesWithPending } from './sendQueue.ts'
 import { sanitizeSyncedPinnedState } from './syncedPins.ts'
@@ -154,8 +155,9 @@ function safeJsonParse<T>(raw: string | null, fallback: T): T {
 }
 
 export function loadSettings(): AppSettings {
-  const parsed = safeJsonParse<Partial<AppSettings>>(safeGet(KEYS.settings), {})
+  const parsed = safeJsonParse<Partial<AppSettings>>(safeGet(KEYS.settings), {}) ?? {}
   return {
+    accentColor: parseAccent(parsed.accentColor),
     theme:
       parsed.theme === 'phosphor' ||
       parsed.theme === 'amber' ||

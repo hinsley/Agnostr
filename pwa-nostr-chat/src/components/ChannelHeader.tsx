@@ -10,6 +10,9 @@ import {
   Hash,
   Info,
   Languages,
+  Lock,
+  Ellipsis,
+  Video,
   PanelLeft,
   Phone,
   Pin,
@@ -20,6 +23,7 @@ import {
   Users,
   Zap,
 } from 'lucide-react'
+import { useContextMenu, type ContextMenuItem } from './ContextMenu'
 import type { AgnostrEngine, PulseRoom } from '../types/protocol'
 import { makeGameScopeKey } from '../types/games'
 import type { ZapTarget } from '../types/wallet'
@@ -370,7 +374,9 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
     }
   }
 
-  const handleDmCallClick = () => {
+  const { openContextMenu } = useContextMenu()
+
+  const handleDmCallClick = (kind: 'audio' | 'video') => {
     if (!dmThread) return
     if (inThisDmCall) {
       onFocusActiveCall?.()
@@ -384,7 +390,7 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
       )
       return
     }
-    void engine.calls.startDmCall(dmThread.peerPubkey, 'audio', dmThread.peerNickname)
+    void engine.calls.startDmCall(dmThread.peerPubkey, kind, dmThread.peerNickname)
   }
 
   const handleServerCallClick = () => {
@@ -513,12 +519,9 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
                 </div>
                 <div className="ag-header-sub truncate">
                   {isDisconnected && <span className="ag-offline-dot" aria-hidden="true" />}
-                  <span>
-                    {isDisconnected
-                      ? 'Offline · Encrypted DM'
-                      : dmPeerTrusted
-                        ? 'Encrypted DM · Trusted'
-                        : 'Encrypted DM'}
+                  <Lock size={13} aria-hidden="true" />
+                  <span className="truncate">
+                    {isDisconnected ? 'Offline · Encrypted DM' : 'End-to-end encrypted'}
                   </span>
                 </div>
               </div>
@@ -856,94 +859,59 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = ({
           )}
           {isDm && dmThread ? (
             <>
-              {dmPeerCanZap && onOpenZap && (
+              <button
+                type="button"
+                className={`ag-circle-btn ${inThisDmCall ? 'active-ok' : ''}`}
+                onClick={() => handleDmCallClick('audio')}
+                title={inThisDmCall ? 'Focus active call' : 'Voice call'}
+                aria-label={inThisDmCall ? 'Focus active call' : 'Start call'}
+              >
+                <Phone size={20} />
+              </button>
+              {!inThisDmCall && (
                 <button
                   type="button"
-                  className="ag-circle-btn ag-zap-btn"
-                  onClick={() =>
-                    onOpenZap({
+                  className="ag-circle-btn"
+                  onClick={() => handleDmCallClick('video')}
+                  title="Video call"
+                  aria-label="Start video call"
+                >
+                  <Video size={22} />
+                </button>
+              )}
+              <button
+                type="button"
+                className={`ag-circle-btn ag-header-game-btn ${roomInfoOpen || translatorEnabled ? 'active' : ''}`}
+                aria-label="More chat options"
+                aria-haspopup="menu"
+                onClick={event => {
+                  const items: ContextMenuItem[] = [
+                    { id: 'info', label: 'Chat info', icon: <Info size={16} />, onSelect: onOpenRoomInfo },
+                    { id: 'search', label: 'Search messages', icon: <Search size={16} />, onSelect: onToggleSearch },
+                    { id: 'translate', label: translatorEnabled ? 'Exit translator mode' : 'Translate chat',
+                      icon: <Languages size={16} />, onSelect: handleToggleTranslator },
+                  ]
+                  if (onToggleUserList) items.push({
+                    id: 'users', label: userListOpen ? 'Hide user list' : 'Show user list',
+                    icon: <Users size={16} />, onSelect: onToggleUserList,
+                  })
+                  if (onOpenGameLauncher) items.push({
+                    id: 'games', label: dmGameTitle, icon: <Gamepad2 size={16} />, onSelect: onOpenGameLauncher,
+                  })
+                  if (dmPeerCanZap && onOpenZap) items.push({
+                    id: 'zap', label: `Zap ${dmThread.peerNickname}`, icon: <Zap size={16} />,
+                    onSelect: () => onOpenZap({
                       pubkey: dmThread.peerPubkey,
                       nickname: dmThread.peerNickname,
                       lud16: dmPeerLud16,
                       channelLabel: dmThread.peerDisplayHandle,
-                    })
-                  }
-                  title={
-                    dmPeerLud16
-                      ? `Zap ${dmThread.peerNickname} (${dmPeerLud16})`
-                      : `Zap ${dmThread.peerNickname} (Nutzap)`
-                  }
-                  aria-label={`Zap ${dmThread.peerNickname}`}
-                >
-                  <Zap size={17} />
-                </button>
-              )}
-
-              <button
-                type="button"
-                className={`ag-circle-btn ${inThisDmCall ? 'active-ok' : ''}`}
-                onClick={handleDmCallClick}
-                title={
-                  inThisDmCall
-                    ? 'Focus active call'
-                    : dmPeerTrusted
-                      ? `Call ${dmThread.peerDisplayHandle}`
-                      : `Trust ${dmThread.peerDisplayHandle} first to unlock calls`
-                }
-                aria-label={inThisDmCall ? 'Focus active call' : 'Start call'}
+                    }),
+                  })
+                  openContextMenu(event, { header: dmThread.peerDisplayHandle, items })
+                }}
               >
-                <Phone size={18} />
-              </button>
-
-              <button
-                type="button"
-                className={`ag-circle-btn ag-header-game-btn ${hasGameActivityHere ? 'active' : ''}`}
-                onClick={() => onOpenGameLauncher?.()}
-                title={dmGameTitle}
-                aria-label={dmGameTitle}
-              >
-                <Gamepad2 size={18} />
-                {hasGameActivityHere && (
-                  <span className="ag-back-unread-dot ag-header-game-dot" aria-hidden="true" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                className={`ag-circle-btn ${translatorEnabled ? 'active' : ''}`}
-                onClick={handleToggleTranslator}
-                title={
-                  translatorEnabled
-                    ? `Exit Translator Mode (${translatorLang})`
-                    : `Translate chat (${translatorLang})`
-                }
-                aria-label={translatorEnabled ? 'Exit Translator Mode' : 'Open Translator Mode'}
-                aria-pressed={translatorEnabled}
-              >
-                <Languages size={17} />
-              </button>
-
-              {onToggleUserList && (
-                <button
-                  type="button"
-                  className={`ag-circle-btn ${userListOpen ? 'active' : ''}`}
-                  onClick={onToggleUserList}
-                  title={userListOpen ? 'Hide user list' : 'Show user list'}
-                  aria-label={userListOpen ? 'Hide user list' : 'Show user list'}
-                  aria-pressed={userListOpen}
-                >
-                  <Users size={18} />
-                </button>
-              )}
-
-              <button
-                type="button"
-                className={`ag-circle-btn ${roomInfoOpen ? 'active' : ''}`}
-                onClick={onOpenRoomInfo}
-                title="Chat info (Cmd+I)"
-                aria-label="Chat info"
-              >
-                <Info size={18} />
+                <Ellipsis size={22} />
+                {hasGameActivityHere && <span className="ag-back-unread-dot ag-header-game-dot" aria-hidden="true" />}
               </button>
             </>
           ) : isServer && activeServer ? (

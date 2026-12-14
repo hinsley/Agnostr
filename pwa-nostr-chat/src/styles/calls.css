@@ -3708,7 +3708,7 @@ button.ag-call-audio-opt:hover:not(:disabled) {
 .ag-dm-call-round-btn.is-active-accent {
   background-color: var(--accent);
   border-color: rgba(255, 255, 255, 0.28);
-  color: #ffffff;
+  color: var(--text-inverse);
 }
 
 .ag-dm-call-round-btn.is-recording {

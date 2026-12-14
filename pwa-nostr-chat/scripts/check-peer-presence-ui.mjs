@@ -14,12 +14,14 @@ const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Cont
   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--window-size=1280,960',
   '--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore'})
 const sleep = ms => new Promise(resolve=>setTimeout(resolve,ms))
+const ownerKey = generateSecretKey()
 const data = {
-  secret: Buffer.from(generateSecretKey()).toString('hex'),
+  secret: Buffer.from(ownerKey).toString('hex'),
+  owner: getPublicKey(ownerKey),
   online: getPublicKey(generateSecretKey()), offline: getPublicKey(generateSecretKey()), outbound: getPublicKey(generateSecretKey()),
   note: 'Private fixture note: do not broadcast <b>HTML</b>',
 }
-const fixture = ({secret,online,offline,outbound,note}) => {
+const fixture = ({secret,owner,online,offline,outbound,note}) => {
   if (location.hostname!=='127.0.0.1') return
   window.relayEvents=[]
   window.WebSocket = class extends EventTarget {
@@ -36,6 +38,7 @@ const fixture = ({secret,online,offline,outbound,note}) => {
   if (sessionStorage.getItem('presence-fixture')) return
   sessionStorage.setItem('presence-fixture','1')
   const set=(key,val)=>localStorage.setItem('agnostr:v2:'+key,typeof val==='string'?val:JSON.stringify(val))
+  set('settings',{bitchatEnabled:true})
   set('device_seed',secret)
   set('active_geohash','9q')
   set('peer_notes',{[online]:note,[offline]:'Private note on away peer',[outbound]:'Private note on DM contact'})
@@ -46,7 +49,7 @@ const fixture = ({secret,online,offline,outbound,note}) => {
     content:'Synthetic room activity',tags:[],isOwn:false,isTeleported:false,isMeshBridge:false,powBits:0,reactions:[],mentions:[],deliveryStatus:'sent',
   })))
   set('dm_threads',[{peerPubkey:outbound,peerNickname:'Outbound fixture',peerDisplayHandle:'Outbound fixture',
-    messages:[{id:'local-fixture-message',peerPubkey:outbound,senderPubkey:'f'.repeat(64),content:'Outgoing-only fixture',
+    messages:[{id:'local-fixture-message',peerPubkey:outbound,senderPubkey:owner,content:'Outgoing-only fixture',
       createdAt:now,isOwn:true,protocol:'nip17',deliveryStatus:'sent'}],
     unreadCount:0,lastMessageAt:now,lastPreview:'Outgoing-only fixture',protocol:'nip17',peerNpub:'npubfixture'}])
 }

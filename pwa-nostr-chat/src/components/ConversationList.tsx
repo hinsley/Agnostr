@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Star,
+  SquarePen,
   StickyNote,
   User,
   UserPlus,
@@ -61,6 +62,7 @@ import {
 import { buildDmShareUrl, parseShareTarget, type ParsedShareTarget } from '../lib/shareLinks'
 import { formatHandle, pubkeyToColor } from '../utils/identicon'
 import { getGroupSpecifier, hasUploadedGroupPicture } from '../utils/groupIcon'
+import { AgnostrLogo } from './AgnostrLogo'
 import { AvatarImg } from './AvatarImg'
 import { getPeerLastActivity } from '../lib/peerActivity'
 import { PeerPresence } from './PeerPresence'
@@ -1423,11 +1425,14 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   return (
     <aside
       className={`ag-conv-pane ${collapsed ? 'collapsed' : ''} ${isMobileServersSplit ? 'is-mobile-servers' : ''}`}
+      data-list={activeTab}
       aria-label="Conversations"
     >
-      {/* Top 52px Contextual Header (Bitchat & People views; Groups renders its own aligned 52px header) */}
       {activeTab !== 'servers' && (
         <div className="ag-conv-header">
+          {isMobileViewport && activeTab === 'dms' && (
+            <span className="ag-people-brand"><AgnostrLogo size={26} /><span>Agnostr</span></span>
+          )}
           <span className="ag-conv-section-title">
             {engine.bitchatEnabled && activeTab === 'bitchat' ? 'Bitchat' : 'People'}
           </span>
@@ -1494,7 +1499,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               title="Search (⌘K)"
               aria-label="Search or jump"
             >
-              <Search size={16} />
+              {activeTab === 'dms' ? <SquarePen size={19} /> : <Search size={16} />}
             </button>
           </div>
         </div>
@@ -2399,18 +2404,27 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             })
             .sort((a, b) => b.entry.addedAt - a.entry.addedAt)
 
+          const shortcuts = isMobileViewport && !filterQuery ? [
+            ...sortedThreads
+              .filter(thread => engine.isExplicitlyTrusted(thread.peerPubkey) && !engine.isPeerBlocked(thread.peerPubkey))
+              .map(thread => ({ pubkey: thread.peerPubkey, name: thread.peerNickname })),
+            ...trustedFriends.filter(({ entry }) => !engine.isPeerBlocked(entry.pubkey))
+              .map(({ entry, nickname }) => ({ pubkey: entry.pubkey, name: nickname })),
+          ].slice(0, 12) : []
+
           const hasAnyPeople = engine.dmThreads.length > 0 || engine.trustedPubkeys.length > 0
           const hasVisiblePeople = sortedThreads.length > 0 || trustedFriends.length > 0
 
           return (
           <div className="ag-conv-section-stack">
             <form className="ag-dm-jump-form" onSubmit={handleQuickStartDm}>
+              <Search size={18} aria-hidden="true" />
               <input
                 type="text"
                 className="ag-jump-input"
                 value={dmDraft}
                 onChange={(e) => setDmDraft(e.target.value)}
-                placeholder="Search or paste link / npub…"
+                placeholder="Search or paste npub"
                 aria-label="Search people or paste a DM link or npub"
               />
               {dmDraft.trim() && (
@@ -2425,15 +2439,39 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 <div className="ag-conv-empty-icon dm">
                   <Users size={22} />
                 </div>
-                <h3>{hasAnyPeople ? 'No matching people' : 'No people yet'}</h3>
+                <h3>{hasAnyPeople ? 'No matching people' : 'Start a conversation'}</h3>
                 <p>
                   {hasAnyPeople
                     ? 'Try another name or paste an npub.'
-                    : 'Trust someone in a room or share your QR.'}
+                    : 'Paste a public key or share your QR code to connect.'}
                 </p>
+                {isMobileViewport && !hasAnyPeople && onShowQr && (
+                  <button className="ag-btn ag-btn-primary" type="button" onClick={handleOpenMyDmQr}>
+                    <QrCode size={17} /> Show my QR code
+                  </button>
+                )}
               </div>
             ) : (
               <>
+                {shortcuts.length > 0 && (
+                  <section className="ag-trusted-quick" aria-label="Trusted friends">
+                    <div className="ag-conv-group-label">Trusted friends</div>
+                    <div className="ag-trusted-faces" data-no-swipe="true">
+                      {shortcuts.map(({ pubkey, name }) => (
+                        <button
+                          type="button"
+                          key={pubkey}
+                          onClick={() => onOpenDm(pubkey, name)}
+                          aria-label={`Message ${formatHandle(name, pubkey).full}`}
+                          title={formatHandle(name, pubkey).full}
+                        >
+                          <AvatarImg pubkey={pubkey} pictureUrl={engine.getProfilePicture(pubkey)} width={56} height={56} />
+                          <span className="truncate">{name.trim().split(/\s+/)[0]}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
                 {sortedThreads.length > 0 && (
                   <section className="ag-conv-group" aria-label="Messages">
                     <div className="ag-conv-group-label">Messages</div>
@@ -2473,8 +2511,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                             </div>
                             <div className="ag-chat-row-body">
                               <div className="ag-chat-row-top">
-                                <span className="ag-chat-row-name truncate">
-                                  {thread.peerDisplayHandle}
+                                <span className="ag-chat-row-name truncate" title={thread.peerDisplayHandle}>
+                                  {thread.peerNickname}
+                                  {!thread.peerNickname.toLowerCase().endsWith(`#${thread.peerPubkey.slice(-4)}`) && (
+                                    <span className="ag-person-id mono">#{thread.peerPubkey.slice(-4)}</span>
+                                  )}
                                 </span>
                                 {thread.lastMessageAt > 0 && (
                                   <span className="ag-chat-row-time tabular">

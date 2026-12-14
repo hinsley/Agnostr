@@ -23,6 +23,7 @@ try {
   await call('Runtime.enable');await call('Page.enable');
   const mockRelay = () => {
     const requests = []
+    localStorage.setItem('agnostr:v2:settings', JSON.stringify({bitchatEnabled: true}))
     localStorage.setItem('agnostr:v2:pinned_channels', JSON.stringify(['pinned-quiet', 'pinned-active']
       .map(slug => ({ geohash: 'topic:'+slug, pinnedAt: 1 }))))
     window.WebSocket = class LocalRelay extends EventTarget {

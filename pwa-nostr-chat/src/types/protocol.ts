@@ -429,6 +429,7 @@ export interface LocationState {
 
 export interface AppSettings {
   theme: ThemeId
+  accentColor?: string
   soundEnabled: boolean
   powEnabled: boolean
   powTargetBits: number

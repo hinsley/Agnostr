@@ -40,7 +40,6 @@ interface TouchSession {
   mode: DragMode | null
   progress: number
   velocity: number
-  viewportWidth: number
   drawerWidth: number
 }
 
@@ -185,7 +184,6 @@ export function useMobileSwipeDrawers(
         mode: null,
         progress: 0,
         velocity: 0,
-        viewportWidth: vw,
         drawerWidth,
       }
     }
@@ -252,10 +250,10 @@ export function useMobileSwipeDrawers(
             }
           }
 
-          session.drawerWidth = Math.max(
-            240,
-            Math.min(session.viewportWidth * 0.86, session.activeDrawer === 'left' ? 336 : 320)
-          )
+          const pane = session.activeDrawer === 'left'
+            ? '.ag-conv-col, .ag-agora-left-drawer'
+            : '.ag-users-col, .ag-agora-right-drawer'
+          session.drawerWidth = container.querySelector<HTMLElement>(pane)?.offsetWidth || session.drawerWidth
           session.lock = 'horizontal'
           setDrag(session.activeDrawer)
           const active = document.activeElement

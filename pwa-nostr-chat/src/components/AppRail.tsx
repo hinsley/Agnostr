@@ -7,7 +7,7 @@ import {
   Bell,
   Download,
   Globe,
-  Landmark,
+  Users,
   Link2,
   LogOut,
   MessageCircle,
@@ -186,7 +186,7 @@ export const AppRail: React.FC<AppRailProps> = ({
     engine.servers.joinedServers[0]?.id ||
     null
 
-  const isAgoraActive = workspace === 'agora'
+  const isGroupsActive = workspace === 'chat' && listTab === 'servers'
   const isBitchatActive = workspace === 'chat' && listTab === 'bitchat'
   const isPeopleActive = workspace === 'chat' && listTab === 'dms'
 
@@ -341,7 +341,8 @@ export const AppRail: React.FC<AppRailProps> = ({
       {/* Static Brand Mark */}
       <div className="ag-rail-slot ag-rail-brand-slot" aria-hidden="true">
         <div className="ag-rail-brand">
-          <AgnostrLogo size={22} className="ag-rail-brand-mark" />
+          <AgnostrLogo size={28} className="ag-rail-brand-mark" />
+          <span className="ag-rail-wide">Agnostr</span>
         </div>
       </div>
 
@@ -421,38 +422,28 @@ export const AppRail: React.FC<AppRailProps> = ({
           </button>
         </div>
 
-        {/* 3. Agora */}
         <div className="ag-rail-slot" role="listitem">
           <button
             type="button"
-            data-rail-nav="agora"
-            className={`ag-rail-app-tile ag-rail-agora ${isAgoraActive ? 'active' : ''} ${agoraUnread > 0 ? 'has-unread' : ''}`}
+            data-rail-nav="groups"
+            className={`ag-rail-app-tile ${isGroupsActive ? 'active' : ''}`}
             onClick={() => {
               onPlaySound?.('click')
-              onSelectWorkspace('agora')
+              onSelectChatTab('servers')
             }}
-            onMouseEnter={(e) =>
-              showTooltip(e.currentTarget, 'Agora', agoraUnread > 0 ? `${agoraUnread} new` : undefined)
-            }
-            onMouseLeave={hideTooltip}
-            onFocus={(e) =>
-              showTooltip(e.currentTarget, 'Agora', agoraUnread > 0 ? `${agoraUnread} new` : undefined)
-            }
-            onBlur={hideTooltip}
-            aria-label={agoraUnread > 0 ? `Agora (${agoraUnread} unread)` : 'Agora'}
-            aria-current={isAgoraActive ? 'page' : undefined}
+            aria-current={isGroupsActive ? 'page' : undefined}
           >
             <span className="ag-rail-indicator" aria-hidden="true" />
-            <Landmark size={18} strokeWidth={isAgoraActive ? 2.15 : 1.8} />
-            <span className="ag-rail-app-label">Agora</span>
-            {agoraUnread > 0 && (
-              <span className="ag-rail-badge ping tabular">{formatBadgeCount(agoraUnread)}</span>
+            <Users size={19} />
+            <span className="ag-rail-app-label">Groups</span>
+            {engine.servers.totalServerUnread > 0 && (
+              <span className="ag-rail-badge unread tabular">{formatBadgeCount(engine.servers.totalServerUnread)}</span>
             )}
           </button>
         </div>
-
-        <div className="ag-rail-slot" role="listitem">
+        <div className="ag-rail-slot ag-rail-apps" role="listitem">
           <AppLauncher
+            agoraUnread={agoraUnread}
             variant="rail"
             workspace={workspace}
             settingsActive={settingsActive}
@@ -775,6 +766,7 @@ export const AppRail: React.FC<AppRailProps> = ({
                   </span>
                 )}
 
+                <span className="ag-rail-wide truncate">{server.name}</span>
                 {srvMentions > 0 && (
                   <span className="ag-rail-badge ping tabular">
                     {formatBadgeCount(srvMentions)}
@@ -808,6 +800,7 @@ export const AppRail: React.FC<AppRailProps> = ({
             aria-label="Create or join group"
           >
             <Plus size={17} strokeWidth={2} />
+            <span className="ag-rail-wide">Add group</span>
           </button>
         </div>
       </div>
@@ -848,6 +841,7 @@ export const AppRail: React.FC<AppRailProps> = ({
               aria-label="Quick Search"
             >
               <Search size={17} strokeWidth={1.8} />
+              <span className="ag-rail-wide">Search</span>
             </button>
           </div>
         )}
@@ -868,6 +862,7 @@ export const AppRail: React.FC<AppRailProps> = ({
             aria-pressed={settingsActive}
           >
             <Settings size={17} strokeWidth={settingsActive ? 2.1 : 1.8} />
+            <span className="ag-rail-wide">Settings</span>
           </button>
         </div>
 
@@ -887,6 +882,7 @@ export const AppRail: React.FC<AppRailProps> = ({
               aria-label="Install Agnostr App"
             >
               <Download size={17} strokeWidth={1.85} />
+              <span className="ag-rail-wide">Install</span>
             </button>
           </div>
         )}

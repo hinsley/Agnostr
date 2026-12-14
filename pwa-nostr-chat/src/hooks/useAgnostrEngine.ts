@@ -242,13 +242,6 @@ import { useTranslator } from './useTranslator.ts'
 import { useTypingIndicators } from './useTypingIndicators.ts'
 import { useZaps } from './useZaps.ts'
 
-const THEME_META_COLORS: Record<ThemeId, string> = {
-  phosphor: '#090c0a',
-  amber: '#0d0a07',
-  indigo: '#09090f',
-  daylight: '#f4f5f2',
-}
-
 function extractLatestVisiblePreview(
   items: readonly GeoMessage[],
   blocked: Set<string>,
@@ -757,15 +750,7 @@ export function useAgnostrEngine(): AgnostrEngine {
     })
   }, [identity.signMode, identityManager])
 
-  // Apply theme token & PWA meta theme-color
   useEffect(() => {
-    try {
-      document.documentElement.dataset.theme = settings.theme
-      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-      if (meta) meta.content = THEME_META_COLORS[settings.theme]
-    } catch {
-      // Ignore SSR/non-DOM
-    }
     saveSettings(settings)
   }, [settings])
 

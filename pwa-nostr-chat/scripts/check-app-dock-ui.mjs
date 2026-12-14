@@ -82,6 +82,8 @@ try {
       }
       close() { this.readyState = 3 }
     }
+    if (sessionStorage.getItem('dock-fixture')) return
+    sessionStorage.setItem('dock-fixture', '1')
     const os = navigator.platform.startsWith('Win') ? 'windows' : navigator.platform.startsWith('Linux') ? 'linux' : 'macos'
     localStorage.setItem('agnostr:v1:aggregate_hosts', JSON.stringify([{
       hostPubkey, os, name: 'Saved workstation', version: '0.2.9',
@@ -114,8 +116,7 @@ try {
   await wait(mobile => Boolean(document.querySelector(mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="apps"]')), mobile)
   await wait(() => document.querySelector('[data-selected-geohash]')?.dataset.selectedGeohash === '9q')
   const before = await run(inspect, mobile)
-  assert.deepEqual(before.map(b => b.label), mobile
-    ? ['Globe', 'People', 'Groups', 'Agora', 'Apps'] : ['Globe', 'People', 'Agora', 'Apps'])
+  assert.deepEqual(before.map(b => b.label), ['Globe', 'People', 'Groups', 'Apps'])
   if (!mobile) assert.ok(await run(() => !!document.querySelector('[aria-label="Joined groups"] .ag-rail-add')))
   assert.ok(before.every(b => b.width >= 44 && b.height >= 43 && b.x >= 0 && b.end <= (mobile ? 320 : 1280)), JSON.stringify(before))
   const trigger = mobile ? '[data-mtab-id="apps"]' : '[data-rail-nav="apps"]'
@@ -137,8 +138,17 @@ try {
     utility: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-utilities button'), e => e.textContent.trim()),
   }))
   assert.equal(opened.unchanged, true)
-  assert.deepEqual(opened.names, ['Agmail', 'Agwallet', 'Aggregate'])
+  assert.deepEqual(opened.names, ['Agmail', 'Agwallet', 'Agora', 'Aggregate'])
   assert.equal(opened.focused, 'Close Apps')
+  const alerts = selector => ({
+    dot: !!document.querySelector(selector + ' .ag-launcher-dot'),
+    counts: Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-badge'), badge =>
+      [badge.closest('button').querySelector('strong').textContent, badge.textContent]),
+    label: document.querySelector(selector).getAttribute('aria-label'),
+  })
+  assert.deepEqual(await run(alerts, trigger), {
+    dot: true, counts: [['Aggregate', '1']], label: 'Apps, Aggregate 1 host update ready',
+  })
   if (mobile) assert.deepEqual(opened.utility.slice(0, 2), ['Search', 'Settings'])
   else assert.deepEqual(opened.utility, [])
   assert.deepEqual(await run(inspect, mobile), before)
@@ -162,9 +172,22 @@ try {
     for (const width of [867, 868]) {
       await cdp('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: false })
       await wait(phone => Boolean(document.querySelector(phone ? '[data-mtab-id="apps"]' : '.ag-rail-add')), width === 867)
-      assert.equal((await run(inspect, width === 867)).some(b => b.label === 'Groups'), width === 867)
+      assert.deepEqual((await run(inspect, width === 867)).map(b => b.label), ['Globe', 'People', 'Groups', 'Apps'])
     }
   }
+  await opener()
+  await run(() => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option')).find(el => el.querySelector('strong')?.textContent === 'Agora').click())
+  await wait(() => location.hash === '#agora' && !!document.querySelector('.ag-agora-shell'))
+  assert.ok(await run(selector => document.querySelector(selector).getAttribute('aria-current') === 'page', trigger))
+  assert.ok(await run(() => {
+    const tabs = document.querySelector('.ag-agora-tabs')
+    return tabs.clientWidth >= tabs.scrollWidth && !!tabs.querySelector('[aria-current="page"]')
+  }))
+  await run(() => Array.from(document.querySelectorAll('.ag-agora-tabs button'))
+    .find(button => button.textContent === 'Global').click())
+  await wait(() => document.querySelector('.ag-agora-tabs [aria-current="page"]')?.textContent === 'Global')
+  await run(() => document.querySelector('.ag-agora-filter-toggle').click())
+  await wait(() => !!document.querySelector('.ag-agora-feed-filters'))
   await opener()
   await run(() => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-option'))
     .find(el => el.textContent.includes('Aggregate')).click())
@@ -260,7 +283,44 @@ try {
     assert.deepEqual(await run(() => window.hostOps), ['locality'])
     assert.deepEqual(await run(() => JSON.parse(localStorage.getItem('agnostr:v1:aggregate_local_hosts'))), [host.pubkey])
   }
-  console.log(`PASS ${mobile ? '320px phone' : 'desktop'}: stable order and positions, focus, preserved view, and workspace navigation`)
+  const openAppearance = async () => {
+    if (mobile) {
+      await opener()
+      await run(() => Array.from(document.querySelectorAll('.ag-launcher-sheet[open] .ag-launcher-utilities button'))
+        .find(button => button.textContent.trim() === 'Settings').click())
+    } else {
+      await run(() => document.querySelector('.ag-rail-util[aria-label="Settings"]').click())
+    }
+    await wait(() => !!document.querySelector('.ag-set-nav-label'))
+    await run(() => Array.from(document.querySelectorAll('.ag-set-nav-label'))
+      .find(label => label.textContent === 'Appearance').closest('button').click())
+    await wait(() => !!document.querySelector('.ag-accent-options'))
+  }
+  const fill = () => document.documentElement.style.getPropertyValue('--accent-fill')
+  assert.equal(await run(fill), '#64A5FF')
+  await openAppearance()
+  await run(() => document.querySelector('.ag-accent-options [aria-label="Lime"]').click())
+  await wait(() => document.querySelector('.ag-accent-custom input').value === '#d0fa68')
+  assert.equal(await run(fill), '#D0FA68')
+  await run(() => {
+    const input = document.querySelector('.ag-accent-custom input')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '#126abc')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await wait(() => JSON.parse(localStorage.getItem('agnostr:v2:settings')).accentColor === '#126ABC')
+  // Reload without outdated hosts to check that the Alerts shortcut alone never creates a dot.
+  await run(() => localStorage.setItem('agnostr:v1:aggregate_hosts', '[]'))
+  await cdp('Page.reload')
+  await wait(selector => !!document.querySelector(selector) && !document.querySelector('.ag-accent-options'), trigger)
+  assert.equal(await run(fill), '#126ABC')
+  await opener()
+  assert.deepEqual(await run(alerts, trigger), { dot: false, counts: [], label: 'Apps' })
+  await run(() => document.querySelector('.ag-launcher-sheet[open] .ag-launcher-close').click())
+  await openAppearance()
+  await run(() => document.querySelector('.ag-accent-custom button').click())
+  await wait(() => document.documentElement.style.getPropertyValue('--accent-fill') === '#64A5FF')
+  assert.equal(await run(() => JSON.parse(localStorage.getItem('agnostr:v2:settings')).accentColor), undefined)
+  console.log(`PASS ${mobile ? '320px phone' : 'desktop'}: dock layout, app alerts, workspace navigation, accent persistence and reset`)
 } finally {
   ws?.close()
   if (chrome.exitCode === null) {

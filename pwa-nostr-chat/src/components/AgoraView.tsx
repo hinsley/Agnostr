@@ -86,6 +86,7 @@ import {
 import {
   buildThreadedReplyTree,
   groupAgoraNotifications,
+  loadAgoraDraft,
   parseRichContentBlocks,
 } from '../lib/agoraExtras.ts'
 import { encodeNpubSafe } from '../lib/identity.ts'
@@ -136,19 +137,19 @@ type ComposerModalState =
 const FEED_NAV_ITEMS: ReadonlyArray<{
   id: AgoraFeedTab
   label: string
-  mobileLabel: string
+  primary?: boolean
   icon: typeof Users
   beta?: boolean
 }> = [
-  { id: 'following', label: 'Following', mobileLabel: 'Following', icon: Users },
-  { id: 'global', label: 'Global', mobileLabel: 'Global', icon: Globe },
-  { id: 'trending', label: 'Trending', mobileLabel: 'Trending', icon: Flame },
+  { id: 'following', label: 'Following', primary: true, icon: Users },
+  { id: 'global', label: 'Global', primary: true, icon: Globe },
+  { id: 'trending', label: 'Trending', primary: true, icon: Flame },
   ...(AGORA_FOLLOW_GRAPH_ENABLED
-    ? [{ id: 'discover' as const, label: 'Explore', mobileLabel: 'Explore', icon: Compass, beta: true }]
+    ? [{ id: 'discover' as const, label: 'Explore', primary: true, icon: Compass, beta: true }]
     : []),
-  { id: 'articles', label: 'Articles', mobileLabel: 'Articles', icon: BookOpen },
-  { id: 'bookmarks', label: 'Bookmarks', mobileLabel: 'Saved', icon: Bookmark },
-  { id: 'notifications', label: 'Notifications', mobileLabel: 'Alerts', icon: Bell },
+  { id: 'articles', label: 'Articles', icon: BookOpen },
+  { id: 'bookmarks', label: 'Bookmarks', icon: Bookmark },
+  { id: 'notifications', label: 'Notifications', icon: Bell },
 ]
 
 const FEED_FILTER_OPTIONS: ReadonlyArray<{ id: AgoraFeedFilter; label: string }> = [
@@ -3369,7 +3370,9 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
   const [showScrollTop, setShowScrollTop] = useState(false)
   const [kbdFocusedIndex, setKbdFocusedIndex] = useState(-1)
   const [hoverCard, setHoverCard] = useState<{ pubkey: string; rect: DOMRect } | null>(null)
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  // Keep an unfinished inline post accessible until the author submits it. New posts use the modal.
+  const [hasInlineDraft, setHasInlineDraft] = useState(() => Boolean(loadAgoraDraft('feed:new')))
   const [hiddenTrendsOpen, setHiddenTrendsOpen] = useState(false)
   const [leftDrawerOpen, setLeftDrawerOpen] = useState(false)
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false)
@@ -3551,8 +3554,10 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
     agora.activeTab === 'discover'
   const inStandardFeed =
     !inThread && !inProfile && !inSearch && !inNotifications && !inArticles && !inDiscover
+  const canFilter = inStandardFeed && (agora.activeTab === 'following' || agora.activeTab === 'global')
+  const showFilters = canFilter && filtersOpen
   const showInlineComposer =
-    inStandardFeed &&
+    hasInlineDraft && inStandardFeed &&
     (agora.activeTab === 'following' ||
       agora.activeTab === 'global' ||
       agora.activeTab === 'trending')
@@ -3656,7 +3661,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       if (agora.thread) agora.closeThread()
       if (agora.profileView) agora.closeProfile()
       setSearchDraft(`#${tag}`)
-      setMobileSearchOpen(false)
       agora.selectHashtag(tag)
     },
     [agora, dismissHoverCard, onPlaySound, saveCurrentScroll]
@@ -3678,9 +3682,8 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       if (agora.thread) agora.closeThread()
       if (agora.profileView) agora.closeProfile()
       void agora.runSearch(q)
-      if (isMobileViewport) setMobileSearchOpen(false)
     },
-    [agora, dismissHoverCard, isMobileViewport, onPlaySound, saveCurrentScroll, searchDraft]
+    [agora, dismissHoverCard, onPlaySound, saveCurrentScroll, searchDraft]
   )
 
   const handleClearSearch = useCallback(() => {
@@ -3986,28 +3989,11 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
         ? `Pull to load ${agora.pendingNewCount} new`
         : 'Pull to refresh'
 
-  const activeTabTitle = useMemo(() => {
-    if (agora.activeListId) {
-      const list = agora.customLists.find((l) => l.id === agora.activeListId)
-      if (list) return list.title
-    }
-    switch (agora.activeTab) {
-      case 'following':
-        return 'Following'
-      case 'global':
-        return 'Global'
-      case 'trending':
-        return 'Trending'
-      case 'discover':
-        return 'Follow Graph'
-      case 'articles':
-        return 'Articles'
-      case 'bookmarks':
-        return 'Bookmarks'
-      case 'notifications':
-        return 'Notifications'
-    }
-  }, [agora.activeListId, agora.activeTab, agora.customLists])
+  const activeListTitle = agora.activeListId
+    ? agora.customLists.find(list => list.id === agora.activeListId)?.title
+    : undefined
+  const activeShortcut = FEED_NAV_ITEMS.find(item => !item.primary && item.id === agora.activeTab)
+  const activeTabTitle = activeListTitle ?? activeShortcut?.label ?? 'Agora'
 
   const displayedFeedItems: AgoraFeedItem[] = useMemo(() => {
     let items = agora.feedItems
@@ -4345,12 +4331,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       const key = e.key
       if (key === '/') {
         e.preventDefault()
-        if (searchInputRef.current) {
-          searchInputRef.current.focus()
-        } else {
-          setMobileSearchOpen(true)
-          window.setTimeout(() => searchInputRef.current?.focus(), 40)
-        }
+        searchInputRef.current?.focus()
         return
       }
 
@@ -4782,6 +4763,130 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
       })()
     : null
 
+  const secondaryNav = (
+    <nav className="ag-agora-nav" aria-label="Agora shortcuts">
+      {FEED_NAV_ITEMS.filter(item => !item.primary).map((item) => {
+        const Icon = item.icon
+        const isActive =
+          !inThread && !inProfile && !inSearch && agora.activeTab === item.id
+        return (
+          <button
+            key={item.id}
+            type="button"
+            className={`ag-agora-nav-item${isActive ? ' active' : ''}`}
+            aria-current={isActive ? 'page' : undefined}
+            onClick={() => handleSelectTab(item.id)}
+          >
+            <Icon size={17} />
+            <span className="truncate">{item.label}</span>
+            {item.id === 'notifications' && agora.unreadNotificationCount > 0 && (
+              <span className="ag-agora-nav-badge tabular">
+                {agora.unreadNotificationCount > 99 ? '99+' : agora.unreadNotificationCount}
+              </span>
+            )}
+          </button>
+        )
+      })}
+
+      <button
+        type="button"
+        className={`ag-agora-nav-item${isMyProfileOpen ? ' active' : ''}`}
+        aria-current={isMyProfileOpen ? 'page' : undefined}
+        onClick={() => handleOpenProfile(agora.myPubkey)}
+      >
+        <User size={17} />
+        <span className="truncate">My Profile</span>
+      </button>
+    </nav>
+  )
+
+  const identityCard = (
+    <div className="ag-agora-identity-card">
+      <button
+        type="button"
+        className="ag-agora-identity-main"
+        onClick={() => handleOpenProfile(agora.myPubkey)}
+        title="Open my Nostr profile"
+      >
+        <AgoraAvatar
+          engine={engine}
+          pubkey={agora.myPubkey}
+          picture={agora.myProfile?.picture}
+          size="sm"
+          alt={myDisplayName}
+        />
+        <div className="ag-agora-identity-text">
+          <span className="ag-agora-identity-name truncate">{myDisplayName}</span>
+          <span className="ag-agora-identity-npub mono truncate">
+            {shortPubkey(myNpub, 8, 4)}
+          </span>
+        </div>
+      </button>
+      <button
+        type="button"
+        className="ag-agora-identity-edit"
+        onClick={() => {
+          onPlaySound?.('click')
+          closeDrawers()
+          setEditProfileOpen(true)
+        }}
+        title="Edit Profile"
+        aria-label="Edit Nostr profile"
+      >
+        <PenLine size={14} />
+      </button>
+    </div>
+  )
+
+  const displayOptions = (
+    <>
+      <button
+        type="button"
+        className={`ag-agora-icon-btn ag-agora-translate-toggle-btn${translatorEnabled ? ' active' : ''}`}
+        onClick={() => {
+          onPlaySound?.('click')
+          updateTranslatorSettings({ enabled: !translatorEnabled })
+        }}
+        aria-pressed={translatorEnabled}
+        aria-label={
+          translatorEnabled
+            ? `Exit Translator Mode (${myLanguage})`
+            : `Translate posts (${myLanguage})`
+        }
+        title={
+          translatorEnabled
+            ? `Exit Translator Mode (${myLanguage})`
+            : `Translate posts (${myLanguage})`
+        }
+      >
+        <Languages size={16} />
+      </button>
+      <button
+        type="button"
+        className={`ag-agora-icon-btn ag-agora-density-btn${
+          agora.density === 'compact' ? ' active' : ''
+        }`}
+        onClick={() => {
+          onPlaySound?.('click')
+          agora.setDensity(agora.density === 'compact' ? 'comfortable' : 'compact')
+        }}
+        aria-pressed={agora.density === 'compact'}
+        aria-label={
+          agora.density === 'compact'
+            ? 'Switch to comfortable density'
+            : 'Switch to compact density'
+        }
+        title={
+          agora.density === 'compact'
+            ? 'Density: Compact (click for Comfortable)'
+            : 'Density: Comfortable (click for Compact)'
+        }
+      >
+        {agora.density === 'compact' ? <LayoutList size={15} /> : <Rows3 size={15} />}
+      </button>
+    </>
+  )
+
   const isSwipingAnyDrawer = isSwipingLeftDrawer || isSwipingRightDrawer
 
   return (
@@ -4803,12 +4908,12 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
           aria-hidden="true"
         />
 
-        {/* ================= LEFT AGORA NAV (Desktop >= 868px | Slide-Over Tray <= 867px) ================= */}
         <aside
           className={`ag-agora-left ag-agora-left-drawer${leftDrawerOpen ? ' open' : ''}${
             isSwipingLeftDrawer ? ' is-swiping' : ''
           }`}
           aria-label="Agora navigation"
+          inert={!leftDrawerOpen}
         >
           <div className="ag-agora-brand">
             <span className="ag-agora-brand-icon" aria-hidden="true">
@@ -4828,103 +4933,13 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
             </button>
           </div>
 
-          <nav className="ag-agora-nav" aria-label="Agora feeds">
-            {FEED_NAV_ITEMS.map((item) => {
-              const Icon = item.icon
-              const isActive =
-                !inThread && !inProfile && !inSearch && agora.activeTab === item.id
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`ag-agora-nav-item${isActive ? ' active' : ''}`}
-                  aria-current={isActive ? 'page' : undefined}
-                  onClick={() => handleSelectTab(item.id)}
-                >
-                  <Icon size={17} />
-                  <span className="truncate">{item.label}</span>
-                  {item.beta && (
-                    <span
-                      className="ag-agora-nav-badge"
-                      style={{
-                        backgroundColor: 'var(--accent-soft)',
-                        color: 'var(--accent)',
-                        fontSize: '9.5px',
-                        letterSpacing: '0.02em',
-                        textTransform: 'uppercase',
-                      }}
-                    >
-                      Beta
-                    </span>
-                  )}
-                  {item.id === 'notifications' && agora.unreadNotificationCount > 0 && (
-                    <span className="ag-agora-nav-badge tabular">
-                      {agora.unreadNotificationCount > 99 ? '99+' : agora.unreadNotificationCount}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
-
-            <button
-              type="button"
-              className={`ag-agora-nav-item${isMyProfileOpen ? ' active' : ''}`}
-              aria-current={isMyProfileOpen ? 'page' : undefined}
-              onClick={() => handleOpenProfile(agora.myPubkey)}
-            >
-              <User size={17} />
-              <span className="truncate">My Profile</span>
-            </button>
-          </nav>
-
-          <button
-            type="button"
-            className="ag-agora-compose-cta"
-            onClick={() => {
-              onPlaySound?.('click')
-              closeDrawers()
-              setManualComposerModal({ kind: 'post' })
-            }}
-          >
-            <PenLine size={15} />
-            <span>New Post</span>
-          </button>
-
-          <div className="ag-agora-identity-card">
-            <button
-              type="button"
-              className="ag-agora-identity-main"
-              onClick={() => handleOpenProfile(agora.myPubkey)}
-              title="Open my Nostr profile"
-            >
-              <AgoraAvatar
-                engine={engine}
-                pubkey={agora.myPubkey}
-                picture={agora.myProfile?.picture}
-                size="sm"
-                alt={myDisplayName}
-              />
-              <div className="ag-agora-identity-text">
-                <span className="ag-agora-identity-name truncate">{myDisplayName}</span>
-                <span className="ag-agora-identity-npub mono truncate">
-                  {shortPubkey(myNpub, 8, 4)}
-                </span>
-              </div>
-            </button>
-            <button
-              type="button"
-              className="ag-agora-identity-edit"
-              onClick={() => {
-                onPlaySound?.('click')
-                closeDrawers()
-                setEditProfileOpen(true)
-              }}
-              title="Edit Profile"
-              aria-label="Edit Nostr profile"
-            >
-              <PenLine size={14} />
-            </button>
-          </div>
+          {isMobileViewport && (
+            <>
+              {secondaryNav}
+              <div className="ag-agora-header-actions">{displayOptions}</div>
+              {identityCard}
+            </>
+          )}
         </aside>
 
         {/* ================= CENTER MAIN STREAM ================= */}
@@ -5028,7 +5043,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                   ) : (
                     <div className="ag-agora-header-titles">
                       <span className="ag-agora-header-title truncate">
-                        <span className="ag-agora-header-prefix">Agora · </span>
                         {activeTabTitle}
                       </span>
                     </div>
@@ -5067,55 +5081,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                 </button>
               )}
 
-              <button
-                type="button"
-                className={`ag-agora-icon-btn ag-agora-translate-toggle-btn${translatorEnabled ? ' active' : ''}`}
-                onClick={() => {
-                  onPlaySound?.('click')
-                  updateTranslatorSettings({ enabled: !translatorEnabled })
-                }}
-                aria-pressed={translatorEnabled}
-                aria-label={
-                  translatorEnabled
-                    ? `Exit Translator Mode (${myLanguage})`
-                    : `Translate posts (${myLanguage})`
-                }
-                title={
-                  translatorEnabled
-                    ? `Exit Translator Mode (${myLanguage})`
-                    : `Translate posts (${myLanguage})`
-                }
-              >
-                <Languages size={16} />
-              </button>
-
-              <button
-                type="button"
-                className={`ag-agora-icon-btn ag-agora-search-toggle-btn${mobileSearchOpen ? ' active' : ''}`}
-                onClick={() => {
-                  setMobileSearchOpen((v) => !v)
-                  window.setTimeout(() => searchInputRef.current?.focus(), 40)
-                }}
-                aria-expanded={mobileSearchOpen}
-                aria-label="Search Agora"
-                title="Search Agora"
-              >
-                <Search size={16} />
-              </button>
-
-              <button
-                type="button"
-                className="ag-agora-icon-btn ag-agora-mobile-compose-btn"
-                onClick={() => {
-                  onPlaySound?.('click')
-                  closeDrawers()
-                  setManualComposerModal({ kind: 'post' })
-                }}
-                aria-label="New Post"
-                title="New Post"
-              >
-                <PenSquare size={17} />
-              </button>
+              {!isMobileViewport && displayOptions}
 
               <button
                 type="button"
@@ -5135,30 +5101,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
 
               <button
                 type="button"
-                className={`ag-agora-icon-btn ag-agora-density-btn${
-                  agora.density === 'compact' ? ' active' : ''
-                }`}
-                onClick={() => {
-                  onPlaySound?.('click')
-                  agora.setDensity(agora.density === 'compact' ? 'comfortable' : 'compact')
-                }}
-                aria-pressed={agora.density === 'compact'}
-                aria-label={
-                  agora.density === 'compact'
-                    ? 'Switch to comfortable density'
-                    : 'Switch to compact density'
-                }
-                title={
-                  agora.density === 'compact'
-                    ? 'Density: Compact (click for Comfortable)'
-                    : 'Density: Comfortable (click for Compact)'
-                }
-              >
-                {agora.density === 'compact' ? <LayoutList size={15} /> : <Rows3 size={15} />}
-              </button>
-
-              <button
-                type="button"
                 className="ag-agora-icon-btn"
                 disabled={agora.loadingFeed}
                 onClick={() => {
@@ -5170,8 +5112,50 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
               >
                 <RefreshCw size={15} className={agora.loadingFeed ? 'ag-agora-spin' : undefined} />
               </button>
+              <button
+                type="button"
+                className="ag-agora-compose-cta"
+                onClick={() => {
+                  onPlaySound?.('click')
+                  closeDrawers()
+                  setManualComposerModal({ kind: 'post' })
+                }}
+                aria-label="New Post"
+                title="New Post"
+              >
+                <PenSquare size={17} />
+                <span>New post</span>
+              </button>
             </div>
           </header>
+
+          {!inThread && !inProfile && !inSearch && (
+            <nav className="ag-agora-tabs" aria-label="Agora feeds">
+              {FEED_NAV_ITEMS.filter(item => item.primary).map(item => (
+                <button
+                  type="button"
+                  key={item.id}
+                  aria-current={agora.activeTab === item.id ? 'page' : undefined}
+                  onClick={() => handleSelectTab(item.id)}
+                  title={item.beta ? item.label + ' (Beta)' : item.label}
+                >
+                  {item.label}
+                </button>
+              ))}
+              {canFilter && (
+                <button
+                  type="button"
+                  className="ag-agora-filter-toggle"
+                  data-filtered={Boolean(agora.activeListId) || agora.feedFilter !== 'all'}
+                  aria-label="Feed filters and lists"
+                  aria-expanded={showFilters}
+                  onClick={() => setFiltersOpen(!filtersOpen)}
+                >
+                  <SlidersHorizontal size={17} />
+                </button>
+              )}
+            </nav>
+          )}
 
           {/* Compact Agora Translation Status Bar (visible when Translator Mode is active) */}
           {translatorEnabled && (
@@ -5300,48 +5284,6 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                       width: `${Math.max(4, Math.min(100, Math.round(translator.downloadProgress)))}%`,
                     }}
                   />
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Collapsible Mobile / Tablet Search & Trending Drawer */}
-          {mobileSearchOpen && (
-            <div className="ag-agora-inline-search-drawer">
-              {searchFormEl}
-              {agora.trendingHashtags.length > 0 && (
-                <div className="ag-agora-tag-cloud">
-                  {agora.trendingHashtags.slice(0, 8).map((item) => (
-                    <span
-                      key={item.tag}
-                      className={`ag-agora-trend-item-wrap${
-                        agora.activeHashtag === item.tag ? ' active' : ''
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        className={`ag-agora-tag-chip${
-                          agora.activeHashtag === item.tag ? ' active' : ''
-                        }`}
-                        onClick={() => handleSelectHashtag(item.tag)}
-                      >
-                        <span>#{item.tag}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="ag-agora-trend-hide-btn"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onPlaySound?.('click')
-                          agora.hideTrendingTopic(item.tag)
-                        }}
-                        aria-label={`Hide #${item.tag} from trending`}
-                        title="Hide from trending"
-                      >
-                        <X size={11} aria-hidden="true" />
-                      </button>
-                    </span>
-                  ))}
                 </div>
               )}
             </div>
@@ -5894,13 +5836,14 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
                   <AgoraComposer
                     engine={engine}
                     draftKey="feed:new"
+                    onSubmitted={() => setHasInlineDraft(false)}
                     placeholder="What's happening on Nostr?"
                     submitLabel="Post"
                     onPlaySound={onPlaySound}
                   />
                 )}
 
-                {(agora.activeTab === 'following' || agora.activeTab === 'global') && (
+                {showFilters && (
                   <div className="ag-agora-feed-filters" role="region" aria-label="Feed filters and lists">
                     <div className="ag-agora-filter-pills">
                       {FEED_FILTER_OPTIONS.map((opt) => (
@@ -6112,30 +6055,14 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
               <span>Top</span>
             </button>
           )}
-
-          {/* Thumb-Friendly Mobile Floating Compose FAB */}
-          {!anySubModalOpen && !leftDrawerOpen && !rightDrawerOpen && (
-            <button
-              type="button"
-              className="ag-agora-mobile-fab"
-              onClick={() => {
-                onPlaySound?.('click')
-                setManualComposerModal({ kind: 'post' })
-              }}
-              aria-label="Compose new post"
-              title="New Post"
-            >
-              <PenSquare size={19} aria-hidden="true" />
-            </button>
-          )}
         </section>
 
-        {/* ================= RIGHT DISCOVERY RAIL (Desktop >= 1180px | Slide-Over Tray <= 867px) ================= */}
         <aside
           className={`ag-agora-right ag-agora-right-drawer${rightDrawerOpen ? ' open' : ''}${
             isSwipingRightDrawer ? ' is-swiping' : ''
           }`}
           aria-label="Discover on Agora"
+          inert={isMobileViewport && !rightDrawerOpen}
         >
           <div className="ag-agora-drawer-head">
             <div className="ag-agora-drawer-head-title">
@@ -6152,6 +6079,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
             </button>
           </div>
           {searchFormEl}
+          {!isMobileViewport && secondaryNav}
 
           <section className="ag-agora-disc-card" aria-label="Trending topics">
             <div className="ag-agora-disc-head">
@@ -6279,6 +6207,7 @@ export const AgoraView: React.FC<AgoraViewProps> = ({
               </p>
             )}
           </section>
+          {!isMobileViewport && identityCard}
         </aside>
       </div>
 

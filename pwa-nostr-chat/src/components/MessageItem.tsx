@@ -1825,6 +1825,16 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
       interceptMessageLinkClick(e)
     }
 
+    const gatewayIndicator = message.viaMeshGateway && (
+      <span
+        className="ag-mesh-inline-icon"
+        title={message.isOwn ? 'Queued over Bluetooth. Relay delivery is unconfirmed.' : 'Received through a Bluetooth gateway'}
+        aria-label={message.isOwn ? 'Queued via Bluetooth gateway' : 'Received via Bluetooth gateway'}
+      >
+        <Waves size={12} />
+      </span>
+    )
+
     return (
       <article
         id={isOriginalColumn ? `msg-${message.id}-orig` : `msg-${message.id}`}
@@ -1833,7 +1843,6 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
         onClick={handleRowClick}
         onContextMenu={handleContextMenu}
       >
-        {/* Left Fixed 36px Gutter: 34px Rounded-Square Avatar OR Subtle Hover Timestamp */}
         <div className="ag-msg-gutter">
           {!grouped ? (
             <button
@@ -1868,10 +1877,9 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
           )}
         </div>
 
-        {/* Full-Width Right Content Column */}
         <div className="ag-msg-content">
           {/* Group Header Line (First Message of Consecutive Group) */}
-          {!grouped && (
+          {!grouped && !isDmMode && (
             <div className="ag-msg-head">
               <button
                 type="button"
@@ -1897,11 +1905,8 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                 </span>
               )}
 
-              {message.viaMeshGateway && (
-                <span className="ag-mesh-inline-icon" title={message.isOwn ? 'Queued over Bluetooth; relay delivery is not confirmed' : 'Received through a Bluetooth gateway'}
-                  aria-label={message.isOwn ? 'Queued via Bluetooth gateway' : 'Received via Bluetooth gateway'}><Waves size={12} /></span>
-              )}
-              {!isDmMode && showBridgeBadges && message.isMeshBridge && (
+              {gatewayIndicator}
+              {showBridgeBadges && message.isMeshBridge && (
                 <span
                   className="ag-mesh-inline-icon"
                   title={
@@ -1983,6 +1988,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
               translationStatus === 'pending' ||
               translationStatus === 'error') && (
               <div
+                className="ag-msg-body"
                 ref={messageBodyRef}
                 onClickCapture={interceptMessageLinkClick}
                 onAuxClickCapture={interceptMessageLinkAuxClick}
@@ -2029,7 +2035,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
                   )
                 ) : null}
 
-                {grouped && editedAt && (
+                {grouped && !isDmMode && editedAt && (
                   <span
                     className="ag-msg-edited ag-msg-edited-grouped"
                     title={`Edited ${formatFullTimestamp(editedAt)}`}
@@ -2207,8 +2213,23 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(
             </div>
           )}
 
-          {/* Inline Failed Delivery Actions for Grouped Messages (Header Hidden) */}
-          {grouped && failedActionsBar && (
+          {isDmMode && (
+            <div className="ag-dm-meta">
+              {gatewayIndicator}
+              <time
+                className="ag-msg-time tabular"
+                dateTime={new Date(message.createdAt * 1000).toISOString()}
+                title={formatFullTimestamp(message.createdAt)}
+              >
+                {formatClock(message.createdAt)}
+              </time>
+              {editedAt && (
+                <span className="ag-msg-edited" title={formatFullTimestamp(editedAt)}>(edited)</span>
+              )}
+              {deliveryIcon}
+            </div>
+          )}
+          {!isDmMode && grouped && failedActionsBar && (
             <div className="ag-msg-failed-inline">{failedActionsBar}</div>
           )}
 
