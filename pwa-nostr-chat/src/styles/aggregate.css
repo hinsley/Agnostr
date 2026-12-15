@@ -2170,9 +2170,20 @@
 }
 
 .ag-agg-touch-btn.active {
-  background-color: var(--accent);
-  border-color: var(--accent);
-  color: var(--text-inverse);
+  background-color: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: var(--on-accent-fill);
+}
+
+.ag-agg-scroll-btn {
+  height: 40px;
+  font-size: 13px;
+}
+
+@media (max-width: 359px) {
+  .ag-agg-scroll-btn + .ag-agg-touch-strip .ag-agg-enter-btn span { display: none; }
+  .ag-agg-scroll-btn + .ag-agg-touch-strip .ag-agg-enter-btn svg { width: 16px; height: 16px; }
+  .ag-agg-scroll-btn + .ag-agg-touch-strip .ag-agg-touch-btn { padding-inline: 7px; }
 }
 
 .ag-agg-touch-backspace-btn {

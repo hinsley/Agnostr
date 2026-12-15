@@ -3290,9 +3290,13 @@ export function useAggregate(options: UseAggregateOptions): AggregateEngine {
   )
 
   const sendWheel = useCallback(
-    (dx: number, dy: number) => {
+    (dx: number, dy: number, anchor?: { x: number; y: number }) => {
       if (activeSessionRef.current?.viewOnly || activeSessionRef.current?.localViewOnly) return
-      if (!Number.isFinite(dx) && !Number.isFinite(dy)) return
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return
+      if (anchor) {
+        // Send both events on the ordered channel so the first scroll reaches the intended window.
+        sendEncryptedMessage({ t: 'mm', x: clamp01(anchor.x), y: clamp01(anchor.y) }, 'control')
+      }
       sendEncryptedMessage(
         {
           t: 'mw',

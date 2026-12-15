@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowUpDown,
   Check,
   ChevronDown,
   ChevronUp,
@@ -960,6 +961,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const [textBoxDraft, setTextBoxDraft] = useState('')
   const [permWarnDismissed, setPermWarnDismissed] = useState(false)
   const [dragLock, setDragLock] = useState(false)
+  const [scrollMode, setScrollMode] = useState(false)
   const [modifiers, setModifiers] = useState<ModifierLatchState>({
     ctrl: false,
     alt: false,
@@ -1036,6 +1038,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map())
   const gestureRef = useRef<{
     kind: 'none' | 'one' | 'two'
+    motion: 'pending' | 'pinch' | 'scroll'
     startX: number
     startY: number
     lastX: number
@@ -1047,11 +1050,12 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     longPressTimer: number | null
     pinchStartDist: number
     pinchStartScale: number
-    pinchLastMidX: number
-    pinchLastMidY: number
-    twoFingerMoved: number
+    scrollX: number
+    scrollY: number
+    wheelSent: boolean
   }>({
     kind: 'none',
+    motion: 'pending',
     startX: 0,
     startY: 0,
     lastX: 0,
@@ -1063,9 +1067,9 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     longPressTimer: null,
     pinchStartDist: 0,
     pinchStartScale: 1,
-    pinchLastMidX: 0,
-    pinchLastMidY: 0,
-    twoFingerMoved: 0,
+    scrollX: 0,
+    scrollY: 0,
+    wheelSent: false,
   })
 
   useEffect(() => {
@@ -1399,6 +1403,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const toggleDragLock = useCallback(() => {
     onPlaySound?.('click')
+    setScrollMode(false)
     setDragLock((prev) => {
       const next = !prev
       const { x, y } = cursorRef.current
@@ -1573,6 +1578,25 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     }
   }
 
+  const scrollFromTouch = () => {
+    const g = gestureRef.current
+    // The host rounds each 40 wheel units to one step. Keep movement below a step for the next event.
+    const pixelsPerStep = 20
+    const stepsX = Math.trunc((g.scrollX - g.lastX) / pixelsPerStep)
+    const stepsY = Math.trunc((g.scrollY - g.lastY) / pixelsPerStep)
+    if (!stepsX && !stepsY) return
+    g.scrollX -= stepsX * pixelsPerStep
+    g.scrollY -= stepsY * pixelsPerStep
+    let anchor
+    if (!g.wheelSent) {
+      anchor = touchModeRef.current === 'direct'
+        ? clientPointToNormalized(g.startX, g.startY) ?? undefined
+        : cursorRef.current
+    }
+    aggregate.sendWheel(stepsX * 40, stepsY * 40, anchor)
+    g.wheelSent = true
+  }
+
   // Pointer handlers (Desktop Mouse + Full Multi-Touch Trackpad / Direct / Pinch-Zoom)
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (session.phase !== 'connected') return
@@ -1597,24 +1621,26 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
     activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
     const touches = Array.from(activeTouchesRef.current.values())
     const g = gestureRef.current
+    g.wheelSent = false
+    g.motion = 'pending'
 
     if (touches.length === 1) {
       clearLongPressTimer()
       g.kind = 'one'
-      g.startX = e.clientX
-      g.startY = e.clientY
-      g.lastX = e.clientX
-      g.lastY = e.clientY
+      g.scrollX = g.lastX = g.startX = e.clientX
+      g.scrollY = g.lastY = g.startY = e.clientY
       g.totalMove = 0
       g.startedAt = Date.now()
       g.longPressTriggered = false
       g.longPressDragActive = false
 
-      if (!isViewOnly) {
+      if (!isViewOnly && scrollMode && touchMode === 'trackpad' && !touchBarCollapsed && !dragLock) {
+        g.motion = 'scroll'
+      } else if (!isViewOnly) {
         const startClientX = e.clientX
         const startClientY = e.clientY
         g.longPressTimer = window.setTimeout(() => {
-          if (g.kind !== 'one' || g.totalMove > 10) return
+          if (g.kind !== 'one' || g.motion !== 'pending' || g.totalMove >= 10) return
           g.longPressTriggered = true
           if (touchModeRef.current === 'direct') {
             // Direct mode long-press => Right Click at exact touch location
@@ -1634,12 +1660,16 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           }
         }, 390)
       }
-    } else if (touches.length >= 2) {
+    } else {
       clearLongPressTimer()
       if (g.longPressDragActive && !isViewOnly) {
         const { x, y } = cursorRef.current
         aggregate.sendPointerButton('up', 0, x, y)
         g.longPressDragActive = false
+      }
+      if (touches.length > 2) {
+        g.kind = 'none'
+        return
       }
       const [t0, t1] = touches
       const dist = Math.hypot(t1.x - t0.x, t1.y - t0.y)
@@ -1647,11 +1677,11 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       const midY = (t0.y + t1.y) / 2
       g.kind = 'two'
       g.startedAt = Date.now()
+      g.totalMove = 0
       g.pinchStartDist = Math.max(10, dist)
       g.pinchStartScale = zoomRef.current.scale
-      g.pinchLastMidX = midX
-      g.pinchLastMidY = midY
-      g.twoFingerMoved = 0
+      g.scrollX = g.lastX = g.startX = midX
+      g.scrollY = g.lastY = g.startY = midY
     }
   }
 
@@ -1694,7 +1724,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       g.lastX = e.clientX
       g.lastY = e.clientY
       g.totalMove += Math.hypot(dx, dy)
-      if (g.totalMove > 10) clearLongPressTimer()
+      if (g.totalMove >= 10) clearLongPressTimer()
 
       if (isViewOnly) {
         if (zoomRef.current.scale > 1.02) {
@@ -1706,6 +1736,12 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
           zoomRef.current = next
           setZoomState(next)
         }
+      } else if (g.motion === 'scroll' || (
+        touchModeRef.current === 'direct' && e.pointerType === 'touch' &&
+        zoomRef.current.scale <= 1.02 && !dragLockRef.current && !g.longPressTriggered && g.totalMove >= 10
+      )) {
+        g.motion = 'scroll'
+        if (!isAndroidHost) scrollFromTouch()
       } else if (touchModeRef.current === 'trackpad') {
         const stageW = stageSizeRef.current.width || stageRef.current?.clientWidth || 360
         const stageH = stageSizeRef.current.height || stageRef.current?.clientHeight || 600
@@ -1746,27 +1782,38 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         zoomRef.current = next
         setZoomState(next)
       }
-    } else if (touches.length >= 2 && g.kind === 'two') {
+    } else if (touches.length === 2 && g.kind === 'two') {
       const [t0, t1] = touches
       const dist = Math.hypot(t1.x - t0.x, t1.y - t0.y)
       const midX = (t0.x + t1.x) / 2
       const midY = (t0.y + t1.y) / 2
-      const dMidX = midX - g.pinchLastMidX
-      const dMidY = midY - g.pinchLastMidY
-      g.pinchLastMidX = midX
-      g.pinchLastMidY = midY
-      g.twoFingerMoved += Math.hypot(dMidX, dMidY)
-
-      const pinchRatio = dist / g.pinchStartDist
-      const isPinching = Math.abs(pinchRatio - 1) > 0.08
-      if (isPinching) {
+      if (g.motion === 'pending') {
+        const travel = Math.hypot(midX - g.startX, midY - g.startY)
+        const spread = Math.abs(dist - g.pinchStartDist)
+        // Browsers report one pointer at a time. Wait for a second sample before distinguishing a swipe from a pinch.
+        const firstMove = g.totalMove === 0
+        g.totalMove = Math.max(g.totalMove, travel, spread)
+        if (firstMove) return
+        if (spread > Math.max(10, g.pinchStartDist * 0.08) && spread > travel) {
+          g.motion = 'pinch'
+        } else if (travel >= 8 && travel >= spread) {
+          g.motion = 'scroll'
+        } else {
+          return
+        }
+      }
+      const dMidX = midX - g.lastX
+      const dMidY = midY - g.lastY
+      g.lastX = midX
+      g.lastY = midY
+      if (g.motion === 'pinch') {
+        const pinchRatio = dist / g.pinchStartDist
         const targetScale = clamp(g.pinchStartScale * pinchRatio, MIN_LOCAL_ZOOM, MAX_LOCAL_ZOOM)
         const next = clampPan(targetScale, zoomRef.current.panX + dMidX, zoomRef.current.panY + dMidY)
         zoomRef.current = next
         setZoomState(next)
-      } else if (!isViewOnly && Math.abs(dMidX) + Math.abs(dMidY) > 1.5) {
-        // Two-finger smooth scroll wheel (or pan when zoomed if primarily horizontal/zoomed)
-        aggregate.sendWheel(-dMidX * 1.4, -dMidY * 1.8)
+      } else if (!isViewOnly && !isAndroidHost) {
+        scrollFromTouch()
       }
     }
   }
@@ -1783,7 +1830,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       return
     }
 
-    activeTouchesRef.current.delete(e.pointerId)
+    if (!activeTouchesRef.current.delete(e.pointerId)) return
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId)
@@ -1800,7 +1847,19 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
       return
     }
 
-    if (g.kind === 'one' && activeTouchesRef.current.size === 0) {
+    if (e.type === 'pointercancel' && !g.longPressDragActive) {
+      g.kind = 'none'
+      return
+    }
+    if (g.kind === 'none' || activeTouchesRef.current.size > 0) return
+    if (g.motion !== 'pending') {
+      // Each Android wheel message starts a swipe that cancels the previous one.
+      if (isAndroidHost && g.motion === 'scroll') scrollFromTouch()
+      g.kind = 'none'
+      return
+    }
+
+    if (g.kind === 'one') {
       const elapsed = Date.now() - g.startedAt
       if (g.longPressDragActive) {
         const { x, y } = cursorRef.current
@@ -1826,10 +1885,9 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
         }
       }
       g.kind = 'none'
-    } else if (g.kind === 'two' && activeTouchesRef.current.size === 0) {
+    } else if (g.kind === 'two') {
       const elapsed = Date.now() - g.startedAt
-      if (g.twoFingerMoved < 16 && elapsed < 280) {
-        // 2-finger tap => Right Click!
+      if (g.totalMove < 10 && elapsed < 280) {
         const { x, y } = cursorRef.current
         aggregate.sendPointerButton('down', 2, x, y)
         aggregate.sendPointerButton('up', 2, x, y)
@@ -1934,6 +1992,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const handleToggleTouchMode = useCallback(() => {
     onPlaySound?.('click')
+    setScrollMode(false)
     const nextMode: AggregateTouchMode = touchMode === 'trackpad' ? 'direct' : 'trackpad'
     void aggregate.updateSettings(
       isTouchPrimary ? { mobileTouchMode: nextMode } : { desktopTouchMode: nextMode }
@@ -1948,6 +2007,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
   const handleToggleTouchBarCollapsed = useCallback(() => {
     onPlaySound?.('click')
+    setScrollMode(false)
     void aggregate.updateSettings({ touchBarCollapsed: !touchBarCollapsed })
   }, [aggregate, onPlaySound, touchBarCollapsed])
 
@@ -2939,6 +2999,19 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
           {!touchBarCollapsed && (
             <>
+              {isTouchPrimary && touchMode === 'trackpad' && (
+                <button
+                  type="button"
+                  className={`ag-agg-touch-btn ag-agg-scroll-btn${scrollMode ? ' active' : ''}`}
+                  aria-pressed={scrollMode}
+                  disabled={dragLock || session.phase !== 'connected'}
+                  title="Scroll with one finger"
+                  onClick={() => setScrollMode(!scrollMode)}
+                >
+                  <ArrowUpDown size={15} aria-hidden="true" />
+                  Scroll
+                </button>
+              )}
               <div className="ag-agg-touch-strip">
                 {/* Quick Primary Touch Actions: Buffered Keyboard + Prominent Enter */}
                 <button
@@ -2954,7 +3027,7 @@ const RemoteDesktopViewer: React.FC<RemoteDesktopViewerProps> = ({
 
                 <button
                   type="button"
-                  className="ag-agg-touch-btn mono"
+                  className="ag-agg-touch-btn ag-agg-enter-btn mono"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => handleSendQuickKey('Enter', 'Enter')}
                   aria-label="Enter"

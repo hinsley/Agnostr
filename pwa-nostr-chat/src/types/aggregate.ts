@@ -316,7 +316,7 @@ export interface AggregateEngine {
     xNorm: number,
     yNorm: number
   ) => void
-  sendWheel: (dx: number, dy: number) => void
+  sendWheel: (dx: number, dy: number, anchor?: { x: number; y: number }) => void
   sendKey: (
     type: 'down' | 'up',
     payload: {
