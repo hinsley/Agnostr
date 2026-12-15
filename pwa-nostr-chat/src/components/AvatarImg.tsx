@@ -195,6 +195,7 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
       key={imgKey}
       ref={imageRef}
       src={src}
+      data-fallback={imgKey === 'fallback' || undefined}
       alt={alt ?? ''}
       width={width}
       height={height}

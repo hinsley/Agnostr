@@ -23,6 +23,106 @@ try {
   await call('Runtime.enable');await call('Page.enable');
   const shortViewport = process.argv.includes('--short-viewport')
   if (process.argv.includes('--mobile')) await call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
+  const groupCallProbe = async () => {
+    const q = selector => document.querySelector(selector)
+    const visible = selector => [...document.querySelectorAll(selector)].find(el => el.getClientRects().length)
+    const assert = (ok, message) => { if (!ok) throw Error(message) }
+    const wait = async fn => {
+      for (let i = 0; i < 120; i++) {
+        const value = fn()
+        if (value) return value
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      throw Error('Missing ' + fn + ' ' + document.body.innerText.slice(-600))
+    }
+    const click = async selector => {
+      const el = await wait(() => visible(selector))
+      await wait(() => {
+        const rect = el.getBoundingClientRect()
+        return el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      })
+      el.click()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }
+    const useSecondary = async label => {
+      if (visible('.ag-call-more')) await click('.ag-call-more')
+      await click('button[aria-label="' + label + '"]')
+    }
+    const checkLayout = () => {
+      const grid = q('.ag-call-grid')
+      const controls = q('.ag-call-controls').getBoundingClientRect()
+      const dock = q('.ag-call-dock').getBoundingClientRect()
+      assert(grid.scrollHeight <= grid.clientHeight + 1 && grid.getBoundingClientRect().bottom <= controls.top + 1,
+        'Call controls obscure the last row of participants')
+      assert(dock.left >= controls.left - 1 && dock.right <= controls.right + 1 && dock.bottom <= innerHeight,
+        'Toolbar clipped')
+    }
+    await wait(() => q('.ag-call-stage-docked .ag-call-grid'))
+    assert(document.querySelectorAll('.ag-call-portrait').length === 6, 'Missing voice participants')
+    assert(q('.ag-call-tile.speaking .ag-call-face-status.speaking'), 'Missing speaking indicator')
+    if (q('.ag-conv-pane')) {
+      assert(document.querySelectorAll('.ag-srv-pane-voice-user .ag-call-face-image').length === 6,
+        'Missing Voice Lounge portraits')
+      assert(q('.ag-srv-pane-voice-user [aria-label="Speaking"]'), 'Missing Voice Lounge speaker')
+    }
+    checkLayout()
+    await click('.ag-call-trust')
+    assert(!q('.is-shielded'), 'Trust did not update the portrait')
+    await click('[aria-label="Mute microphone"]')
+    assert(q('.ag-call-tile:first-child .ag-call-face-status.muted'), 'Local mute badge missing')
+    await click('[aria-label="Unmute microphone"]')
+    await click('[aria-label="Expand call stage"]')
+    await wait(() => q('.ag-call-stage-expanded'))
+    checkLayout()
+    for (const device of ['Headphones', 'USB microphone']) {
+      await click('[aria-label="Audio output and microphone devices"]')
+      const option = [...document.querySelectorAll('.ag-call-panel .ag-call-audio-opt')]
+        .find(el => el.textContent.trim() === device)
+      assert(option, 'Missing ' + device)
+      option.click()
+      await wait(() => !q('.ag-call-panel'))
+    }
+    await click('[aria-label="Audio output and microphone devices"]')
+    const selected = [...document.querySelectorAll('.ag-call-panel .ag-call-audio-opt[aria-pressed=true]')]
+    assert(selected.map(el => el.textContent.trim()).join(',') === 'Headphones,USB microphone', 'Device choice lost')
+    await click('.ag-call-panel [aria-label="Close"]')
+    await useSecondary('Deafen audio')
+    await useSecondary('Undeafen audio')
+    await useSecondary('Enable live captions')
+    await click('[aria-label="Show call transcript"]')
+    await wait(() => q('.ag-call-transcript-text')?.textContent === 'This is a caption.')
+    await click('[aria-label="Close transcript"]')
+    await useSecondary('Disable live captions')
+    await click(visible('.ag-call-more') ? '.ag-call-more' : '[aria-label^="Recording quality"]')
+    await click('.ag-call-preset:last-child')
+    if (q('.ag-call-panel')) await click('.ag-call-panel [aria-label="Close"]')
+    await useSecondary('Record call')
+    assert(q('.ag-call-rec-pill') && q('.ag-call-rec-dot'), 'Recording indicators missing')
+    await click('[aria-label="Show who is recording"]')
+    assert(q('output')?.textContent.includes('You are recording'), 'Missing recording details')
+    await useSecondary('Stop recording call')
+    await click('[aria-label="Turn camera on"]')
+    await wait(() => q('.ag-call-video-stage video')?.srcObject)
+    assert(document.querySelectorAll('.ag-call-audio-strip .ag-call-portrait').length === 5, 'Lost audio participants')
+    await click('[aria-label="Pin video"]')
+    await wait(() => q('.ag-call-stage-pinned video')?.srcObject)
+    await click('[aria-label="Unpin video"]')
+    await click('[aria-label="Turn camera off"]')
+    await click('[aria-label="Share screen"]')
+    await wait(() => q('.ag-call-tile.is-screen video.contain')?.srcObject)
+    await click('[aria-label="Stop screen share"]')
+    await click('[aria-label="Minimize call stage"]')
+    checkLayout()
+    await click('.ag-call-hangup-btn')
+    await wait(() => q('output')?.textContent === 'Ended')
+  }
+  const groupUrl = new URL('scripts/fixtures/group-call.html?count=6&dock&shield', origin)
+  if (!process.argv.includes('--mobile')) groupUrl.searchParams.set('sidebar', '1')
+  await call('Page.navigate',{url:groupUrl.href})
+  await new Promise(resolve => setTimeout(resolve, 300))
+  const group = await call('Runtime.evaluate',{expression:'('+groupCallProbe+')()',awaitPromise:true,returnByValue:true})
+  if (group.result.exceptionDetails) throw Error(group.result.exceptionDetails.exception?.description)
+  console.log('Group call: voice grid, audio devices, captions, recording, pinning, screen sharing and leave OK')
   for(const [kind, room] of [['chess','dm'],['go','dm'],['poker','geo'],['poker','server']]){
     const url = new URL('scripts/fixtures/activity-stage.html', origin)
     url.searchParams.set('kind',kind)

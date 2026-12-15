@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent } from 'react'
 import {
   ArrowDown,
+  AudioLines,
   ArrowUp,
   Ban,
   ChevronDown,
@@ -18,6 +19,7 @@ import {
   Mail,
   Map as MapIcon,
   MessageCircle,
+  MicOff,
   Phone,
   PhoneOff,
   Pin,
@@ -60,10 +62,11 @@ import {
   parseQuickTuneInput,
 } from '../lib/bitchatChannel'
 import { buildDmShareUrl, parseShareTarget, type ParsedShareTarget } from '../lib/shareLinks'
-import { formatHandle, pubkeyToColor } from '../utils/identicon'
+import { formatHandle } from '../utils/identicon'
 import { getGroupSpecifier, hasUploadedGroupPicture } from '../utils/groupIcon'
 import { AgnostrLogo } from './AgnostrLogo'
 import { AvatarImg } from './AvatarImg'
+import { GroupCallAvatar } from './GroupCallPortrait'
 import { getPeerLastActivity } from '../lib/peerActivity'
 import { PeerPresence } from './PeerPresence'
 import { PrivatePeerNote } from './PrivatePeerNote'
@@ -1164,17 +1167,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       engine.activeView.type === 'server' && engine.activeView.serverId === server.id
     const isInThisCall = activeCall?.mode === 'server' && activeCall.serverId === server.id
     const callRoster = engine.calls.serverCallRosters[server.id] ?? []
-    const voiceParticipants = isInThisCall
-      ? activeCall.participants.map((p) => ({
-          pubkey: p.pubkey,
-          displayHandle: p.displayHandle,
-          isRecording: p.isRecording,
-        }))
-      : callRoster.map((r) => ({
-          pubkey: r.pubkey,
-          displayHandle: r.displayHandle,
-          isRecording: Boolean(r.isRecording),
-        }))
+    const voiceParticipants = isInThisCall ? activeCall.participants : callRoster
     const voiceCount = Math.max(
       engine.calls.getServerCallCount(server.id),
       voiceParticipants.length
@@ -1395,19 +1388,13 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   <div className="ag-srv-pane-voice-users" role="list" aria-label="In voice">
                     {voiceParticipants.map((p) => (
                       <div key={p.pubkey} className="ag-srv-pane-voice-user" role="listitem" title={p.displayHandle}>
-                        <AvatarImg
-                          pubkey={p.pubkey}
-                          pictureUrl={engine.getProfilePicture(p.pubkey)}
-                          width={22}
-                          height={22}
-                          className="ag-srv-pane-voice-avatar"
-                        />
-                        <span
-                          className="ag-srv-pane-voice-uname truncate"
-                          style={{ color: pubkeyToColor(p.pubkey) }}
-                        >
-                          {p.displayHandle}
+                        <span className="ag-srv-pane-voice-avatar">
+                          <GroupCallAvatar pubkey={p.pubkey} name={p.nickname || p.displayHandle}
+                            avatarUrl={engine.getProfilePicture(p.pubkey)} />
                         </span>
+                        <span className="ag-srv-pane-voice-uname truncate">{p.displayHandle}</span>
+                        {p.audioMuted ? <MicOff size={14} aria-label="Muted" />
+                          : 'isSpeaking' in p && p.isSpeaking && <AudioLines size={15} aria-label="Speaking" />}
                         {p.isRecording && (
                           <span className="ag-voice-rec-dot" aria-label="Recording" />
                         )}

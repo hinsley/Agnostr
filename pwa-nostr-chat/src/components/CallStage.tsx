@@ -18,7 +18,7 @@ import {
   Captions,
   Check,
   ChevronDown,
-  ChevronUp,
+  Ellipsis,
   Circle,
   Copy,
   Download,
@@ -26,7 +26,7 @@ import {
   Globe,
   Gamepad2,
   Hash,
-  HeadphoneOff,
+  AudioLines,
   Headphones,
   Link2,
   Loader2,
@@ -38,7 +38,7 @@ import {
   Minimize2,
   MonitorOff,
   MonitorUp,
-  PhoneCall,
+  Signal,
   PhoneOff,
   Pin,
   PinOff,
@@ -54,16 +54,16 @@ import {
   VideoOff,
   Volume2,
   Waves,
+  WifiOff,
   X,
 } from 'lucide-react'
 import type { AgnostrEngine, PeerInfo } from '../types/protocol.ts'
 import type { CallEngine, CallParticipant, PeerIceConnectionState } from '../types/calls.ts'
 import type { ContentFilterEngine } from '../types/contentFilter.ts'
 import type { LiveCaptionEntry } from '../types/transcription.ts'
-import {
-  RECORDING_QUALITY_PRESETS,
-  getRecordingQualitySpec,
-} from '../lib/callRecorder.ts'
+import '../styles/groupCalls.css'
+import { GroupCallPortrait } from './GroupCallPortrait.tsx'
+import { GroupCallControls } from './GroupCallControls.tsx'
 import { buildDmShareUrl } from '../lib/shareLinks.ts'
 import { formatBitchatChannelLabel, isTopicChannel } from '../lib/bitchatChannel.ts'
 import type { SoundCue } from '../utils/sound.ts'
@@ -138,13 +138,6 @@ function formatTranscriptLine(entry: LiveCaptionEntry, startedAtMs: number): str
       : ''
   const ts = wallClock ? `[${wallClock}${elapsed}] ` : ''
   return `${ts}${who}: ${entry.text}`
-}
-
-function iceLedClass(state: PeerIceConnectionState): string {
-  if (state === 'connected' || state === 'completed') return 'ag-led-ok'
-  if (state === 'checking' || state === 'new') return 'ag-led-warn ag-led-pulse'
-  if (state === 'disconnected' || state === 'failed') return 'ag-led-danger'
-  return 'ag-led-muted'
 }
 
 function formatIceStateLabel(state: PeerIceConnectionState): string {
@@ -353,7 +346,6 @@ function safeEncodeNpub(pubkey: string): string {
 function ParticipantTile({
   participant,
   avatarUrl,
-  compact,
   shielded,
   screenVideo = false,
   contentFilter,
@@ -365,7 +357,6 @@ function ParticipantTile({
 }: {
   participant: CallParticipant
   avatarUrl?: string
-  compact: boolean
   shielded: boolean
   screenVideo?: boolean
   contentFilter?: ContentFilterEngine
@@ -564,55 +555,11 @@ function ParticipantTile({
     }
   }, [screenVideo, hasLiveVideo, liveVideoTrackId, contentFilter, shielded, participant.pubkey])
 
-  const handleColor = pubkeyToColor(participant.pubkey)
-
-  if (shielded) {
-    return (
-      <div
-        className={`ag-call-tile is-shielded ${compact || stripMode ? 'is-compact' : ''} ${
-          stripMode ? 'is-strip' : ''
-        }`}
-        onContextMenu={onContextMenu}
-      >
-        <div className="ag-call-shield-body">
-          <div className="ag-call-shield-avatar-wrap">
-            <AvatarImg
-              pubkey={participant.pubkey}
-              pictureUrl={avatarUrl}
-              width={compact || stripMode ? 30 : 40}
-              height={compact || stripMode ? 30 : 40}
-              className="ag-call-shield-avatar"
-            />
-            <span className="ag-call-shield-icon-badge" aria-hidden="true">
-              <ShieldAlert size={compact || stripMode ? 11 : 13} />
-            </span>
-          </div>
-          <span className="ag-call-shield-name truncate" style={{ color: handleColor }}>
-            {participant.displayHandle}
-          </span>
-          <span className="ag-call-shield-caption">Untrusted · Camera &amp; audio hidden</span>
-          {onTrustPeer && (
-            <button
-              type="button"
-              className="ag-call-shield-trust-btn"
-              onClick={(e) => {
-                e.stopPropagation()
-                onTrustPeer()
-              }}
-              title={`Trust ${participant.displayHandle} to connect audio and camera`}
-              aria-label={`Trust ${participant.displayHandle}`}
-            >
-              <ShieldCheck size={13} />
-              <span>Trust</span>
-            </button>
-          )}
-        </div>
-      </div>
-    )
-  }
-
-  const avatarSize = stripMode ? 34 : compact ? 44 : 60
-  const levelScale = 1 + Math.min(0.32, participant.audioLevel * 0.45)
+  const speaking = !shielded && participant.isSpeaking && !participant.audioMuted
+  const connected = participant.iceState === 'connected' || participant.iceState === 'completed'
+  const connection = formatIceStateLabel(participant.iceState)
+  const latency = participant.rttMs == null ? '' : Math.round(participant.rttMs) + ' ms'
+  const status = shielded ? 'Audio and video hidden' : participant.audioMuted ? 'Muted' : speaking ? 'Speaking' : ''
   const isVideoVeiled = screenVideo && hasLiveVideo && videoScreenStatus !== 'safe'
   const canPinVideo = hasLiveVideo && !isVideoVeiled && Boolean(onTogglePin)
 
@@ -650,7 +597,9 @@ function ParticipantTile({
 
   return (
     <div
-      className={`ag-call-tile ${participant.isSpeaking ? 'speaking' : ''} ${
+      role={stripMode ? 'listitem' : 'group'}
+      aria-label={[participant.displayHandle, participant.isSelf && 'You', status].filter(Boolean).join(', ')}
+      className={`ag-call-tile ${speaking ? 'speaking' : ''} ${shielded ? 'is-shielded' : ''} ${
         hasLiveVideo ? 'has-video' : 'audio-only'
       } ${participant.screenSharing ? 'is-screen' : ''} ${
         participant.isRecording ? 'is-recording' : ''
@@ -715,101 +664,47 @@ function ParticipantTile({
           )}
         </>
       ) : (
-        <div className="ag-call-avatar-stage">
-          <div className="ag-call-avatar-wrap">
-            {participant.isSpeaking && (
-              <span
-                className="ag-call-vad-halo"
-                style={{ transform: `scale(${levelScale})` }}
-                aria-hidden="true"
-              />
-            )}
-            <AvatarImg
-              pubkey={participant.pubkey}
-              pictureUrl={avatarUrl}
-              width={avatarSize}
-              height={avatarSize}
-              className="ag-call-avatar"
-            />
-          </div>
-        </div>
+        <GroupCallPortrait participant={participant} avatarUrl={avatarUrl} shielded={shielded} onTrust={onTrustPeer} />
       )}
-
-      {/* Top-left telemetry / Pinned Stage banner */}
-      {(isPinned || (screenVideo && hasLiveVideo && videoScreenStatus === 'safe') || participant.screenSharing || !participant.isSelf) && (
-        <div className="ag-call-tile-top ag-call-tile-net">
-          {isPinned && (
-            <span className="ag-call-pinned-pill">
-              <Pin size={10} />
-              <span>Pinned · Double-tap to unpin</span>
-            </span>
-          )}
-          {screenVideo && hasLiveVideo && videoScreenStatus === 'safe' && (
-            <span
-              className="ag-call-micro-pill ag-call-pill-screened mono"
-              title="Video screened safe on-device by Safety Filter"
-            >
-              <ShieldCheck size={10} />
-              <span>Screened</span>
-            </span>
-          )}
-          {participant.screenSharing && (
-            <span className="ag-call-micro-pill ag-call-pill-screen mono">SCREEN</span>
-          )}
-          {!participant.isSelf && (
-            <span
-              className="ag-call-micro-pill mono"
-              title={`Connection: ${formatIceStateLabel(participant.iceState)}${participant.rttMs !== null ? ` · ${Math.round(participant.rttMs)}ms` : ''}`}
-            >
-              <span className={`ag-led ${iceLedClass(participant.iceState)}`} />
-              {participant.rttMs !== null
-                ? `${Math.round(participant.rttMs)}ms`
-                : formatIceStateLabel(participant.iceState)}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Top-right 1-click Unpin button when pinned */}
-      {isPinned && onTogglePin && (
-        <button
-          type="button"
-          className="ag-call-unpin-btn"
-          onClick={(e) => {
-            e.stopPropagation()
-            onTogglePin()
-          }}
-          title="Unpin video"
-          aria-label="Unpin video"
-        >
-          <X size={13} />
-        </button>
-      )}
-
-      {/* Top-right pulsing crimson recording dot */}
-      {participant.isRecording && (
-        <span
-          className={`ag-call-rec-dot ${isPinned ? 'with-unpin' : ''}`}
-          role="status"
-          title={`${participant.displayHandle} is recording this call`}
-          aria-label="Recording"
-        />
-      )}
-
-      {/* Bottom-left identity pill */}
-      <div className="ag-call-tile-bottom">
-        <span className="ag-call-name-pill">
-          <span className="ag-call-name truncate" style={{ color: handleColor }}>
-            {participant.displayHandle}
+      <div className="ag-call-tile-top">
+        {!shielded && !participant.isSelf && (
+          <span className={`ag-call-signal${connected ? '' : ' reconnecting'}`}
+            role="img" title={[connection, latency].filter(Boolean).join(' · ')} aria-label={connection}>
+            {connected ? <Signal size={15} /> : <WifiOff size={15} />}
+            <span>{connected ? latency : connection}</span>
           </span>
-          {participant.isSelf && <span className="ag-call-you mono">YOU</span>}
-          {participant.audioMuted && (
-            <span className="ag-call-muted-icon" title="Muted" aria-label="Muted">
-              <MicOff size={11} />
-            </span>
-          )}
-        </span>
+        )}
+        {participant.isRecording && (
+          <span className="ag-call-rec-dot" role="status" title={`${participant.displayHandle} is recording this call`}
+            aria-label={`${participant.displayHandle} is recording`} />
+        )}
+        {screenVideo && hasLiveVideo && videoScreenStatus === 'safe' && (
+          <ShieldCheck size={16} aria-label="Video screened on this device" />
+        )}
+        {!shielded && participant.screenSharing && <MonitorUp size={16} aria-label="Sharing screen" />}
       </div>
+      <div className="ag-call-tile-actions">
+        {(canPinVideo || isPinned) && (
+          <button type="button" className="ag-call-unpin-btn"
+            onClick={onTogglePin} aria-pressed={isPinned} title={isPinned ? 'Unpin video' : 'Pin video'}
+            aria-label={isPinned ? 'Unpin video' : 'Pin video'}>
+            {isPinned ? <PinOff size={16} /> : <Pin size={16} />}
+          </button>
+        )}
+        {onContextMenu && (
+          <button type="button" className="ag-call-peer-menu" onClick={onContextMenu}
+            aria-haspopup="menu" aria-label={`Options for ${participant.displayHandle}`} title="Participant options">
+            <Ellipsis size={19} />
+          </button>
+        )}
+      </div>
+      {hasLiveVideo && (
+        <div className="ag-call-video-name">
+          {participant.audioMuted && <MicOff size={15} aria-label="Muted" />}
+          <span className="truncate" title={participant.displayHandle}>{participant.nickname || participant.displayHandle}</span>
+          {participant.isSelf && <span className="ag-call-self">You</span>}
+        </div>
+      )}
     </div>
   )
 }
@@ -1310,7 +1205,6 @@ export function CallStage({
   const { openContextMenu } = useContextMenu()
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [togglingRec, setTogglingRec] = useState(false)
-  const [qualityMenuOpen, setQualityMenuOpen] = useState(false)
   const [audioMenuOpen, setAudioMenuOpen] = useState(false)
   const [switchingAudioInput, setSwitchingAudioInput] = useState(false)
   const [pinnedVideoPubkey, setPinnedVideoPubkey] = useState<string | null>(null)
@@ -1358,7 +1252,6 @@ export function CallStage({
   const [copiedTranscript, setCopiedTranscript] = useState(false)
   const [promptCopied, setPromptCopied] = useState(false)
   const [promptSaved, setPromptSaved] = useState(false)
-  const qualityWrapRef = useRef<HTMLDivElement | null>(null)
   const audioWrapRef = useRef<HTMLDivElement | null>(null)
   const transcriptListRef = useRef<HTMLDivElement | null>(null)
   const transcriptPinnedRef = useRef(true)
@@ -1692,11 +1585,8 @@ export function CallStage({
     }, 450)
   }, [clearTranscriptSmoothGuard, onPlaySound])
 
-  const isQualityPopoverVisible =
-    qualityMenuOpen && Boolean(activeCall) && !activeCall?.localRecording
   const isAudioPopoverVisible = audioMenuOpen && Boolean(activeCall)
 
-  // Android / PWA Back button closes CallStage overlays (LIFO: audio -> quality -> pinned -> transcript -> DM fullscreen minimize)
   useBackHandler(isDmFullScreen, () => {
     if (activeCall) {
       setDmMinimizedCallId(activeCall.callId)
@@ -1713,19 +1603,7 @@ export function CallStage({
     setPinnedRoomGameKey(null)
     setPinnedVideoPubkey(null)
   })
-  useBackHandler(isQualityPopoverVisible, () => setQualityMenuOpen(false))
   useBackHandler(isAudioPopoverVisible, () => setAudioMenuOpen(false))
-
-  useEffect(() => {
-    if (!isQualityPopoverVisible) return
-    const onPointerDown = (e: PointerEvent) => {
-      if (qualityWrapRef.current && !qualityWrapRef.current.contains(e.target as Node)) {
-        setQualityMenuOpen(false)
-      }
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    return () => document.removeEventListener('pointerdown', onPointerDown)
-  }, [isQualityPopoverVisible])
 
   useEffect(() => {
     if (!isAudioPopoverVisible) return
@@ -1744,7 +1622,6 @@ export function CallStage({
       (!expanded &&
         !isDmFullScreen &&
         !isAudioPopoverVisible &&
-        !isQualityPopoverVisible &&
         !pinnedVideoPubkey &&
         !roomGamePinned &&
         !transcriptOpen)
@@ -1756,8 +1633,6 @@ export function CallStage({
         e.preventDefault()
         if (isAudioPopoverVisible) {
           setAudioMenuOpen(false)
-        } else if (isQualityPopoverVisible) {
-          setQualityMenuOpen(false)
         } else if (roomGamePinned) {
           setPinnedRoomGameKey(null)
         } else if (pinnedVideoPubkey) {
@@ -1781,7 +1656,6 @@ export function CallStage({
     isDmFullScreen,
     activeCall,
     isAudioPopoverVisible,
-    isQualityPopoverVisible,
     pinnedVideoPubkey,
     roomGamePinned,
     transcriptOpen,
@@ -1962,14 +1836,8 @@ export function CallStage({
     void calls.toggleScreenShare()
   }
 
-  const effectiveQuality = activeCall.localRecording
-    ? (activeCall.localRecordingQuality ?? calls.recordingQuality)
-    : calls.recordingQuality
-  const activeQualitySpec = getRecordingQualitySpec(effectiveQuality)
-
   const handleToggleRecording = async () => {
     if (!activeCall.recordingSupported || togglingRec) return
-    setQualityMenuOpen(false)
     setTogglingRec(true)
     try {
       await calls.toggleRecording()
@@ -2025,7 +1893,7 @@ export function CallStage({
   )
 
   const recBadge = recPillLabel ? (
-    <span className="ag-call-rec-pill mono" role="status" title={recPillTitle}>
+    <span className="ag-call-rec-pill mono" role="status" title={recPillTitle} aria-label={recPillTitle}>
       <span className="ag-call-rec-pill-dot" aria-hidden="true" />
       <span className="truncate">{recPillLabel}</span>
     </span>
@@ -2035,6 +1903,7 @@ export function CallStage({
   const isTopicCall = isGeoCall && isTopicChannel(activeCall.geohash ?? '')
   const isGroupCall = activeCall.mode === 'server' || isGeoCall
   const geoTag = activeCall.geohash ? formatBitchatChannelLabel(activeCall.geohash) : null
+  const roomTitle = isGeoCall ? geoTag || activeCall.title : activeCall.title.replace(/ · Voice Lounge$/, '')
 
   const handleReturnToCall = () => {
     onPlaySound?.('click')
@@ -2106,7 +1975,6 @@ export function CallStage({
     const handleMinimizeDm = () => {
       onPlaySound?.('click')
       setAudioMenuOpen(false)
-      setQualityMenuOpen(false)
       setDmMinimizedCallId(activeCall.callId)
       onCompactCall?.()
       if (expanded) onToggleExpand()
@@ -3017,7 +2885,7 @@ export function CallStage({
         !pipVideoParticipant.isSelf &&
         contentFilter.shouldScreenCallVideo(pipVideoParticipant.pubkey, false),
     )
-    const callTitleLabel = isGeoCall ? (geoTag ?? activeCall.title) : activeCall.title
+    const callTitleLabel = roomTitle
     const callRoomIcon = isGeoCall ? (
       isTopicCall ? (
         <Hash size={13} />
@@ -3025,7 +2893,7 @@ export function CallStage({
         <Globe size={13} />
       )
     ) : (
-      <Users size={13} />
+      <AudioLines size={18} />
     )
     const dotToneClass = isAnyRecording
       ? 'is-rec'
@@ -3045,7 +2913,7 @@ export function CallStage({
                 style={{ width: `${miniPipResize.width}px` }}
               >
                 <div
-                  className={`ag-call-mini-pip ${activeSpeaker ? 'is-speaking' : ''} ${
+                  className={`ag-call-mini-pip ag-group-call-pip ${activeSpeaker ? 'is-speaking' : ''} ${
                     isAnyRecording ? 'is-recording' : ''
                   } ${miniPipResize.resizing ? 'is-resizing' : ''}`}
                   data-floating-context={floatingContext}
@@ -3164,7 +3032,7 @@ export function CallStage({
         {typeof document !== 'undefined' &&
           createPortal(
             <div
-              className={`ag-call-mini-pill ${activeSpeaker ? 'is-speaking' : ''} ${
+              className={`ag-call-mini-pill ag-group-call-pill ${activeSpeaker ? 'is-speaking' : ''} ${
                 isAnyRecording ? 'is-recording' : ''
               }`}
               data-floating-context={floatingContext}
@@ -3534,23 +3402,141 @@ export function CallStage({
   const useVideoPrioritySplit =
     !pinnedStageItem && videoStageItems.length > 0 && audioStageItems.length > 0
 
-  const selectedOutputDevice =
-    calls.audioOutputDevices.find((d) => d.deviceId === calls.selectedAudioOutputId) ?? null
-  const selectedInputDevice =
-    calls.audioInputDevices.find((d) => d.deviceId === calls.selectedAudioInputId) ?? null
-  const activeOutputRoute: AudioRouteKind = selectedOutputDevice
-    ? classifyAudioRoute(selectedOutputDevice.label)
-    : selectedInputDevice && classifyAudioRoute(selectedInputDevice.label) === 'bluetooth'
-      ? 'bluetooth'
-      : 'speaker'
-
   const hasDefaultOutputEntry = calls.audioOutputDevices.some(
     (d) => d.deviceId === '' || d.deviceId === 'default',
   )
 
+  const audioDevices = (close: () => void) => (
+    <>
+      <div className="ag-call-audio-sec-head">Output</div>
+      {calls.supportsAudioOutputSelection ? (
+        <div className="ag-call-audio-list">
+          {!hasDefaultOutputEntry && (
+            <button
+              type="button"
+              aria-pressed={calls.selectedAudioOutputId === ''}
+              className={`ag-call-audio-opt ${
+                calls.selectedAudioOutputId === '' ? 'selected' : ''
+              }`}
+              onClick={() => {
+                calls.selectAudioOutput('')
+                onPlaySound?.('click')
+                close()
+              }}
+            >
+              <span className="ag-call-audio-opt-left">
+                <Volume2 size={14} />
+                <span className="truncate">System Default</span>
+              </span>
+              {calls.selectedAudioOutputId === '' && (
+                <Check size={13} className="ag-call-quality-check" />
+              )}
+            </button>
+          )}
+          {calls.audioOutputDevices.map((dev, idx) => {
+            const label = formatAudioDeviceLabel(dev, idx, 'audiooutput')
+            const route = classifyAudioRoute(label)
+            const selected =
+              calls.selectedAudioOutputId === dev.deviceId ||
+              (calls.selectedAudioOutputId === '' && dev.deviceId === 'default')
+            return (
+              <button
+                key={dev.deviceId || `out-${idx}`}
+                type="button"
+                aria-pressed={selected}
+                className={`ag-call-audio-opt ${selected ? 'selected' : ''}`}
+                onClick={() => {
+                  calls.selectAudioOutput(dev.deviceId)
+                  onPlaySound?.('click')
+                  close()
+                }}
+              >
+                <span className="ag-call-audio-opt-left">
+                  {renderAudioRouteIcon(route, 14)}
+                  <span className="truncate">{label}</span>
+                </span>
+                {selected && <Check size={13} className="ag-call-quality-check" />}
+              </button>
+            )
+          })}
+        </div>
+      ) : !calls.supportsSystemAudioOutputPicker ? (
+        <p className="ag-call-audio-note">
+          Use your device’s audio controls to switch outputs.
+        </p>
+      ) : null}
+
+      {calls.supportsSystemAudioOutputPicker && (
+        <button
+          type="button"
+          className="ag-call-audio-sys-btn"
+          onClick={() => {
+            onPlaySound?.('click')
+            void calls.promptSystemAudioOutput().then((ok) => {
+              if (ok) close()
+            })
+          }}
+        >
+          <Volume2 size={13} />
+          <span>Choose System Output…</span>
+        </button>
+      )}
+
+      <div className="ag-call-audio-sec-head ag-call-audio-sec-divider">
+        Microphone
+      </div>
+      <div className="ag-call-audio-list">
+        {calls.audioInputDevices.length === 0 ? (
+          <div className="ag-call-audio-opt selected">
+            <span className="ag-call-audio-opt-left">
+              <Mic size={14} />
+              <span className="truncate">Default Microphone</span>
+            </span>
+            <Check size={13} className="ag-call-quality-check" />
+          </div>
+        ) : (
+          calls.audioInputDevices.map((dev, idx) => {
+            const label = formatAudioDeviceLabel(dev, idx, 'audioinput')
+            const route = classifyAudioRoute(label)
+            const selected =
+              calls.selectedAudioInputId === dev.deviceId ||
+              (calls.selectedAudioInputId === '' &&
+                (dev.deviceId === 'default' || idx === 0))
+            return (
+              <button
+                key={dev.deviceId || `in-${idx}`}
+                type="button"
+                aria-pressed={selected}
+                disabled={switchingAudioInput}
+                className={`ag-call-audio-opt ${selected ? 'selected' : ''}`}
+                onClick={() => {
+                  if (switchingAudioInput) return
+                  onPlaySound?.('click')
+                  setSwitchingAudioInput(true)
+                  void calls
+                    .selectAudioInput(dev.deviceId)
+                    .then((ok) => {
+                      if (ok) close()
+                    })
+                    .finally(() => setSwitchingAudioInput(false))
+                }}
+              >
+                <span className="ag-call-audio-opt-left">
+                  {renderAudioRouteIcon(route, 14, true)}
+                  <span className="truncate">{label}</span>
+                </span>
+                {selected && <Check size={13} className="ag-call-quality-check" />}
+              </button>
+            )
+          })
+        )}
+      </div>
+    </>
+  )
+
   const renderParticipantTile = (
     item: (typeof stageParticipants)[number],
-    opts?: { compact?: boolean; isPinned?: boolean; stripMode?: boolean },
+    opts?: { isPinned?: boolean; stripMode?: boolean },
   ) => {
     const screenVideo =
       !item.participant.isSelf &&
@@ -3561,7 +3547,6 @@ export function CallStage({
         key={item.participant.pubkey}
         participant={item.participant}
         avatarUrl={engine.getProfilePicture(item.participant.pubkey)}
-        compact={opts?.compact ?? (!expanded && count > 2)}
         shielded={item.shielded}
         screenVideo={screenVideo}
         contentFilter={screenVideo ? contentFilter : undefined}
@@ -3606,59 +3591,33 @@ export function CallStage({
       className={`ag-call-stage ${expanded ? 'ag-call-stage-expanded' : 'ag-call-stage-docked'}`}
       aria-label={`Active call: ${activeCall.title}`}
     >
-      {/* Header */}
-      <div className="ag-call-head">
-        <div className="ag-call-head-left">
-          <span
-            className={`ag-led ${
-              activeCall.status === 'active'
-                ? 'ag-led-ok ag-led-pulse'
-                : 'ag-led-warn ag-led-pulse'
-            }`}
-          />
-          {isGeoCall ? (
-            <>
-              <span className="ag-badge ag-badge-accent mono">
-                {isTopicCall ? <Hash size={10} /> : <Globe size={10} />}
-                <span>{geoTag ?? activeCall.title}</span>
-              </span>
-              <span className="ag-call-title truncate ag-hide-xs">
-                {isTopicCall ? 'Topic Bitchat' : 'Bitchat'}
-              </span>
-              <span className="ag-badge ag-badge-muted ag-hide-xs">
-                {isTopicCall ? 'Topic Bitchat · P2P' : 'Public Bitchat · P2P'}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="ag-call-title truncate">{activeCall.title}</span>
-              <span
-                className={`ag-badge ag-hide-xs ${
-                  activeCall.encrypted ? 'ag-badge-dm' : 'ag-badge-accent'
-                }`}
-              >
-                <Lock size={9} />
-                <span>{activeCall.encrypted ? 'E2EE P2P' : 'P2P'}</span>
-              </span>
-            </>
-          )}
-          <span className="ag-chip ag-chip-mono">
-            <Users size={10} />
-            <span>
-              {count}/{activeCall.maxParticipants}
-            </span>
+      <header className="ag-call-head">
+        <div className="ag-call-heading">
+          <span className="ag-call-mark" aria-hidden="true">
+            {isGeoCall ? (isTopicCall ? <Hash /> : <Globe />) : <AudioLines />}
           </span>
-          {isOutgoingRinging ? (
-            <span className="ag-call-ringing-pill" role="status">
-              <PhoneCall size={11} className="ag-call-ringing-icon" />
-              <span>Ringing…</span>
-            </span>
-          ) : (
-            <span className="ag-call-timer mono">{statusText}</span>
-          )}
-          {recBadge}
+          <div className="ag-call-heading-text">
+            <h2 className="truncate" title={activeCall.title}>
+              {roomTitle}
+            </h2>
+            <div className="ag-call-info">
+              {activeCall.encrypted && (
+                <span title="End-to-end encrypted"><Lock size={12} aria-label="End-to-end encrypted" /></span>
+              )}
+              <span className="ag-call-type">{isGeoCall ? 'Bitchat' : 'Voice Lounge'}</span>
+              <span className="ag-call-count" title={`${count} of ${activeCall.maxParticipants} participants`}>
+                <Users size={13} /><span>{count}/{activeCall.maxParticipants}</span>
+              </span>
+              <span className="ag-call-timer">{statusText}</span>
+            </div>
+          </div>
         </div>
-
+        {recBadge && (
+          <button type="button" className="ag-call-recording-info" aria-label="Show who is recording"
+            onClick={() => engine.pushToast('info', 'Call recording', recPillTitle)}>
+            {recBadge}
+          </button>
+        )}
         <div className="ag-call-head-actions">
           {showTranscriptTrigger && (
             <button
@@ -3672,8 +3631,8 @@ export function CallStage({
               title={transcriptOpen ? 'Hide call transcript' : 'Show call transcript'}
               aria-label={transcriptOpen ? 'Hide call transcript' : 'Show call transcript'}
             >
-              <FileText size={14} />
-              <span className="ag-hide-xs">Transcript</span>
+              <FileText size={18} />
+              <span className="ag-call-transcript-label">Transcript</span>
               {transcription.liveCaptions.length > 0 && (
                 <span className="ag-call-head-btn-count mono">
                   {transcription.liveCaptions.length}
@@ -3683,64 +3642,41 @@ export function CallStage({
           )}
           <button
             type="button"
-            className="ag-icon-btn-sm"
-            onClick={() => {
-              onPlaySound?.('click')
-              toggleGameStageSize()
-            }}
-            title={expanded ? 'Minimize call stage (Esc)' : 'Full-screen spotlight'}
+            className="ag-call-head-btn"
+            onClick={() => { onPlaySound?.('click'); toggleGameStageSize() }}
+            title={expanded ? 'Minimize call' : 'Expand call'}
             aria-label={expanded ? 'Minimize call stage' : 'Expand call stage'}
           >
-            {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            {expanded ? <Minimize2 size={19} /> : <Maximize2 size={19} />}
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Main Stage Body: Participant Grid + Live Captions Overlay + Optional Transcript Panel */}
       <div className={`ag-call-stage-body ${transcriptOpen ? 'with-transcript' : ''}`}>
         <div className="ag-call-stage-main">
-          {/* Outgoing DM Call Ringback Status Banner */}
-          {isOutgoingRinging && (
-            <div className="ag-call-ringback-dock" role="status" aria-live="polite">
-              <span className="ag-call-ringback-banner">
-                <PhoneCall size={13} className="ag-call-ringing-icon" />
-                <span className="truncate">Ringing {activeCall.title}…</span>
-                <span className="ag-call-ringback-sep ag-hide-xs" aria-hidden="true">
-                  ·
-                </span>
-                <span className="ag-call-ringback-sub ag-hide-xs">Waiting for answer</span>
-              </span>
-            </div>
-          )}
-
-          {/* Video-Priority Stage / Solo Pinned Video / Responsive 1–6 Grid */}
           {roomGamePinned ? (
             <div className="ag-call-stage-pinned">{renderRoomGameTile()}</div>
           ) : pinnedStageItem ? (
             <div className="ag-call-stage-pinned">
-              {renderParticipantTile(pinnedStageItem, { compact: false, isPinned: true })}
+              {renderParticipantTile(pinnedStageItem, { isPinned: true })}
             </div>
           ) : useVideoPrioritySplit ? (
             <div className="ag-call-stage-split">
               <div
                 className="ag-call-video-stage"
-                data-video-count={Math.min(6, videoStageItems.length + Number(Boolean(roomGameFeed)))}
+                data-count={videoStageItems.length + Number(Boolean(roomGameFeed))}
               >
-                {videoStageItems.map((item) =>
-                  renderParticipantTile(item, {
-                    compact: !expanded && videoStageItems.length > 2,
-                  }),
-                )}
+                {videoStageItems.map((item) => renderParticipantTile(item))}
                 {renderRoomGameTile()}
               </div>
               <div className="ag-call-audio-strip" role="list" aria-label="Audio participants">
                 {audioStageItems.map((item) =>
-                  renderParticipantTile(item, { compact: true, stripMode: true }),
+                  renderParticipantTile(item, { stripMode: true }),
                 )}
               </div>
             </div>
           ) : (
-            <div className="ag-call-grid" data-count={Math.min(6, count + Number(Boolean(roomGameFeed)))}>
+            <div className="ag-call-grid" data-count={count + Number(Boolean(roomGameFeed))}>
               {stageParticipants.map((item) => renderParticipantTile(item))}
               {renderRoomGameTile()}
             </div>
@@ -3917,379 +3853,12 @@ export function CallStage({
         )}
       </div>
 
-      {/* Tactical Control Dock */}
-      <div className="ag-call-controls" role="toolbar" aria-label="Call controls">
-        <button
-          type="button"
-          className={`ag-call-ctrl-btn ${activeCall.localMuted ? 'active-danger' : ''}`}
-          onClick={handleToggleMute}
-          aria-pressed={activeCall.localMuted}
-          aria-label={activeCall.localMuted ? 'Unmute microphone' : 'Mute microphone'}
-          title={activeCall.localMuted ? 'Unmute microphone' : 'Mute microphone'}
-        >
-          {activeCall.localMuted ? <MicOff size={17} /> : <Mic size={17} />}
-          <span>{activeCall.localMuted ? 'Unmute' : 'Mute'}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`ag-call-ctrl-btn ${activeCall.localDeafened ? 'active-warn' : ''}`}
-          onClick={handleToggleDeafen}
-          aria-pressed={activeCall.localDeafened}
-          aria-label={activeCall.localDeafened ? 'Undeafen audio' : 'Deafen audio'}
-          title={activeCall.localDeafened ? 'Undeafen audio' : 'Deafen audio'}
-        >
-          {activeCall.localDeafened ? <HeadphoneOff size={17} /> : <Headphones size={17} />}
-          <span>{activeCall.localDeafened ? 'Deafened' : 'Deafen'}</span>
-        </button>
-
-        {/* Audio Output & Microphone Device Picker (Speakerphone / Earpiece / Bluetooth) */}
-        <div className={`ag-call-audio-wrap ${isAudioPopoverVisible ? 'open' : ''}`} ref={audioWrapRef}>
-          <button
-            type="button"
-            className={`ag-call-ctrl-btn ${
-              isAudioPopoverVisible || activeOutputRoute !== 'speaker' ? 'active-accent' : ''
-            }`}
-            onClick={() => {
-              onPlaySound?.('click')
-              setQualityMenuOpen(false)
-              setAudioMenuOpen((prev) => {
-                const next = !prev
-                if (next) {
-                  void calls.refreshAudioDevices()
-                }
-                return next
-              })
-            }}
-            aria-haspopup="menu"
-            aria-expanded={isAudioPopoverVisible}
-            aria-label="Audio output and microphone devices"
-            title="Audio devices (Speaker / Earpiece / Bluetooth / Mic)"
-          >
-            {renderAudioRouteIcon(activeOutputRoute, 17)}
-            <span>Audio</span>
-          </button>
-
-          {isAudioPopoverVisible && (
-            <div
-              className="ag-call-audio-menu"
-              role="menu"
-              aria-label="Audio output and microphone selection"
-            >
-              <div className="ag-call-audio-sec-head mono">AUDIO OUTPUT</div>
-              {calls.supportsAudioOutputSelection ? (
-                <div className="ag-call-audio-list">
-                  {!hasDefaultOutputEntry && (
-                    <button
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={calls.selectedAudioOutputId === ''}
-                      className={`ag-call-audio-opt ${
-                        calls.selectedAudioOutputId === '' ? 'selected' : ''
-                      }`}
-                      onClick={() => {
-                        calls.selectAudioOutput('')
-                        onPlaySound?.('click')
-                        setAudioMenuOpen(false)
-                      }}
-                    >
-                      <span className="ag-call-audio-opt-left">
-                        <Volume2 size={14} />
-                        <span className="truncate">System Default</span>
-                      </span>
-                      {calls.selectedAudioOutputId === '' && (
-                        <Check size={13} className="ag-call-quality-check" />
-                      )}
-                    </button>
-                  )}
-                  {calls.audioOutputDevices.map((dev, idx) => {
-                    const label = formatAudioDeviceLabel(dev, idx, 'audiooutput')
-                    const route = classifyAudioRoute(label)
-                    const selected =
-                      calls.selectedAudioOutputId === dev.deviceId ||
-                      (calls.selectedAudioOutputId === '' && dev.deviceId === 'default')
-                    return (
-                      <button
-                        key={dev.deviceId || `out-${idx}`}
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={selected}
-                        className={`ag-call-audio-opt ${selected ? 'selected' : ''}`}
-                        onClick={() => {
-                          calls.selectAudioOutput(dev.deviceId)
-                          onPlaySound?.('click')
-                          setAudioMenuOpen(false)
-                        }}
-                      >
-                        <span className="ag-call-audio-opt-left">
-                          {renderAudioRouteIcon(route, 14)}
-                          <span className="truncate">{label}</span>
-                        </span>
-                        {selected && <Check size={13} className="ag-call-quality-check" />}
-                      </button>
-                    )
-                  })}
-                </div>
-              ) : !calls.supportsSystemAudioOutputPicker ? (
-                <p className="ag-call-audio-note">
-                  Speaker &amp; Bluetooth output is routed via your device&apos;s system audio
-                  picker.
-                </p>
-              ) : null}
-
-              {calls.supportsSystemAudioOutputPicker && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ag-call-audio-sys-btn"
-                  onClick={() => {
-                    onPlaySound?.('click')
-                    void calls.promptSystemAudioOutput().then((ok) => {
-                      if (ok) setAudioMenuOpen(false)
-                    })
-                  }}
-                >
-                  <Volume2 size={13} />
-                  <span>Choose System Output…</span>
-                </button>
-              )}
-
-              <div className="ag-call-audio-sec-head mono ag-call-audio-sec-divider">
-                MICROPHONE / INPUT
-              </div>
-              <div className="ag-call-audio-list">
-                {calls.audioInputDevices.length === 0 ? (
-                  <div className="ag-call-audio-opt selected">
-                    <span className="ag-call-audio-opt-left">
-                      <Mic size={14} />
-                      <span className="truncate">Default Microphone</span>
-                    </span>
-                    <Check size={13} className="ag-call-quality-check" />
-                  </div>
-                ) : (
-                  calls.audioInputDevices.map((dev, idx) => {
-                    const label = formatAudioDeviceLabel(dev, idx, 'audioinput')
-                    const route = classifyAudioRoute(label)
-                    const selected =
-                      calls.selectedAudioInputId === dev.deviceId ||
-                      (calls.selectedAudioInputId === '' &&
-                        (dev.deviceId === 'default' || idx === 0))
-                    return (
-                      <button
-                        key={dev.deviceId || `in-${idx}`}
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={selected}
-                        disabled={switchingAudioInput}
-                        className={`ag-call-audio-opt ${selected ? 'selected' : ''}`}
-                        onClick={() => {
-                          if (switchingAudioInput) return
-                          onPlaySound?.('click')
-                          setSwitchingAudioInput(true)
-                          void calls
-                            .selectAudioInput(dev.deviceId)
-                            .then((ok) => {
-                              if (ok) setAudioMenuOpen(false)
-                            })
-                            .finally(() => setSwitchingAudioInput(false))
-                        }}
-                      >
-                        <span className="ag-call-audio-opt-left">
-                          {renderAudioRouteIcon(route, 14, true)}
-                          <span className="truncate">{label}</span>
-                        </span>
-                        {selected && <Check size={13} className="ag-call-quality-check" />}
-                      </button>
-                    )
-                  })
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className={`ag-call-ctrl-btn ${activeCall.localCameraOn ? 'active-accent' : ''}`}
-          onClick={handleToggleCamera}
-          aria-pressed={activeCall.localCameraOn}
-          aria-label={activeCall.localCameraOn ? 'Turn camera off' : 'Turn camera on'}
-          title={activeCall.localCameraOn ? 'Turn camera off' : 'Turn camera on'}
-        >
-          {activeCall.localCameraOn ? <Video size={17} /> : <VideoOff size={17} />}
-          <span>Camera</span>
-        </button>
-
-        {activeCall.screenShareSupported && (
-          <button
-            type="button"
-            className={`ag-call-ctrl-btn ${activeCall.localScreenSharing ? 'active-accent' : ''}`}
-            onClick={handleToggleScreen}
-            aria-pressed={activeCall.localScreenSharing}
-            aria-label={activeCall.localScreenSharing ? 'Stop screen share' : 'Share screen'}
-            title={activeCall.localScreenSharing ? 'Stop screen share' : 'Share screen'}
-          >
-            {activeCall.localScreenSharing ? <MonitorOff size={17} /> : <MonitorUp size={17} />}
-            <span>{activeCall.localScreenSharing ? 'Stop Share' : 'Share'}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          className={`ag-call-ctrl-btn ag-call-cc-btn ${
-            transcription.liveCaptionsEnabled ? 'active-accent' : ''
-          }`}
-          onClick={() => {
-            onPlaySound?.('click')
-            transcription.toggleLiveCaptions()
-          }}
-          aria-pressed={transcription.liveCaptionsEnabled}
-          aria-label={
-            transcription.liveCaptionsEnabled
-              ? transcription.modelStatus === 'downloading'
-                ? `Loading ${transcription.activeModel.label} (${Math.round(transcription.downloadProgress)}%) — click to disable live captions`
-                : `Disable live captions (${transcription.activeModel.label})`
-              : `Enable live captions (${transcription.activeModel.label})`
-          }
-          title={
-            transcription.liveCaptionsEnabled
-              ? transcription.modelStatus === 'downloading'
-                ? `Loading ${transcription.activeModel.label} · ${Math.round(transcription.downloadProgress)}% — click to turn off`
-                : `Live captions ON (${transcription.activeModel.label}) — click to turn off`
-              : `Enable live on-device captions (${transcription.activeModel.label})`
-          }
-        >
-          <Captions size={17} />
-          <span>CC</span>
-        </button>
-
-        <div
-          className={`ag-call-rec-split ${activeCall.localRecording ? 'recording' : ''} ${
-            isQualityPopoverVisible ? 'open' : ''
-          } ${!activeCall.recordingSupported ? 'disabled' : ''}`}
-          ref={qualityWrapRef}
-        >
-          <button
-            type="button"
-            className="ag-call-rec-main"
-            onClick={() => void handleToggleRecording()}
-            disabled={!activeCall.recordingSupported || togglingRec}
-            aria-pressed={activeCall.localRecording}
-            aria-label={
-              !activeCall.recordingSupported
-                ? 'Call recording is not supported in this browser'
-                : activeCall.localRecording
-                  ? 'Stop recording call'
-                  : `Record call (${activeQualitySpec.label} ${activeQualitySpec.shortLabel})`
-            }
-            title={
-              !activeCall.recordingSupported
-                ? 'Call recording is not supported in this browser'
-                : activeCall.localRecording
-                  ? `Stop recording (${activeQualitySpec.shortLabel})`
-                  : `Record call locally at ${activeQualitySpec.label} (${activeQualitySpec.shortLabel} · ${activeQualitySpec.approxMbPerMin})`
-            }
-          >
-            {activeCall.localRecording ? (
-              <Square size={15} fill="currentColor" />
-            ) : (
-              <Circle size={15} fill="currentColor" className="ag-call-rec-icon" />
-            )}
-            <span className="ag-call-rec-text">
-              {activeCall.localRecording ? 'Stop' : 'Record'}
-            </span>
-          </button>
-
-          {activeCall.recordingSupported && (
-            <button
-              type="button"
-              className="ag-call-rec-caret"
-              disabled={activeCall.localRecording}
-              onClick={() => {
-                onPlaySound?.('click')
-                setAudioMenuOpen(false)
-                setQualityMenuOpen((v) => !v)
-              }}
-              aria-haspopup="listbox"
-              aria-expanded={isQualityPopoverVisible}
-              aria-label={
-                activeCall.localRecording
-                  ? `Recording at ${activeQualitySpec.shortLabel} — stop to change quality`
-                  : `Recording quality: ${activeQualitySpec.label} (${activeQualitySpec.shortLabel})`
-              }
-              title={
-                activeCall.localRecording
-                  ? `Recording at ${activeQualitySpec.shortLabel} — stop to change quality`
-                  : `Recording quality: ${activeQualitySpec.label} (${activeQualitySpec.shortLabel} · ${activeQualitySpec.approxMbPerMin})`
-              }
-            >
-              <span className="ag-call-rec-res mono">{activeQualitySpec.shortLabel}</span>
-              <ChevronUp
-                size={12}
-                className={`ag-call-quality-chevron ${isQualityPopoverVisible ? 'open' : ''}`}
-              />
-            </button>
-          )}
-
-          {isQualityPopoverVisible && (
-            <div
-              className="ag-call-quality-menu"
-              role="listbox"
-              aria-label="Select call recording quality"
-            >
-              <div className="ag-call-quality-menu-head mono">RECORDING QUALITY</div>
-              {RECORDING_QUALITY_PRESETS.map((spec) => {
-                const selected = spec.id === calls.recordingQuality
-                return (
-                  <button
-                    key={spec.id}
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    className={`ag-call-quality-opt ${selected ? 'selected' : ''}`}
-                    onClick={() => {
-                      calls.setRecordingQuality(spec.id)
-                      onPlaySound?.('click')
-                      setQualityMenuOpen(false)
-                    }}
-                  >
-                    <span className="ag-call-quality-opt-main">
-                      <span className="ag-call-quality-opt-name">{spec.label}</span>
-                      <span className="ag-call-quality-opt-meta mono">
-                        {spec.shortLabel} · {spec.approxMbPerMin.replace('/min', '/m')}
-                      </span>
-                    </span>
-                    {selected && <Check size={13} className="ag-call-quality-check" />}
-                  </button>
-                )
-              })}
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className="ag-call-ctrl-btn ag-call-hangup-btn"
-          onClick={handleLeave}
-          aria-label={
-            isGeoCall
-              ? 'Leave Bitchat call'
-              : activeCall.mode === 'server'
-                ? 'Leave voice lounge'
-                : 'Hang up call'
-          }
-          title={
-            isGeoCall
-              ? 'Leave Bitchat call'
-              : activeCall.mode === 'server'
-                ? 'Leave voice lounge'
-                : 'Hang up call'
-          }
-        >
-          <PhoneOff size={17} />
-          <span>{isGroupCall ? 'Leave' : 'Hang Up'}</span>
-        </button>
-      </div>
+      <GroupCallControls
+        calls={calls} call={activeCall} transcription={transcription} audioDevices={audioDevices}
+        onPlaySound={onPlaySound} onMute={handleToggleMute} onCamera={handleToggleCamera}
+        onDeafen={handleToggleDeafen} onScreen={handleToggleScreen} onLeave={handleLeave}
+        onRecord={handleToggleRecording} togglingRec={togglingRec}
+      />
     </section>
   )
 
